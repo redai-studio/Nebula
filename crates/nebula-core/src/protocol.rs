@@ -3,6 +3,8 @@
 
 //! PIC wire metadata and fan-out construction, independent of the host pipeline.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::{directory::PicDirectoryMode, policy::Assignment};
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -56,6 +58,15 @@ pub fn plan_fanout(
     router_connection_id: u64,
     mut next_room: impl FnMut() -> u64,
 ) -> (Vec<(Vec<u32>, serde_json::Value)>, Vec<serde_json::Value>) {
+    // This shared origin bounds only home-takeover fences. Workers apply their
+    // existing scatter timeout; normal scatter/DMA deadlines are unchanged.
+    let home_takeover_issued_unix_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
     let home = assignment.home;
     let k = assignment.per_seg_holder.len();
     let mut subs = Vec::with_capacity(k);
@@ -74,6 +85,7 @@ pub fn plan_fanout(
                 "seg_index": segment_index,
                 "is_local": is_local,
                 "seg_token_hash": seg_token_hashes[i],
+                "home_takeover_issued_unix_ms": home_takeover_issued_unix_ms,
                 "combine_instance_id": home,
             },
         });
@@ -89,14 +101,21 @@ pub fn plan_fanout(
             })
             .expect("PIC load metadata is serializable");
         }
+        let source_load_meta = extra_args.get("pic_load_meta").cloned();
         subs.push((seg_tokens, extra_args));
-        pic_combine.push(serde_json::json!({
+        let mut combine_item = serde_json::json!({
             "seg_index": segment_index,
+            "seg_token_hash": seg_token_hashes[i],
+            "home_takeover_issued_unix_ms": home_takeover_issued_unix_ms,
             "worker_instance_id": holder,
             "combine_instance_id": home,
             "room": room,
             "is_local": is_local,
-        }));
+        });
+        if let Some(meta) = source_load_meta {
+            combine_item["source_load_meta"] = meta;
+        }
+        pic_combine.push(combine_item);
     }
     (subs, pic_combine)
 }
@@ -259,6 +278,13 @@ mod tests {
         // Both legs are candidates until admission. The local entry lets
         // SGLang own its exact (room, seg) cache claim without a NIXL handle.
         assert_eq!(pic_combine.len(), 2);
+        let issued = m0["home_takeover_issued_unix_ms"].as_u64().unwrap();
+        assert!(issued > 0);
+        for (sub, item) in subs.iter().zip(&pic_combine) {
+            assert_eq!(sub.1["pic_scatter_meta"]["home_takeover_issued_unix_ms"], issued);
+            assert_eq!(item["home_takeover_issued_unix_ms"], issued);
+            assert_eq!(item["seg_token_hash"], sub.1["pic_scatter_meta"]["seg_token_hash"]);
+        }
         let c0 = &pic_combine[0];
         assert_eq!(c0["seg_index"], serde_json::json!(0));
         assert_eq!(c0["worker_instance_id"], serde_json::json!(5u64));
@@ -303,7 +329,7 @@ mod tests {
             generation: 9,
             closed_frontier: 4,
         };
-        let (subs, _) = plan_fanout(
+        let (subs, combine) = plan_fanout(
             &[10, 11, 12, 13],
             &[(0, 2), (2, 4)],
             &[0xAA, 0xBB],
@@ -315,6 +341,8 @@ mod tests {
         );
 
         assert!(subs[0].1.get("pic_load_meta").is_none());
+        assert!(combine[0].get("source_load_meta").is_none());
+        assert_eq!(combine[1]["source_load_meta"], subs[1].1["pic_load_meta"]);
         assert_eq!(
             subs[1].1["pic_load_meta"],
             serde_json::json!({

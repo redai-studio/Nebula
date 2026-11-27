@@ -1368,3 +1368,170 @@ async def test_scatter_batch_slow_item_does_not_delay_sibling_ack():
     assert await asyncio.wait_for(anext(stream), 1) == {"slot": 0, "admitted": True}
     await stream.aclose()
     assert finished.is_set()
+
+
+def test_pic_unknown_source_completion_fences_late_registration_until_frontier():
+    handler = _pic_handler(SimpleNamespace())
+    handler._pic_load_register(_pic_load_meta(9))
+    source_key = (1, 2, 7)
+    first = {"reservation_id": 7, "result": "owner finished"}
+    completed = handler._pic_load_complete(source_key, first, home_takeover_source=True)
+    assert completed.state == "COMPLETED" and completed.startup is None
+    assert completed.payload is first
+    _, late = handler._pic_load_register(_pic_load_meta(7))
+    assert late is completed and late.startup is None
+    duplicate = handler._pic_load_complete(source_key, {"reservation_id":7})
+    assert duplicate.payload is first
+    handler._pic_load_apply_frontier(1, 2, 7)
+    assert source_key not in handler._pic_load_work
+    _, late = handler._pic_load_register(_pic_load_meta(7))
+    assert late.state == "FENCED" and source_key not in handler._pic_load_work
+
+
+@pytest.mark.parametrize("key,certified", [((1,2,7),False),((8,2,7),True),((1,1,7),True),((1,3,7),True)])
+def test_pic_unknown_completion_keeps_scope_and_certification_fences(key, certified):
+    handler = _pic_handler(SimpleNamespace())
+    handler._pic_load_register(_pic_load_meta(9))
+    scopes = dict(handler._pic_load_scopes)
+    completed = handler._pic_load_complete(key, {"reservation_id":7}, home_takeover_source=certified)
+    assert completed.state == "FENCED"
+    assert key not in handler._pic_load_work
+    assert handler._pic_load_scopes == scopes
+
+
+@pytest.mark.asyncio
+async def test_pic_unknown_source_done_duplicate_callback_is_not_resent(monkeypatch):
+    sent = []
+    class Client:
+        def instance_ids(self):
+            return [1]
+        async def direct(self, payload, target):
+            sent.append(payload)
+            async def responses():
+                yield {"success":True, "status":"applied", "closed_frontier":0}
+            return responses()
+    handler, callback, _ = await _pic_done_bridge(Client(), monkeypatch)
+    handler._pic_load_register(_pic_load_meta(9))
+    meta = {**_pic_load_meta(7), "home_takeover_source":True}
+    callback(PicLoadEventOut(pic_load_meta=meta))
+    while handler._pic_bg_tasks:
+        await asyncio.gather(*list(handler._pic_bg_tasks))
+    callback(PicLoadEventOut(pic_load_meta=meta))
+    assert handler._pic_bg_tasks == set()
+    assert len(sent) == 1
+    assert handler._pic_load_work[(1,2,7)].state == "COMPLETED"
+    handler._pic_origin_gc_task.cancel()
+
+
+def test_pic_home_takeover_placeholder_keeps_close_running_and_source_claims_once():
+    handler = _pic_handler(SimpleNamespace())
+    _, owner = handler._pic_load_register(_pic_load_meta(9))
+    key, placeholder = handler._pic_load_register(_pic_load_meta(7), home_takeover_owner=owner)
+    assert placeholder.startup is None
+    assert handler._pic_load_work_close(_pic_work_close(7))["status"] == "running"
+    candidate = object()
+    _, source = handler._pic_load_register(_pic_load_meta(7), candidate)
+    assert source is placeholder and source.startup is candidate
+    assert source.home_takeover_owner is None
+    _, duplicate = handler._pic_load_register(_pic_load_meta(7), object())
+    assert duplicate.startup is candidate
+    handler._pic_load_complete((1,2,9), {"reservation_id":9})
+    assert handler._pic_load_work_close(_pic_work_close(7))["status"] == "running"
+    assert source.state == "REGISTERING"
+
+
+@pytest.mark.parametrize("terminal", ["COMPLETED", "FENCED"])
+def test_pic_unclaimed_home_placeholder_fences_after_parent_terminal(terminal):
+    handler = _pic_handler(SimpleNamespace())
+    _, owner = handler._pic_load_register(_pic_load_meta(9))
+    key, placeholder = handler._pic_load_register(_pic_load_meta(7), home_takeover_owner=owner)
+    owner.state = terminal
+    assert handler._pic_load_work_close(_pic_work_close(7))["status"] == "no_work_fenced"
+    _, late = handler._pic_load_register(_pic_load_meta(7), object())
+    assert late.state == "FENCED" and late.startup is None
+    handler._pic_load_apply_frontier(1,2,9)
+    assert key not in handler._pic_load_work
+
+
+@pytest.mark.asyncio
+async def test_pic_combine_placeholder_allows_source_early_scatter_before_combine_handoff(monkeypatch):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    handler = _pic_handler(SimpleNamespace())
+    handler._consume_tasks = set()
+    handler._consume_pic_results = lambda results: pic_worker.PicPrefillMixin._consume_pic_results(handler, results)
+    combine_started, release_combine = asyncio.Event(), asyncio.Event()
+    async def results():
+        if False:
+            yield None
+    async def submit_combine():
+        combine_started.set()
+        await release_combine.wait()
+        return results(), "combine"
+    kwargs = dict(pic_load_meta=_pic_load_meta(9), pic_combine=[dict(is_local=True, source_load_meta=_pic_load_meta(7))])
+    combine = pic_worker.PicPrefillMixin._generate_pic(handler, kwargs, submit_combine, {}, None, kv_cache_hit_engine_data=lambda _:None)
+    admission = asyncio.create_task(combine.__anext__())
+    await combine_started.wait()
+    assert handler._pic_load_work_close(_pic_work_close(7))["status"] == "running"
+    submitted = []
+    async def submit_source():
+        submitted.append("source")
+    scatter = pic_worker.PicPrefillMixin._generate_pic(handler,
+        dict(pic_scatter_single_seg=True, pic_load_meta=_pic_load_meta(7)), submit_source, {}, None,
+        kv_cache_hit_engine_data=lambda _:None)
+    ack = await scatter.__anext__()
+    assert ack["disaggregated_params"]["pic_scatter_admitted"] is True
+    assert submitted == ["source"] and not admission.done()
+    release_combine.set()
+    await admission
+    await combine.aclose()
+    await scatter.aclose()
+    await asyncio.gather(*list(handler._consume_tasks))
+
+
+def test_pic_early_work_close_fence_is_not_resurrected_by_combine():
+    handler = _pic_handler(SimpleNamespace())
+    assert handler._pic_load_work_close(_pic_work_close(7))["status"] == "no_work_fenced"
+    _, owner = handler._pic_load_register(_pic_load_meta(9))
+    _, source = handler._pic_load_register(_pic_load_meta(7), home_takeover_owner=owner)
+    assert source.state == "FENCED" and source.home_takeover_owner is None
+    _, late = handler._pic_load_register(_pic_load_meta(7), object())
+    assert late is source and late.startup is None
+
+
+@pytest.mark.asyncio
+async def test_pic_early_fenced_source_delivers_terminal_fallback_before_combine(monkeypatch):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    calls = []
+    async def terminal(request):
+        calls.append(("terminal", request.room, request.seg_index))
+        return SimpleNamespace(ok=True)
+    handler = _pic_handler(SimpleNamespace(pic_scatter_handle=terminal))
+    handler._consume_tasks = set()
+    handler._consume_pic_results = lambda results: pic_worker.PicPrefillMixin._consume_pic_results(handler, results)
+    handler._pic_load_work_close(_pic_work_close(7))
+    async def results():
+        if False:
+            yield None
+    async def submit():
+        calls.append(("combine",))
+        return results(), "combine"
+    kwargs = dict(pic_load_meta=_pic_load_meta(9), pic_combine=[dict(is_local=True,
+        source_load_meta=_pic_load_meta(7), room=42, seg_index=0, combine_instance_id=9)])
+    combine = pic_worker.PicPrefillMixin._generate_pic(handler, kwargs, submit, {}, None, kv_cache_hit_engine_data=lambda _:None)
+    await combine.__anext__()
+    assert calls == [("terminal",42,0),("combine",)]
+    assert handler._pic_load_work[(1,2,7)].state == "FENCED"
+    await combine.aclose()
+    await asyncio.gather(*list(handler._consume_tasks))
+
+
+@pytest.mark.parametrize("meta", [_pic_load_meta(7,router_connection_id=8),
+    _pic_load_meta(7,generation=1), _pic_load_meta(7,generation=3), _pic_load_meta(9)])
+def test_pic_home_placeholder_keeps_original_owner_scope(meta):
+    handler = _pic_handler(SimpleNamespace())
+    _, owner = handler._pic_load_register(_pic_load_meta(9))
+    scopes = dict(handler._pic_load_scopes)
+    key, source = handler._pic_load_register(meta, home_takeover_owner=owner)
+    assert source.state == "FENCED" and source.startup is None
+    assert handler._pic_load_scopes == scopes
+    assert key not in handler._pic_load_work or handler._pic_load_work[key] is owner

@@ -481,3 +481,134 @@ def test_selector_never_allocates_compile_workspace_for_global_chunk_role():
     req.pic_segment_entries = {b'hit': SimpleNamespace(full_kv_slots=torch.arange(4))}
     storage = resolve_request_storage(req, CacheBlendAlgorithm(), has_state=False, min_tokens=0)
     assert next(m.temporary_tokens for m in storage.misses if (m.start,m.end)==(6,8)) == 0
+
+
+def _cache_only_pc_forward(span, dummy):
+    from nebula.algorithms.hypic import HYPICAlgorithm, HYPICSetting
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+
+    ids = list(range(1, 8))
+    original_spans = [(0, 6), (6, 7)] if span[0] == 0 else [(0, 2), span, (6, 7)]
+    original_roles = ["chunk", "query"] if span[0] == 0 else ["system", "chunk", "query"]
+    prefix = SimpleNamespace(mamba_state_slot=7, full_kv_slots=torch.arange(6))
+    req = SimpleNamespace(
+        kv=SimpleNamespace(req_pool_idx=0), get_fill_ids=lambda: ids,
+        pic_segments=[(0, 6), (6, 7)], pic_segment_cacheable=[True, False],
+        pic_segment_roles=["system", "query"],
+        pic_prebase_segments=original_spans, pic_prebase_roles=original_roles,
+        uni_radix_prefix_len=6, uni_used_radix=True,
+        pic_miss_segments=[(6, 7)], pic_hit_segments=[(0, 6, RADIX_PREFIX_SEG0_HASH)],
+        pic_hit_seam_positions={}, pic_owned_hit_slots={},
+        pic_segment_entries={RADIX_PREFIX_SEG0_HASH: prefix},
+        _pic_home_fused_spans={span: 123},
+        pic_miss_segment_slots={
+            span: (torch.empty(0, dtype=torch.int64), torch.arange(40, 40 + span[1] - span[0]), 1),
+            (6, 7): (torch.tensor([6]), None, None),
+        },
+        pic_segment_workspace={span: torch.arange(100, 100 + dummy)} if dummy else {},
+    )
+    pool = SimpleNamespace(req_to_token=torch.arange(7)[None, :], mamba_allocator=object())
+    batch = SimpleNamespace(reqs=[req], req_to_token_pool=pool,
+                            tree_cache=SimpleNamespace(dummy_token_ids=(99,) * dummy))
+    algorithm = HYPICAlgorithm(HYPICSetting(recompute_tokens=1, dummy_tokens=dummy))
+    original = SimpleNamespace(input_ids=torch.tensor([7]), out_cache_loc=torch.tensor([6]),
+                              seq_lens_cpu=torch.tensor([7]), extend_seq_lens_cpu=[1],
+                              pic_algorithm=algorithm)
+    mapping = pool.req_to_token.clone()
+    plan = build_segment_forward(batch, original)
+    torch.testing.assert_close(pool.req_to_token, mapping)
+    fb = SimpleNamespace(pic_segment_forward=plan, pic_algorithm=algorithm,
+                         batch_size=1, pic_reqs=[req])
+    return req, pool, fb
+
+
+@pytest.mark.parametrize("span", [(0, 6), (2, 6)])
+@pytest.mark.parametrize("dummy", [0, 2])
+def test_cache_only_compile_keeps_pc_state_history_and_slot_ownership(span, dummy):
+    from nebula.integrations.sglang.attention.conv_tails import (
+        capture_conv_tails, gather_conv_history,
+    )
+    from nebula.integrations.sglang.attention.gdn import _compose_pic_states
+
+    req, pool, fb = _cache_only_pc_forward(span, dummy)
+    plan = fb.pic_segment_forward
+    assert [(work.kind, work.cache_only) for work in plan.works] == [
+        ("compile", True), ("link", False)]
+    assert plan.out_cache_loc[-1].item() == 6
+    backend = init_gdn_metadata(fb, (1, 1, 1))
+    query = backend._pic_query_rows.item()
+    assert backend._pic_compose_plan[0] == [(0, 7, None), (1, query, query)]
+    assert backend._pic_compute_persist_dst.tolist() == [1]
+    assert not backend._pic_isolated_compile
+    assert history_rows(backend, "cache")[1].tolist() == [7, 7, 7]
+    assert history_rows(backend, "input")[1].tolist() == [-1, -1, -1]
+
+    # Extra S/T may change its own snapshot, never the retained PC state or
+    # query seed, including when original and synthetic prefix spans coincide.
+    count = len(backend._pic_compute_lengths)
+    fresh = torch.arange(1, count + 1).float().view(-1, 1, 1, 1)
+    fresh[query] = 5
+    transition = torch.ones_like(fresh)
+    states = torch.arange(12).float().view(-1, 1, 1, 1)
+    states[7] = 13
+    transitions = torch.ones_like(states)
+    before_states, before_transitions = states.clone(), transitions.clone()
+    _compose_pic_states(backend, fb, states, transitions, fresh, transition)
+    assert states[10].item() == 18
+    assert backend._pic_recompute_kernel_h0[query].item() == 13
+    persisted = backend._pic_compute_persist_src.item()
+    torch.testing.assert_close(states[1], fresh[persisted])
+    untouched_states = torch.tensor([i for i in range(12) if i not in (1, 10)])
+    untouched_transitions = torch.tensor([i for i in range(12) if i != 1])
+    torch.testing.assert_close(states[untouched_states], before_states[untouched_states])
+    torch.testing.assert_close(transitions[untouched_transitions], before_transitions[untouched_transitions])
+    fresh[:query] += 1000
+    transition[:query] *= 3
+    _compose_pic_states(backend, fb, states, transitions, fresh, transition)
+    assert states[10].item() == 18
+    assert backend._pic_recompute_kernel_h0[query].item() == 13
+    torch.testing.assert_close(states[1], fresh[persisted])
+    torch.testing.assert_close(transitions[1], transition[persisted])
+
+    # Only the extra public tail slot changes. Query convolution still reads
+    # contextual PC history, rather than overlapping independent compile rows.
+    tails = torch.arange(36).float().view(12, 1, 3)
+    before_tails = tails.clone()
+    raw = plan.input_ids.float()[:, None]
+    capture_conv_tails(mixed_qkv=raw, src_rows=backend._pic_tail_rows,
+                       valid=backend._pic_tail_valid,
+                       persist_dst_slot=backend._pic_compute_persist_dst,
+                       conv_tails_layer=tails)
+    assert tails[1, 0].tolist() == [4, 5, 6]
+    other_slots = torch.tensor([i for i in range(12) if i != 1])
+    torch.testing.assert_close(tails[other_slots], before_tails[other_slots])
+    history = gather_conv_history(raw, tails, backend._pic_history_cache_read,
+                                  backend._pic_history_offsets,
+                                  backend._pic_history_input_read, layout="gdn")
+    torch.testing.assert_close(history[1, :, 0], before_tails[7, 0])
+    torch.testing.assert_close(pool.req_to_token, torch.arange(7)[None, :])
+
+
+def test_lightning_cache_only_compile_keeps_pc_assembly_and_publication():
+    from nebula.integrations.sglang.attention.lightning import (
+        LightningPICMixin, compose_lightning_segments,
+    )
+
+    req, pool, fb = _cache_only_pc_forward((0, 6), 2)
+    backend = LightningPICMixin()
+    backend.init_pic_metadata(fb)
+    plan = backend._pic_plan
+    assert plan.orders[0][0] == dict(kind="hit", length=6, slot=7, rotation=0)
+    assert len(plan.orders[0]) == 2
+    query = plan.orders[0][1]["forward_row"]
+    assert plan.published == [(query - 1, 1, 2)]
+    initial = torch.zeros(plan.row_count, 1)
+    final = compose_lightning_segments(
+        plan.orders[0], fb.pic_algorithm, torch.zeros(1), initial,
+        lambda step: torch.tensor([13. if step["kind"] == "hit" else 5.]),
+        lambda length: torch.ones(1),
+    )
+    assert final.item() == 18
+    assert initial[query].item() == 13
+    assert req.pic_miss_segment_slots[(0, 6)][0].numel() == 0
+    torch.testing.assert_close(pool.req_to_token, torch.arange(7)[None, :])

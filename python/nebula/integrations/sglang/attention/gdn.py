@@ -204,7 +204,8 @@ class GDNPICMixin:
             width = conv_width
             # Fresh seam/global rows override cached tails without changing public data.
             tail_rows = {(w.request,p):w.real_row_start+i
-                for w in plan.works for i in range(max(0,len(w.real_positions)-width),len(w.real_positions))
+                for w in plan.works if not getattr(w, "cache_only", False)
+                for i in range(max(0,len(w.real_positions)-width),len(w.real_positions))
                 if (p := w.real_positions[i]) >= w.span[1]-width}
 
         def append_history(request, end, *, isolated=False):
@@ -228,11 +229,12 @@ class GDNPICMixin:
 
         for physical_row, work in enumerate(plan.works):
             request, span = work.request, work.span
+            cache_only = getattr(work, "cache_only", False)
             has_dummy = work.real_row_start != work.row_start
             physical_lengths.append(work.row_end-work.row_start)
             if needs_conv_tails:
                 append_history(request, span[0], isolated=work.kind == "compile")
-            else:
+            elif not cache_only:
                 last_conv_rows[request] = physical_row
             start_row = len(compute_lengths)
             compute_lengths.extend(
@@ -252,8 +254,11 @@ class GDNPICMixin:
                 # Dummy seeds local outputs but is excluded from global composition.
                 if len(own_rows) > 1:
                     local_orders.append([(1,r,r) for r in own_rows])
-                rows_by_span[(request,span)] = [(1,r,None) for r in real_rows]
-                if len(real_rows) == 2:
+                # Extra snapshots keep their local seeds and public S/T, but
+                # cannot replace a retained PC prefix in request assembly.
+                if not cache_only:
+                    rows_by_span[(request,span)] = [(1,r,None) for r in real_rows]
+                if len(real_rows) == 2 and not cache_only:
                     cold_interiors[(request,span)] = [(0,slot,None)] if slot is not None else [(1,real_rows[-1],None)]
             else:
                 rows_by_span[(request,span)] = [(1,r,r) for r in real_rows] + cold_interiors.get((request,span),[])

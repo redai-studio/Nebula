@@ -625,7 +625,8 @@ def test_full_prefill_combine_emits_load_done_before_release(monkeypatch, copy_r
     ]
 
 
-def test_terminal_before_prealloc_recomputes_locally(monkeypatch):
+@pytest.mark.parametrize("is_local", [False, True])
+def test_terminal_before_prealloc_recomputes_locally(monkeypatch, is_local):
     monkeypatch.setattr(sx, "get_parallel", lambda: types.SimpleNamespace(attn_tp_rank=0))
     scheduler = types.SimpleNamespace(
         server_args=types.SimpleNamespace(pic_scatter_timeout_s=30.0),
@@ -639,7 +640,7 @@ def test_terminal_before_prealloc_recomputes_locally(monkeypatch):
                 "seg_index": 0,
                 "worker_instance_id": 8,
                 "combine_instance_id": 9,
-                "is_local": False,
+                "is_local": is_local,
             }
         ],
         pic_segments=[(0, 2), (2, 3)], pic_segment_cacheable=[True, False],
@@ -1838,3 +1839,303 @@ def test_transfer_rejects_missing_or_incompatible_recipe_before_dma(monkeypatch,
     sx._start_write(scheduler,types.SimpleNamespace(segment_cache_key=expected,skip_transfer=skip_transfer),entry,7,2,b"seg",99)
     assert entry.lock_ref == 0
     assert len(terminal) == 1 and terminal[0][:4] == (scheduler,7,2,99)
+
+
+def test_home_takeover_preserves_submitted_segment_and_fuses_queued(monkeypatch):
+    """Remote completion transfers queued work, never submitted KV ownership."""
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    queued = types.SimpleNamespace(
+        pic_scatter_meta={"scatter_room": 10, "seg_index": 0, "is_local": True, "seg_token_hash":123},
+        pic_scatter_single_seg=True,
+        kv=types.SimpleNamespace(req_pool_idx=None, mamba_pool_idx=None),
+        finished_reason=None,
+    )
+    active = types.SimpleNamespace(
+        pic_scatter_meta={"scatter_room": 11, "seg_index": 1, "is_local": True},
+        finished_reason=None,
+    )
+    items = [dict(room=10, seg_index=0, is_local=True),
+             dict(room=11, seg_index=1, is_local=True),
+             dict(room=12, seg_index=2, is_local=False)]
+    req = types.SimpleNamespace(pic_segments=[(0,3),(3,6),(6,9)],pic_combine=items, _pic_combine_seg_hashes={0:b"q",1:b"a",2:b"r"})
+    scheduler = types.SimpleNamespace(
+        tree_cache=types.SimpleNamespace(_entries={b"r":_Entry()}),
+        waiting_queue=[queued],
+        result_queue=[(types.SimpleNamespace(reqs=[active]), None)],
+        _pic_scatter_fresh=lambda source: source is queued,
+        _pic_local_hold_claims={(10,0):dict(held=False), (11,1):dict(held=False)},
+    )
+    retired=[]
+    monkeypatch.setattr(sx, "_finish_taken_home_scatter", lambda s,r,owner:retired.append(r))
+    monkeypatch.setattr(sx, "_attn_tp_gt1", lambda s:False)
+    sx.take_over_home_cold(scheduler, {"req":req, "hashes":[b"q",b"a",b"r"]})
+    assert scheduler.waiting_queue == []
+    assert retired == [queued]
+    assert req._pic_home_taken_segments == {0}
+    assert not getattr(req, "_pic_recompute_segments", ())
+    assert req._pic_home_native_dependencies == {(11,1):active}
+    assert req.pic_combine == items[1:]
+    assert sx.combine_ready(scheduler,req,sx.combine_gate_hashes(req))
+    assert not getattr(active,"_pic_home_retired",False)
+
+
+def test_home_takeover_waits_for_remote_writes(monkeypatch):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    req=types.SimpleNamespace(pic_combine=[dict(room=1,seg_index=0,is_local=True),dict(room=2,seg_index=1,is_local=False)],
+        _pic_combine_seg_hashes={0:b"local",1:b"remote"})
+    scheduler=types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}),waiting_queue=[],result_queue=[])
+    monkeypatch.setattr(sx,"_attn_tp_gt1",lambda s:False)
+    sx.take_over_home_cold(scheduler,{"req":req,"hashes":[b"local",b"remote"]})
+    assert len(req.pic_combine)==2
+    assert not hasattr(req,"_pic_recompute_segments")
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_home_takeover_matches_prepared_queue_ownership(monkeypatch, owned):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    source = types.SimpleNamespace(
+        pic_scatter_single_seg=True,
+        pic_scatter_meta={"scatter_room":10,"seg_index":0,"is_local":True,"seg_token_hash":123},
+        kv=types.SimpleNamespace(req_pool_idx=None,mamba_pool_idx=None),
+        full_untruncated_fill_ids=[1,2,3], last_node=object(),
+        pic_segment_entries={b"borrowed":object()},
+        lock=object() if owned else None,
+    )
+    req=types.SimpleNamespace(pic_segments=[(0,3)],pic_combine=[dict(room=10,seg_index=0,is_local=True)],
+        _pic_combine_seg_hashes={0:b"cold"})
+    scheduler=types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}),
+        waiting_queue=[source],result_queue=[])
+    monkeypatch.setattr(sx,"_attn_tp_gt1",lambda s:False)
+    retired=[]
+    monkeypatch.setattr(sx,"_finish_taken_home_scatter",lambda s,r,owner:retired.append(r))
+    sx.take_over_home_cold(scheduler,{"req":req})
+    assert retired == ([] if owned else [source])
+    assert scheduler.waiting_queue == ([source] if owned else [])
+    assert bool(req.pic_combine) == owned
+
+
+def test_home_takeover_keeps_unknown_late_source_gate(monkeypatch):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER","1")
+    req=types.SimpleNamespace(pic_segments=[(0,3)],pic_combine=[dict(room=10,seg_index=0,is_local=True)],
+        _pic_combine_seg_hashes={0:b"cold"})
+    scheduler=types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}),
+        waiting_queue=[],result_queue=[])
+    monkeypatch.setattr(sx,"_attn_tp_gt1",lambda s:False)
+    sx.take_over_home_cold(scheduler,{"req":req})
+    assert len(req.pic_combine)==1
+    assert not hasattr(req,"_pic_recompute_segments")
+
+
+@pytest.mark.parametrize("owner_done", [False, True])
+@pytest.mark.parametrize("abort_owner", [False, True])
+def test_home_takeover_fences_unknown_rpc_and_closes_after_owner(monkeypatch, owner_done, abort_owner):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    monkeypatch.setattr(sx.time, "time", lambda: 100)
+    item = dict(room=10, seg_index=0, is_local=True,
+                seg_token_hash=123, home_takeover_issued_unix_ms=99000)
+    owner = types.SimpleNamespace(pic_segments=[(0,3)], pic_combine=[item],
+        _pic_combine_seg_hashes={0:b"cold"}, _pic_combine_hold_hashes=[])
+    events, streamed = [], []
+    scheduler = types.SimpleNamespace(
+        server_args=types.SimpleNamespace(pic_scatter_timeout_s=30),
+        tree_cache=types.SimpleNamespace(_entries={}, finish=lambda *args: events.append("finish")),
+        waiting_queue=[], result_queue=[],
+        output_streamer=types.SimpleNamespace(stream_output=lambda *args: streamed.append(args)))
+    sx.take_over_home_cold(scheduler, {"req":owner})
+    assert owner.pic_combine == []
+    assert owner._pic_home_fused_spans == {(0,3):123}
+    assert scheduler._pic_home_takeover_fences[(10,0)]["owner"] is owner
+    finish_owner = sx.terminalize_pic_combine if abort_owner else sx.finish_home_takeovers
+    if owner_done:
+        finish_owner(scheduler, owner)
+    source = types.SimpleNamespace(pic_scatter_meta={**item, "scatter_room":10},
+        cache_request_handle=None, return_logprob=False,
+        pic_load_meta={"reservation_id":7})
+    assert sx.take_over_late_home_scatter(scheduler, source)
+    assert sx.take_over_late_home_scatter(scheduler, source)
+    assert events == ["finish"] and len(streamed) == 1
+    assert len(scheduler.__dict__.get("_pic_out_queue", [])) == int(owner_done)
+    finish_owner(scheduler, owner)
+    finish_owner(scheduler, owner)
+    assert len(scheduler._pic_out_queue) == 1
+    assert scheduler._pic_home_takeover_fences[(10,0)]["owner"] is None
+
+
+@pytest.mark.parametrize("fence_retained", [False, True])
+def test_home_takeover_expiry_survives_fence_gc(monkeypatch, fence_retained):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    monkeypatch.setattr(sx.time, "time", lambda: 100)
+    monkeypatch.setattr(sx.time, "monotonic", lambda: 500)
+    monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: False)
+    scheduler = types.SimpleNamespace(
+        server_args=types.SimpleNamespace(pic_scatter_timeout_s=30),
+        _pic_home_takeover_fences={(10,0):dict(owner=None,deadline=99000)},
+        _pic_scatter_next_gc=501 if fence_retained else 0,
+        tree_cache=types.SimpleNamespace(finish=lambda *args:None),
+        output_streamer=types.SimpleNamespace(stream_output=lambda *args:None))
+    sx._expire_scatter_state(scheduler)
+    assert bool(scheduler._pic_home_takeover_fences) == fence_retained
+    source = types.SimpleNamespace(pic_scatter_meta=dict(is_local=True,
+        scatter_room=10, seg_index=0, combine_instance_id=5,
+        home_takeover_issued_unix_ms=60000), cache_request_handle=None,
+        return_logprob=False, pic_load_meta={"reservation_id":7})
+    terminal = []
+    monkeypatch.setattr(sx, "_terminal_without_dma", lambda *args:terminal.append(args))
+    assert sx.take_over_late_home_scatter(scheduler, source)
+    assert sx.take_over_late_home_scatter(scheduler, source)
+    assert len(terminal) == len(scheduler._pic_out_queue) == 1
+
+
+@pytest.mark.parametrize("enabled,issued", [(False, 1), (True, None)])
+def test_home_takeover_ingress_preserves_legacy_and_disabled(monkeypatch, enabled, issued):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1" if enabled else "0")
+    source = types.SimpleNamespace(pic_scatter_meta=dict(is_local=True,
+        home_takeover_issued_unix_ms=issued))
+    assert not sx.take_over_late_home_scatter(types.SimpleNamespace(), source)
+
+
+def test_home_takeover_fence_is_exact_and_keeps_live_owner_past_gc(monkeypatch):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    monkeypatch.setattr(sx.time, "time", lambda: 100)
+    monkeypatch.setattr(sx.time, "monotonic", lambda: 500)
+    monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: False)
+    owner = object()
+    scheduler = types.SimpleNamespace(
+        server_args=types.SimpleNamespace(pic_scatter_timeout_s=30),
+        _pic_home_takeover_fences={(10,0):dict(owner=owner,deadline=99000)})
+    sx._expire_scatter_state(scheduler)
+    assert scheduler._pic_home_takeover_fences[(10,0)]["owner"] is owner
+    for room, seg in [(11,0), (10,1)]:
+        source = types.SimpleNamespace(pic_scatter_meta=dict(is_local=True,
+            scatter_room=room, seg_index=seg, home_takeover_issued_unix_ms=99000))
+        assert not sx.take_over_late_home_scatter(scheduler, source)
+
+
+def test_home_takeover_time_vote_includes_tp_and_cp(monkeypatch):
+    import torch.distributed as dist
+
+    groups = []
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+    def reduce(votes, op, group):
+        groups.append(group)
+        if group == "cp":
+            votes[0] = 1
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    scheduler = types.SimpleNamespace(attn_tp_cpu_group="tp", attn_cp_cpu_group="cp")
+    assert sx._home_takeover_max(scheduler, [0]) == [1]
+    assert groups == ["tp", "cp"]
+
+
+def test_home_takeover_agrees_when_sibling_rank_rpc_is_already_queued(monkeypatch):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    owner = types.SimpleNamespace(pic_segments=[(0,3)],
+        pic_combine=[dict(room=10, seg_index=0, is_local=True,
+            seg_token_hash=123, home_takeover_issued_unix_ms=99000)],
+        _pic_combine_seg_hashes={0:b"cold"})
+    scheduler = types.SimpleNamespace(
+        server_args=types.SimpleNamespace(pic_scatter_timeout_s=30),
+        tree_cache=types.SimpleNamespace(_entries={}), waiting_queue=[], result_queue=[])
+    # The sibling already has a resource-free queued source (state 1).
+    monkeypatch.setattr(sx, "_home_takeover_max", lambda _s, values:
+        [values[0], max(values[1], 1), max(values[2], -1)])
+    sx.take_over_home_cold(scheduler, {"req":owner})
+    assert owner.pic_combine == []
+    assert scheduler._pic_home_takeover_fences[(10,0)]["owner"] is owner
+
+
+def test_home_takeover_cache_hold_release_keeps_reservation_owned():
+    source = types.SimpleNamespace(pic_load_meta={"reservation_id":7})
+    owner = types.SimpleNamespace(pic_combine=[], _pic_combine_hold_hashes=[],
+        _pic_home_taken_sources=[source], _pic_home_takeover_keys=[(10,0)])
+    scheduler = types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}),
+        _pic_home_takeover_fences={(10,0):dict(owner=owner,deadline=100000)})
+    sx.release_combine_holds(scheduler, owner)
+    assert not getattr(owner, "_pic_home_takeover_done", False)
+    assert scheduler._pic_home_takeover_fences[(10,0)]["owner"] is owner
+    assert not scheduler.__dict__.get("_pic_out_queue")
+
+
+
+
+def test_release_cache_holds_keeps_transferred_work_until_owner_finishes():
+    source=types.SimpleNamespace(pic_load_meta={"reservation_id":7})
+    req=types.SimpleNamespace(pic_combine=[],_pic_combine_hold_hashes=[],
+        _pic_home_taken_sources=[source])
+    scheduler=types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}))
+    sx.release_combine_holds(scheduler,req)
+    sx.release_combine_holds(scheduler,req)
+    assert not getattr(req,"_pic_home_takeover_done",False)
+    assert not getattr(source,"_pic_compute_done_emitted",False)
+    sx.finish_home_takeovers(scheduler,req)
+    sx.finish_home_takeovers(scheduler,req)
+    assert req._pic_home_takeover_done
+    assert len(scheduler._pic_out_queue)==1
+
+
+@pytest.mark.parametrize("dma_active",[False,True])
+def test_native_abort_owner_closes_transferred_work_only_after_safe_result(dma_active):
+    class Native:
+        def _retire_aborted_prefill_result(self,req):
+            return not dma_active
+    class Scheduler(NebulaSchedulerMixin,Native):
+        pass
+    scheduler=Scheduler()
+    scheduler.tree_cache=types.SimpleNamespace(_entries={})
+    source=types.SimpleNamespace(pic_load_meta={"reservation_id":7})
+    owner=types.SimpleNamespace(is_pic_combine=True,pic_combine=[],
+        _pic_home_taken_sources=[source],_pic_combine_hold_hashes=[],
+        kv=types.SimpleNamespace(holds_kv=False,holds_mamba=False),
+        disagg_kv_sender=types.SimpleNamespace(is_transfer_active=lambda:dma_active),
+        metadata_buffer_index=-1)
+    scheduler._retire_aborted_prefill_result(owner)
+    scheduler._retire_aborted_prefill_result(owner)
+    assert getattr(owner,"_pic_home_takeover_done",False) == (not dma_active)
+    assert len(scheduler.__dict__.get("_pic_out_queue",[])) == int(not dma_active)
+
+
+@pytest.mark.parametrize("late_before_owner", [False, True])
+@pytest.mark.parametrize("abort_owner", [False, True])
+def test_home_takeover_closes_unknown_wire_reservation_at_owner_finish(monkeypatch, late_before_owner, abort_owner):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    monkeypatch.setattr(sx.time, "time", lambda: 100)
+    load_meta = dict(router_connection_id=1, generation=2, reservation_id=7, closed_frontier=0)
+    item = dict(room=10, seg_index=0, is_local=True, seg_token_hash=123,
+        home_takeover_issued_unix_ms=99000, source_load_meta=load_meta)
+    owner = types.SimpleNamespace(pic_segments=[(0,3)], pic_combine=[item],
+        _pic_combine_seg_hashes={0:b"cold"}, _pic_combine_hold_hashes=[])
+    scheduler = types.SimpleNamespace(
+        server_args=types.SimpleNamespace(pic_scatter_timeout_s=30),
+        tree_cache=types.SimpleNamespace(_entries={}, finish=lambda *args:None),
+        waiting_queue=[], result_queue=[],
+        output_streamer=types.SimpleNamespace(stream_output=lambda *args:None))
+    sx.take_over_home_cold(scheduler, {"req":owner})
+    source = types.SimpleNamespace(pic_scatter_meta={**item, "scatter_room":10},
+        cache_request_handle=None, return_logprob=False, pic_load_meta=load_meta)
+    if late_before_owner:
+        assert sx.take_over_late_home_scatter(scheduler, source)
+    assert scheduler.__dict__.get("_pic_out_queue", []) == []
+    finish = sx.terminalize_pic_combine if abort_owner else sx.finish_home_takeovers
+    finish(scheduler, owner)
+    assert len(scheduler._pic_out_queue) == 1
+    assert scheduler._pic_out_queue[0].pic_load_meta == {**load_meta, "home_takeover_source":True}
+    assert sx.take_over_late_home_scatter(scheduler, source)
+    finish(scheduler, owner)
+    assert len(scheduler._pic_out_queue) == 1
+
+
+def test_home_takeover_wire_meta_does_not_close_active_native_source(monkeypatch):
+    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+    load_meta = dict(router_connection_id=1, generation=2, reservation_id=7, closed_frontier=0)
+    item = dict(room=10, seg_index=0, is_local=True, seg_token_hash=123,
+        home_takeover_issued_unix_ms=99000, source_load_meta=load_meta)
+    source = types.SimpleNamespace(pic_scatter_meta={**item,"scatter_room":10}, pic_load_meta=load_meta)
+    owner = types.SimpleNamespace(pic_segments=[(0,3)], pic_combine=[item], _pic_combine_seg_hashes={0:b"cold"})
+    scheduler = types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}), waiting_queue=[],
+        result_queue=[(types.SimpleNamespace(reqs=[source]),None)])
+    sx.take_over_home_cold(scheduler, {"req":owner})
+    assert owner._pic_home_native_dependencies == {(10,0):source}
+    sx.finish_home_takeovers(scheduler, owner)
+    assert not scheduler.__dict__.get("_pic_home_takeover_fences")
+    assert not scheduler.__dict__.get("_pic_out_queue")
+    assert not getattr(source, "_pic_compute_done_emitted", False)

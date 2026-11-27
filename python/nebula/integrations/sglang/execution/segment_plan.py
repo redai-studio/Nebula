@@ -35,6 +35,26 @@ def cold_recompute_tokens(req, algorithm, *, has_state):
             if span in misses and seg_is_cacheable(req,i) and role == "chunk"}
 
 
+def cache_only_compile_spans(req):
+    """Preserve PC reuse while compiling transferred cold snapshots separately."""
+    spans = getattr(req, "_pic_home_fused_spans", {})
+    if not spans:
+        return []
+    # Token correction may shadow the PC prefix after allocation. Its empty
+    # private slices remain the receipt for work actually owned by this batch.
+    allocated = {span for span, (private, _, _) in
+                 (getattr(req, "pic_miss_segment_slots", None) or {}).items()
+                 if span in spans and private.numel() == 0}
+    prefix = getattr(req, "uni_radix_prefix_len", 0)
+    selected = allocated or {span for span in spans if span[1] <= prefix}
+    if not selected:
+        return []
+    original = getattr(req, "pic_prebase_segments", None) or req.pic_segments
+    roles = getattr(req, "pic_prebase_roles", None) or resolve_segment_roles(req)
+    indices = {tuple(span): index for index, span in enumerate(original)}
+    return [(span, roles[indices[span]]) for span in sorted(selected)]
+
+
 def segment_forward_rows(req, misses, cold_seams, *, scoring, dummy_ids):
     """Describe physical rows without allocating a token or KV tensor."""
     hit_seams = getattr(req, "pic_hit_seam_positions", {})

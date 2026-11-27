@@ -11,7 +11,7 @@ from sglang.srt.utils.common import async_d2h
 
 from nebula.algorithms.interface import FullAttentionPIC
 from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
-from nebula.integrations.sglang.execution.segment_plan import cold_recompute_tokens, scores_independent_hits
+from nebula.integrations.sglang.execution.segment_plan import cache_only_compile_spans, cold_recompute_tokens, scores_independent_hits
 from nebula.integrations.sglang.serving.request import uses_only_pic_cache
 from nebula.integrations.sglang.serving.segments import (
     resolve_segment_roles, seg_is_cacheable, segment_dummy_ids,
@@ -41,6 +41,7 @@ class MissStorage:
     public: bool
     state: bool
     temporary_tokens: int = 0
+    private: bool = True
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,14 @@ def resolve_request_storage(req, algorithm, *, has_state, min_tokens, dummy_ids=
         if cacheable and not public and ((scores_hits and role == "chunk") or cold_seams.get((start,end))):
             temporary += end-start  # Independent compile and global scoring cannot alias KV.
         misses.append(MissStorage(start, end, public, has_state and public, temporary))
+    for (start, end), role in cache_only_compile_spans(req):
+        sub_min = not rope and min_tokens > 0 and end - start < min_tokens
+        public = not sub_min
+        temporary = len(segment_dummy_ids(dummy_ids, role, local=True))
+        if not public:
+            temporary += end - start
+        misses.append(MissStorage(start, end, public, has_state and public,
+                                  temporary, private=False))
     hits = [
         HitStorage(
             start, end, req.pic_segment_entries[key].full_kv_slots,
@@ -163,7 +172,7 @@ def pic_alloc_for_extend(batch, requirements):
     req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
     req_pool_indices_device = req_pool_indices_cpu.to(device, non_blocking=True)
 
-    total_private = sum(m.end - m.start for r in requirements for m in r.misses)
+    total_private = sum(m.end - m.start for r in requirements for m in r.misses if m.private)
     total_public = sum(m.end - m.start for r in requirements for m in r.misses if m.public)
     total_hit = sum(h.end - h.start for r in requirements for h in r.hits if h.private)
     total_temporary = sum(m.temporary_tokens for r in requirements for m in r.misses)
@@ -200,7 +209,8 @@ def pic_alloc_for_extend(batch, requirements):
         for miss in storage.misses:
             start, end = miss.start, miss.end
             n = end - start
-            private = private_pool[private_cursor:private_cursor + n].clone()
+            private = (private_pool[private_cursor:private_cursor + n].clone()
+                       if miss.private else private_pool[:0])
             if miss.public:
                 public = public_pool[public_cursor:public_cursor + n].clone()
                 public_cursor += n
@@ -217,10 +227,11 @@ def pic_alloc_for_extend(batch, requirements):
             if miss.temporary_tokens:
                 req.pic_segment_workspace[(start, end)] = temporary_pool[temporary_cursor:temporary_cursor + miss.temporary_tokens].clone()
                 temporary_cursor += miss.temporary_tokens
-            req.pic_inflight_tokens += n + (n if public is not None else 0) + miss.temporary_tokens
+            req.pic_inflight_tokens += private.numel() + (n if public is not None else 0) + miss.temporary_tokens
             req.pic_inflight_mamba += int(state is not None)
-            batch.req_to_token_pool.write((req_idx, slice(start, end)), private)
-            private_cursor += n
+            if miss.private:
+                batch.req_to_token_pool.write((req_idx, slice(start, end)), private)
+                private_cursor += n
         total_mamba += req.pic_inflight_mamba
 
     if any(storage.forward_positions is not None for storage in requirements):

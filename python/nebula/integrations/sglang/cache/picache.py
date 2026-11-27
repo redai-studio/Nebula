@@ -1045,15 +1045,20 @@ class PICache(BasePrefixCache):
         Pre-condition (set by pic_alloc_for_extend), unified across all policies:
           req.pic_miss_segment_slots[(s, e)] = (private, public_or_None, mamba_or_None)
         A cacheable (non-sub-min) miss seg has public + mamba; the query and
-        sub-min segs are private-only (public is None). The cache entry owns the
-        public slots (entry.full_kv_slots = public); the private slots stay with
+        sub-min segs are private-only (public is None). Cache-only compilation
+        behind a reused PC prefix has an empty private slice and separate public
+        storage. The cache entry owns the public slots (entry.full_kv_slots = public); the private slots stay with
         the request (req_to_token points at them) and are freed at finish.
 
         Publication holds follow the execution-provided storage lifetime contract.
         """
         # Native result processing has joined the forward stream before publication.
         self.release_segment_workspace(req)
-        miss_segments: List = getattr(req, "pic_miss_segments", []) or []
+        miss_segments: List = list(getattr(req, "pic_miss_segments", []) or [])
+        from nebula.integrations.sglang.execution.segment_plan import cache_only_compile_spans
+
+        miss_segments.extend(span for span, _ in cache_only_compile_spans(req)
+                             if span not in miss_segments)
         miss_slots: Dict = getattr(req, "pic_miss_segment_slots", {}) or {}
         if not miss_slots:
             return
@@ -1089,7 +1094,12 @@ class PICache(BasePrefixCache):
             # is (private, public_or_None, mamba_or_None) regardless of policy.
             _private_slots, public_slots, mamba_slot = slot_tuple
             inline_fallback = (start, end) in inline_recompute
-            if ((getattr(req, "is_pic_combine", False) and not inline_fallback)
+            fused = getattr(req, "_pic_home_fused_spans", {})
+            independent_fused = (
+                (start, end) in fused
+                and (start, end) in getattr(req, "_pic_independent_compile_spans", ())
+            )
+            if ((getattr(req, "is_pic_combine", False) and not (inline_fallback or independent_fused))
                     or (min_tokens > 0 and end - start < min_tokens)):
                 # Keep request-private KV; discard snapshots ineligible for reuse.
                 if public_slots is not None:
@@ -1103,8 +1113,9 @@ class PICache(BasePrefixCache):
                 settled.add((start, end))
                 continue
             seg_ids = _segment_token_ids(req.origin_input_ids, start, end)
-            seg_hash = self.segment_key(req, (start, end))
-            seg_token_hash = (self._seg_token_hash_from_ids(seg_ids)
+            seg_hash = self.segment_key(req, (start, end), original=independent_fused)
+            seg_token_hash = (fused[(start, end)] if independent_fused
+                              else self._seg_token_hash_from_ids(seg_ids)
                               if inline_fallback else _scatter_seg_token_hash)
             assert public_slots is not None, (
                 "cacheable miss segment must have a public slot"
@@ -1133,7 +1144,7 @@ class PICache(BasePrefixCache):
                 settled.add((start, end))
             else:
                 if (self.mamba_allocator is None and not self.algorithm.settings.position_correction
-                        and not inline_fallback):
+                        and not (inline_fallback or independent_fused)):
                     # Native full-attention kernels write only request-private KV.
                     allocation.copy_kv_slots(
                         self.token_to_kv_pool_allocator, kv_slots, _private_slots
@@ -1144,7 +1155,7 @@ class PICache(BasePrefixCache):
                     kv_slots,
                     mamba_slot,
                     seg_token_hash=seg_token_hash,
-                    allow_transient=inline_fallback or getattr(req, "pic_scatter_single_seg", False),
+                    allow_transient=inline_fallback or independent_fused or getattr(req, "pic_scatter_single_seg", False),
                 )
                 if entry is None:
                     self.token_to_kv_pool_allocator.free(kv_slots)

@@ -135,6 +135,7 @@ def test_incomplete_or_failed_compute_never_reports_cache_feedback(monkeypatch, 
         control_plane.emit_pic_compute_done_once(scheduler, req)
     elif path == "nonfinal":
         assert getattr(scheduler, "_pic_out_queue", []) == []
+        assert not getattr(req, "_pic_home_takeover_done", False)
         req.inflight_middle_chunks = 0
         control_plane.emit_deferred_pic_compute_done_once(scheduler, req)
     [event] = scheduler._pic_out_queue

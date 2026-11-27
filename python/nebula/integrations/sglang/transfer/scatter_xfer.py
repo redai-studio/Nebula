@@ -388,7 +388,9 @@ def prealloc_and_push_handles(scheduler, req):
 def combine_gate_hashes(req):
     """Hashes still owned by live local/remote scatter legs."""
     seg_hashes = getattr(req, "_pic_combine_seg_hashes", {})
-    return [seg_hashes[item["seg_index"]] for item in req.pic_combine]
+    dependencies = getattr(req, "_pic_home_native_dependencies", {})
+    return [seg_hashes[item["seg_index"]] for item in req.pic_combine
+            if (item["room"], item["seg_index"]) not in dependencies]
 
 
 def remember_handle_key(scheduler, key):
@@ -422,6 +424,11 @@ def _expire_scatter_state(scheduler):
     for key, deadline in list(seen.items()):
         if deadline <= now:
             seen.pop(key, None)
+    fences = scheduler.__dict__.get("_pic_home_takeover_fences", {})
+    wall_ms = time.time() * 1000
+    for key, fence in list(fences.items()):
+        if fence["owner"] is None and fence["deadline"] <= wall_ms:
+            fences.pop(key, None)
     # Retry confirmed terminal cleanup; elapsed time cannot fence a remote DMA.
     if not _attn_tp_gt1(scheduler):
         _reclaim_quarantine(scheduler, lambda key, info: info.get("dma_terminal", False))
@@ -459,7 +466,7 @@ def _reclaim_quarantine(scheduler, ready):
 
 
 def release_combine_holds(scheduler, req):
-    """Release exactly the cache holds acquired for this combine request."""
+    """Release cache holds, including admission retries that still own work."""
     entries = scheduler.tree_cache._entries
     hold_hashes = getattr(req, "_pic_combine_hold_hashes", [])
     for seg_hash in hold_hashes:
@@ -503,7 +510,27 @@ def cleanup_aborted_combine(scheduler, req):
     return quarantined
 
 
+def finish_home_takeovers(scheduler, req):
+    """Close transferred work only at the owner's actual terminal boundary."""
+    req._pic_home_takeover_done = True
+    for key in req.__dict__.pop("_pic_home_takeover_keys", []):
+        fence = scheduler.__dict__.get("_pic_home_takeover_fences", {}).get(key)
+        if fence is not None and fence["owner"] is req:
+            emit_pic_compute_done_once(scheduler, fence)
+            fence["owner"] = None
+    for source in req.__dict__.pop("_pic_home_taken_sources", []):
+        meta = getattr(source, "pic_scatter_meta", None) or {}
+        fence = scheduler.__dict__.get("_pic_home_takeover_fences", {}).get(
+            (meta.get("scatter_room"), meta.get("seg_index"))
+        )
+        if fence is not None and fence.get("_pic_compute_done_emitted", False):
+            source._pic_compute_done_emitted = True
+        else:
+            emit_pic_compute_done_once(scheduler, source)
+
+
 def terminalize_pic_combine(scheduler, req):
+    finish_home_takeovers(scheduler, req)
     emit_pic_compute_done_once(scheduler, req)
     return cleanup_aborted_combine(scheduler, req)
 
@@ -555,11 +582,13 @@ def abort_parked_combines(scheduler, abort_req):
             _abort_parked_entry(scheduler, parked, entry, abort_req)
 
 
-def combine_ready(scheduler, req, hashes):
+def combine_ready(scheduler, req, hashes, *, ignore_keys=()):
     """Return true only after this combine's own local/remote arrivals land."""
     if not all(seg_hash in scheduler.tree_cache._entries for seg_hash in hashes):
         return False
-    keys = _combine_keys(req)
+    keys = _combine_keys(req) - set(ignore_keys) - set(
+        getattr(req, "_pic_home_native_dependencies", {})
+    )
     pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
     if any(key in pending for key in keys):
         return False
@@ -571,6 +600,199 @@ def combine_ready(scheduler, req, hashes):
         and not claim["held"]
         for key in keys
     )
+
+
+
+def _unstarted_home_scatter(req):
+    """A rejected prefix match borrows metadata but owns no execution state."""
+    kv = getattr(req, "kv", None)
+    return (
+        getattr(req, "pic_scatter_single_seg", False)
+        and kv is not None
+        and getattr(kv, "req_pool_idx", None) is None
+        and getattr(kv, "mamba_pool_idx", None) is None
+        and not getattr(req, "is_retracted", False)
+        and getattr(req, "to_finish", None) is None
+        and getattr(req, "finished_reason", None) is None
+        and getattr(req, "session", None) is None
+        and getattr(req, "lock", None) is None
+        and getattr(req, "_pic_radix_lock", None) is None
+        and not getattr(req, "output_ids", ())
+        and not getattr(req, "inflight_middle_chunks", 0)
+        and not getattr(req, "pic_inflight_tokens", 0)
+        and not getattr(req, "pic_inflight_mamba", 0)
+        and not getattr(req, "pic_entry_locks", {})
+        and not getattr(req, "pic_miss_segment_slots", {})
+        and not getattr(req, "pic_owned_hit_slots", {})
+        and not getattr(req, "pic_borrowed_hit_slots", {})
+        and not getattr(req, "pic_segment_workspace", {})
+    )
+
+def _finish_taken_home_scatter(scheduler, req, owner):
+    """Retire an unstarted scatter after its exact room moved to combine."""
+    from sglang.srt.managers.schedule_batch import FINISH_LENGTH
+    from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+
+    if getattr(req, "_pic_home_taken", False):
+        return
+    req._pic_home_taken = True
+    meta = getattr(req, "pic_scatter_meta", None) or {}
+    fence = scheduler.__dict__.get("_pic_home_takeover_fences", {}).get(
+        (meta.get("scatter_room"), meta.get("seg_index"))
+    )
+    if fence is not None and fence.get("_pic_compute_done_emitted", False):
+        req._pic_compute_done_emitted = True
+    scheduler.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+    if owner is not None and not getattr(owner, "_pic_home_takeover_done", False):
+        owner.__dict__.setdefault("_pic_home_taken_sources", []).append(req)
+    else:
+        emit_pic_compute_done_once(scheduler, req)
+    req.finished_reason = FINISH_LENGTH(length=0)
+    scheduler.output_streamer.stream_output([req], req.return_logprob)
+
+
+
+def _home_takeover_max(scheduler, values):
+    """Agree time-sensitive admission and takeover on both attention groups."""
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return values
+    votes = torch.tensor(values, dtype=torch.int32, device="cpu")
+    for name in ("attn_tp_cpu_group", "attn_cp_cpu_group"):
+        group = getattr(scheduler, name, None)
+        if group is not None and dist.get_world_size(group) > 1:
+            dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=group)
+    return votes.tolist()
+
+
+def _home_takeover_deadline(scheduler, meta):
+    issued = meta.get("home_takeover_issued_unix_ms")
+    if type(issued) is int and issued > 0:
+        return issued + scheduler.server_args.pic_scatter_timeout_s * 1000
+    return None
+
+
+def take_over_late_home_scatter(scheduler, req):
+    """Fence a late RPC before cache matching or execution allocation."""
+    if os.environ.get("NEBULA_HOME_COLD_TAKEOVER", "0") != "1":
+        return False
+    meta = getattr(req, "pic_scatter_meta", None) or {}
+    deadline = _home_takeover_deadline(scheduler, meta)
+    if not meta.get("is_local") or deadline is None:
+        return False
+    expired = _home_takeover_max(scheduler, [int(time.time() * 1000 >= deadline)])[0]
+    key = (meta.get("scatter_room"), meta.get("seg_index"))
+    fence = scheduler.__dict__.get("_pic_home_takeover_fences", {}).get(key)
+    if fence is not None and fence["owner"] is not None:
+        _finish_taken_home_scatter(scheduler, req, fence["owner"])
+        return True
+    # A finished fence may already be GC'd on a sibling TP rank; both must
+    # take the same no-DMA terminal path after the agreed wire deadline.
+    if expired:
+        terminalize_pic_scatter_before_dma(scheduler, req, "home scatter wire deadline expired")
+        _finish_taken_home_scatter(scheduler, req, None)
+        return True
+    if fence is not None:
+        _finish_taken_home_scatter(scheduler, req, None)
+        return True
+    return False
+
+
+def take_over_home_cold(scheduler, parked_entry):
+    """Once remote data lands, move unstarted home work into the combine.
+
+    PIC v1 disables chunking. Submitted whole-segment forwards retain every
+    slot and publish through their native result callback; admission waits for
+    that callback, rather than duplicating their compute in the combine.
+    """
+    if os.environ.get("NEBULA_HOME_COLD_TAKEOVER", "0") != "1":
+        return
+    req = parked_entry["req"]
+    local = {(item["room"], item["seg_index"]): item
+             for item in req.pic_combine if item.get("is_local", False)}
+    if not local:
+        return
+    dependencies = getattr(req, "_pic_home_native_dependencies", {})
+    keys = parked_entry.get("combine_keys", sorted(_combine_keys(req)))
+    hashes = getattr(req, "_pic_combine_seg_hashes", {})
+    remote_hashes = [hashes[item["seg_index"]] for item in req.pic_combine
+                     if not item.get("is_local", False)]
+    remote_ready = combine_ready(scheduler, req, remote_hashes, ignore_keys=local)
+    queued = {}
+    present = set()
+    for source in getattr(scheduler, "waiting_queue", ()):
+        meta = getattr(source, "pic_scatter_meta", None) or {}
+        key = (meta.get("scatter_room"), meta.get("seg_index"))
+        if key in local:
+            present.add(key)
+            if _unstarted_home_scatter(source):
+                queued[key] = source
+    active = {}
+    for batch, _ in getattr(scheduler, "result_queue", ()):
+        for source in batch.reqs:
+            meta = getattr(source, "pic_scatter_meta", None) or {}
+            key = (meta.get("scatter_room"), meta.get("seg_index"))
+            if key in local:
+                active[key] = source
+    states = []
+    for key in keys:
+        if key not in local or hashes.get(key[1]) in scheduler.tree_cache._entries:
+            states.append(0)
+        elif key in dependencies or key in active:
+            states.append(2)
+        elif key in queued:
+            states.append(1)
+        elif (key not in present
+              and _home_takeover_deadline(scheduler, local[key]) is not None
+              and "seg_token_hash" in local[key]):
+            states.append(1)
+        else:
+            # Legacy RPCs without a wire horizon, and queued requests still
+            # owning execution state, retain their gate.
+            states.append(0)
+    # Fixed preallocation key order; both extrema must agree before any
+    # rank changes request/slot ownership. Remote completion is also TP/CP-wide.
+    values = _home_takeover_max(
+        scheduler, [int(not remote_ready)] + states + [-x for x in states]
+    )
+    remote_ready = not values[0]
+    width = len(states)
+    states = [hi if hi == -lo else 0 for hi, lo in
+              zip(values[1:1+width], values[1+width:])]
+    if not remote_ready:
+        return
+    for key, state in zip(keys, states):
+        if state == 2:
+            req.__dict__.setdefault("_pic_home_native_dependencies", {})[key] = (
+                dependencies.get(key) or active[key]
+            )
+        elif state == 1:
+            item = local[key]
+            deadline = _home_takeover_deadline(scheduler, item)
+            if deadline is not None:
+                # Install before gate removal; ingress and takeover run on the
+                # same scheduler thread, so no RPC can enter the gap.
+                scheduler.__dict__.setdefault("_pic_home_takeover_fences", {})[key] = {
+                    "owner": req, "deadline": deadline,
+                    "pic_load_meta": item.get("source_load_meta"),
+                }
+                req.__dict__.setdefault("_pic_home_takeover_keys", []).append(key)
+            source = queued.get(key)
+            if source is not None:
+                scheduler.waiting_queue.remove(source)
+                _finish_taken_home_scatter(scheduler, source, req)
+                seg_token_hash = source.pic_scatter_meta["seg_token_hash"]
+            else:
+                seg_token_hash = item["seg_token_hash"]
+            span = tuple(req.pic_segments[key[1]])
+            req.__dict__.setdefault("_pic_home_fused_spans", {})[span] = seg_token_hash
+            # Unstarted sources have no KV, mamba, or publication ownership.
+            scheduler.__dict__.get("_pic_local_hold_claims", {}).pop(key, None)
+            req.__dict__.setdefault("_pic_home_taken_segments", set()).add(key[1])
+            req.pic_combine = [item for item in req.pic_combine
+                               if (item["room"], item["seg_index"]) != key]
+    parked_entry["hashes"] = combine_gate_hashes(req)
 
 
 def _finish_pending_cleanup(scheduler, info, *, free_slots):
@@ -835,6 +1057,7 @@ def _try_release_combines(scheduler, *, periodic=False):
                         quarantine=True,
                     )
 
+        take_over_home_cold(scheduler, entry)
         room = getattr(req, "bootstrap_room", None)
         if room is not None and manager.is_room_aborted(room):
             from sglang.srt.managers.io_struct import AbortReq
@@ -885,6 +1108,7 @@ def _release_combines_lockstep(scheduler, rooms):
     keys_per_entry = []
     kwidths = []
     for entry in entries:
+        take_over_home_cold(scheduler, entry)
         req = entry["req"]
         # combine_keys is the rank-invariant snapshot; combine gating always sets
         # it when attn-TP>1 (the only path that reaches here).
@@ -907,7 +1131,8 @@ def _release_combines_lockstep(scheduler, rooms):
                 if k in pending or seg_hashes.get(k[1]) not in scheduler.tree_cache._entries
             }
         removed = set(keys) - set(_combine_keys(req))
-        recompute = getattr(req, "_pic_recompute_segments", ())
+        recompute = (set(getattr(req, "_pic_recompute_segments", ()))
+                     | set(getattr(req, "_pic_home_taken_segments", ())))
         max_vec.extend(int(k in terminal_errors or k in missing
                           or (k in removed and k[1] not in recompute)) for k in keys)
 
@@ -1690,6 +1915,7 @@ def pic_scatter_retire(scheduler, req, seg_hash, *, recomputed: bool):
         if ent is not None and ent.lock_ref > 0:
             release_segment_lock(scheduler.tree_cache, ent)
     req.finished_reason = FINISH_LENGTH(length=0)
+    req._pic_home_retired = True
     scheduler.output_streamer.stream_output([req], req.return_logprob)
 
 

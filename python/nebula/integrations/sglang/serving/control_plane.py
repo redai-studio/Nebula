@@ -18,6 +18,16 @@ def dispatch_handle_envelope(scheduler, target_instance_id, handles):
 
 
 def emit_pic_compute_done_once(scheduler, req):
+    # An exact home-takeover fence can own source wire metadata before its Req arrives.
+    if isinstance(req, dict):
+        meta = req.get("pic_load_meta")
+        if not meta or req.get("_pic_compute_done_emitted", False):
+            return False
+        req["_pic_compute_done_emitted"] = True
+        scheduler.__dict__.setdefault("_pic_out_queue", []).append(
+            PicLoadEventOut(pic_load_meta={**meta, "home_takeover_source": True})
+        )
+        return True
     meta = getattr(req, "pic_load_meta", None)
     if (
         not meta

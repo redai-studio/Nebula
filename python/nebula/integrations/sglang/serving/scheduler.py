@@ -303,6 +303,7 @@ class NebulaSchedulerMixin:
 
     def _pic_park_combine_until_ready(self, req):
         from nebula.integrations.sglang.transfer.scatter_xfer import (
+            _attn_tp_gt1,
             combine_gate_hashes,
             combine_ready,
             prealloc_and_push_handles,
@@ -322,6 +323,10 @@ class NebulaSchedulerMixin:
         # Preallocation is transactional. Failed/terminal legs are removed
         # first and become ordinary local PIC misses.
         prealloc_and_push_handles(self, req)
+        if not _attn_tp_gt1(self):
+            from nebula.integrations.sglang.transfer.scatter_xfer import take_over_home_cold
+
+            take_over_home_cold(self, {"req": req})
         gated = combine_gate_hashes(req)
         req._pic_combine_hashes = gated
         req.is_pic_combine = True
@@ -415,6 +420,12 @@ class NebulaSchedulerMixin:
     def _pic_enqueue_request(self, req: Req, is_retracted: bool = False):
         from sglang.srt.disaggregation.utils import DisaggregationMode
 
+        if getattr(req, "pic_scatter_single_seg", False) and not is_retracted:
+            from nebula.integrations.sglang.transfer.scatter_xfer import take_over_late_home_scatter
+
+            if take_over_late_home_scatter(self, req):
+                return True
+
         terminal_reason = getattr(req, "to_finish", None) or getattr(
             req, "finished_reason", None
         )
@@ -502,6 +513,7 @@ class NebulaSchedulerMixin:
         # The completed combine is the sole owner allowed to release its holds.
         if getattr(req, "is_pic_combine", False):
             from nebula.integrations.sglang.transfer.scatter_xfer import (
+                finish_home_takeovers,
                 pic_combine_cached_tokens,
                 release_combine_holds,
             )
@@ -516,12 +528,68 @@ class NebulaSchedulerMixin:
                 and getattr(req, "discard_output_reason", None) is None
             )
             emit_pic_compute_done_once(self, req)
+            if getattr(req, "inflight_middle_chunks", 0) <= 0:
+                finish_home_takeovers(self, req)
             release_combine_holds(self, req)
             # Rebill recomputed segments before native metadata reaches decode.
             req.cached_tokens = pic_combine_cached_tokens(self, req)
         return False
 
+    def _retire_aborted_prefill_result(self, req):
+        retired = super()._retire_aborted_prefill_result(req)
+        meta = getattr(req, "pic_scatter_meta", None) or {}
+        sender = getattr(req, "disagg_kv_sender", None)
+        dma_active = sender is not None and getattr(
+            sender, "is_transfer_active", lambda: False
+        )()
+        if (not req.kv.holds_kv and not req.kv.holds_mamba and not dma_active
+                and getattr(req, "metadata_buffer_index", -1) < 0):
+            # This hook runs after native result synchronization, including
+            # the case where an earlier abort already freed its resources.
+            if meta.get("is_local"):
+                from nebula.integrations.sglang.serving.control_plane import emit_pic_compute_done_once
+
+                req._pic_home_retired = True
+                req._pic_home_failed = True
+                emit_pic_compute_done_once(self, req)
+            if getattr(req, "is_pic_combine", False):
+                from nebula.integrations.sglang.transfer.scatter_xfer import terminalize_pic_combine
+
+                terminalize_pic_combine(self, req)
+        return retired
+
     def _pic_check_scatter_admission(self, req, scatter_hashes):
+        dependencies = getattr(req, "_pic_home_native_dependencies", None)
+        if dependencies:
+            # Native overlap admits before resolving the previous GPU result.
+            # Its exact producer must publish and retire before prefix matching.
+            from nebula.integrations.sglang.transfer.scatter_xfer import (
+                _attn_tp_gt1, _fallback_terminal_segment,
+            )
+
+            keys = sorted(dependencies)
+            ready = all(getattr(source, "_pic_home_retired", False)
+                        for source in dependencies.values())
+            failed = [int(getattr(dependencies[key], "_pic_home_failed", False))
+                      for key in keys]
+            if _attn_tp_gt1(self):
+                import torch
+                import torch.distributed as dist
+
+                votes = torch.tensor([int(not ready)] + failed,
+                                     dtype=torch.int32, device="cpu")
+                dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=self.attn_tp_cpu_group)
+                dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=self.attn_cp_cpu_group)
+                values = votes.tolist()
+                ready, failed = not values[0], values[1:]
+            if not ready:
+                return None, True
+            for key, did_fail in zip(keys, failed):
+                if did_fail:
+                    _fallback_terminal_segment(self, {"req": req}, key,
+                                               "native home scatter aborted")
+                    self.__dict__.get("_pic_scatter_terminal_errors", {}).pop(key, None)
+            req._pic_home_native_dependencies = {}
         if scatter_hashes is None or not getattr(req, "pic_scatter_single_seg", False):
             return None, False
 

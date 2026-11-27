@@ -7,6 +7,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import os
 import threading
 from typing import Any, Dict, Tuple
 
@@ -37,6 +38,7 @@ class _PicLoadWork:
     state: str
     payload: Any = None
     startup: Any = None
+    home_takeover_owner: Any = None
 
 
 def _pic_handle_request(request_type, payload):
@@ -168,6 +170,10 @@ class PicWorkerMixin:
 
         # ponytail: one lock plus an O(n) tombstone scan; shard only if measured.
         for key, work in list(self._pic_load_work.items()):
+            if (work.state == "REGISTERING" and work.startup is None
+                    and work.home_takeover_owner is not None
+                    and work.home_takeover_owner.state in ("COMPLETED", "FENCED")):
+                work.state = "FENCED"
             if (
                 key[0] == router_id
                 and key[1] == generation
@@ -177,10 +183,16 @@ class PicWorkerMixin:
                 del self._pic_load_work[key]
         return True
 
-    def _pic_load_register(self, meta, candidate_future=None):
+    def _pic_load_register(self, meta, candidate_future=None, *, home_takeover_owner=None):
         key, frontier = self._pic_load_key(meta)
         router_id, generation, reservation_id = key
         with self._pic_load_lock:
+            if home_takeover_owner is not None:
+                owner_key = next((k for k, work in self._pic_load_work.items()
+                                  if work is home_takeover_owner), None)
+                if (owner_key is None or owner_key[:2] != key[:2] or owner_key == key
+                        or home_takeover_owner.state not in ("REGISTERING", "OWNED")):
+                    return key, _PicLoadWork(state="FENCED")
             if not self._pic_load_observe_scope_locked(router_id, generation, frontier):
                 return key, _PicLoadWork(state="FENCED")
             if reservation_id <= self._pic_load_scopes[router_id][1]:
@@ -188,8 +200,18 @@ class PicWorkerMixin:
             work = self._pic_load_work.get(key)
             if work is None:
                 work = self._pic_load_work[key] = _PicLoadWork(
-                    state="REGISTERING", startup=candidate_future
+                    state="REGISTERING", startup=candidate_future,
+                    home_takeover_owner=home_takeover_owner,
                 )
+            elif (work.state == "REGISTERING" and work.startup is None
+                  and work.home_takeover_owner is not None):
+                if work.home_takeover_owner.state in ("COMPLETED", "FENCED"):
+                    work.state = "FENCED"
+                elif candidate_future is not None:
+                    # The real source claims its original reservation once and
+                    # still submits early scatter independently of the combine.
+                    work.startup = candidate_future
+                    work.home_takeover_owner = None
             elif (
                 work.state == "FENCED"
                 and work.startup is not None
@@ -224,15 +246,24 @@ class PicWorkerMixin:
                 self._pic_load_work.pop(key, None)
             return work
 
-    def _pic_load_complete(self, key, payload):
+    def _pic_load_complete(self, key, payload, *, home_takeover_source=False):
         with self._pic_load_lock:
             scope = self._pic_load_scopes.get(key[0])
             work = self._pic_load_work.get(key)
-            if scope is None or scope[0] != key[1] or work is None:
+            if scope is None or scope[0] != key[1]:
                 return _PicLoadWork(state="FENCED")
-            if work.state in ("REGISTERING", "OWNED"):
+            if work is None:
+                if not home_takeover_source or key[2] <= scope[1]:
+                    return _PicLoadWork(state="FENCED")
+                # Only a scheduler-certified transferred source may complete
+                # before registration; existing scope/frontier fencing remains.
+                work = self._pic_load_work[key] = _PicLoadWork(state="REGISTERING")
+            if (work.state in ("REGISTERING", "OWNED")
+                    or (home_takeover_source and work.state == "FENCED"
+                        and work.home_takeover_owner is not None)):
                 work.state = "COMPLETED"
                 work.payload = payload
+                work.home_takeover_owner = None
             if work.state in ("COMPLETED", "FENCED") and key[2] <= scope[1]:
                 self._pic_load_work.pop(key, None)
             return work
@@ -335,6 +366,10 @@ class PicWorkerMixin:
                 if key[2] > self._pic_load_scopes[router_id][1]:
                     self._pic_load_work[key] = _PicLoadWork(state="FENCED")
                 return {"success": True, "status": "no_work_fenced"}
+            if (work.state == "REGISTERING" and work.startup is None
+                    and work.home_takeover_owner is not None
+                    and work.home_takeover_owner.state in ("COMPLETED", "FENCED")):
+                work.state = "FENCED"
             if work.state in ("REGISTERING", "OWNED"):
                 return {"success": True, "status": "running"}
             if work.state == "COMPLETED":
@@ -712,7 +747,15 @@ class PicWorkerMixin:
                     except Exception as e:
                         logger.error("invalid PIC compute completion: %s", e)
                         continue
-                    self._pic_load_complete(key, payload)
+                    completed = self._pic_load_complete(
+                        key, payload,
+                        home_takeover_source=item.pic_load_meta.get("home_takeover_source") is True,
+                    )
+                    if completed.state == "COMPLETED" and completed.payload is not payload:
+                        continue
+                    scope = self._pic_load_scopes.get(key[0])
+                    if scope is not None and scope[0] == key[1] and key[2] <= scope[1]:
+                        continue
                     completions_by_router.setdefault(key[0], []).append((key, payload))
                 elif isinstance(item, PicResidencyDeltaOut):
                     residency.append(
@@ -836,6 +879,30 @@ class PicPrefillMixin:
         results = None
         if pic_load_meta is None or pic_load_leader:
             try:
+                if pic_load_leader and os.environ.get("NEBULA_HOME_COLD_TAKEOVER", "0") == "1":
+                    for item in pic_kwargs.get("pic_combine") or []:
+                        source_meta = item.get("source_load_meta")
+                        if not item.get("is_local") or not source_meta:
+                            continue
+                        source_key, _ = self._pic_load_key(source_meta)
+                        if source_key[:2] != pic_load_key[:2]:
+                            continue
+                        _, source_work = self._pic_load_register(
+                            source_meta, home_takeover_owner=pic_load_work,
+                        )
+                        if source_work.state == "FENCED":
+                            # WORK_CLOSE may already have fenced the old source.
+                            # Preserve the existing terminal-leg local fallback.
+                            from sglang.srt.managers.io_struct import PicScatterHandleReq
+
+                            terminal = _pic_handle_request(PicScatterHandleReq, dict(
+                                room=item["room"], seg_index=item["seg_index"],
+                                combine_instance_id=item["combine_instance_id"],
+                                terminal_error="home source reservation already fenced",
+                            ))
+                            result = await self.engine.tokenizer_manager.pic_scatter_handle(terminal)
+                            if result is not None and getattr(result, "ok", True) is not True:
+                                raise RuntimeError(getattr(result, "error", "PIC terminal handoff failed"))
                 results, submitted_request_id = await submit()
             except BaseException as error:
                 if pic_load_meta is None:

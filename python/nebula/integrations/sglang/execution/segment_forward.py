@@ -9,8 +9,10 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from nebula.integrations.sglang.serving.segments import segment_dummy_ids
+
 from nebula.integrations.sglang.execution.segment_plan import (
-    cold_recompute_tokens, cold_seam_length, independent_hit_segments, segment_forward_rows,
+    cache_only_compile_spans, cold_recompute_tokens, cold_seam_length, independent_hit_segments, segment_forward_rows,
 )
 
 
@@ -25,6 +27,7 @@ class SegmentWork:
     real_row_start: int
     row_end: int
     real_positions: tuple[int, ...]
+    cache_only: bool = False
 
 
 @dataclass
@@ -106,6 +109,7 @@ def build_segment_forward(batch, forward_batch, *, score_hits=False):
     logical_lengths = forward_batch.seq_lens_cpu.tolist()
     for request_index, (req, logical_length) in enumerate(zip(batch.reqs, logical_lengths)):
         base = len(tokens)
+        req._pic_independent_compile_spans = set()
         fill = req.get_fill_ids()
         misses = set(req.pic_miss_segments)
         seams = getattr(req, 'pic_hit_seam_positions', {})
@@ -115,7 +119,7 @@ def build_segment_forward(batch, forward_batch, *, score_hits=False):
         row_slots = batch.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :logical_length]
         covered = set()
 
-        def add(span, role, kind, real_positions, dummy_ids=(), *, local):
+        def add(span, role, kind, real_positions, dummy_ids=(), *, local, cache_only=False):
             if kind == 'compile':
                 private, public, _ = req.pic_miss_segment_slots[span]
                 workspace = req.pic_segment_workspace.get(span, private[:0])
@@ -135,14 +139,20 @@ def build_segment_forward(batch, forward_batch, *, score_hits=False):
             tokens.extend(dummy_ids)
             tokens.extend(fill[p] for p in real_positions)
             if kind == 'compile':
+                req._pic_independent_compile_spans.add(span)
                 positions.extend(range(len(dummy_ids) + len(real_positions)))
             else:
                 positions.extend(real_positions)
             real_start = row_start + len(dummy_ids)
             covered.update(real_positions)
             works.append(SegmentWork(request_index, span, role, local, kind, row_start, real_start,
-                                     len(tokens), real_positions))
+                                     len(tokens), real_positions, cache_only))
             locations.append(write_slots)
+
+        for span, role in cache_only_compile_spans(req):
+            add(span, role, "compile", tuple(range(*span)),
+                segment_dummy_ids(dummy_ids, role, local=True),
+                local=True, cache_only=True)
 
         scoring = score_hits and bool(independent_hit_segments(req))
         for span, role, local, kind, real_positions, dummy in segment_forward_rows(

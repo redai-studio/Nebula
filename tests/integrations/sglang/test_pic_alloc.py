@@ -712,3 +712,101 @@ def test_dummy_workspace_is_separate_from_logical_kv_and_released_once():
     assert pic.token_to_kv_pool_allocator.last_free.tolist() == dummy.tolist()
     pic.release_segment_workspace(req)
     assert req.pic_inflight_tokens == pic._inflight_full_tokens == 17
+
+
+def test_home_cache_only_compile_keeps_pc_prefix_slots_and_budgets(monkeypatch):
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+
+    settings=HYPICSetting(recompute_tokens=0,dummy_tokens=4)
+    pic=_make_picache(get_algorithm('hypic',settings))
+    pic.dummy_token_ids=(77,)*4
+    source=torch.arange(80,86)
+    req=_make_req()
+    req.pic_segments=[(0,6),(6,7)]
+    req.pic_segment_cacheable=[True,False]
+    req.pic_segment_roles=['system','query']
+    req.pic_prebase_segments=[(0,2),(2,6),(6,7)]
+    req.pic_prebase_roles=['system','chunk','query']
+    req.pic_prebase_cacheable=[True,True,False]
+    req.uni_radix_prefix_len=6
+    req._pic_home_fused_spans={(2,6):123}
+    req.pic_miss_segments=[(6,7)]
+    req.pic_hit_segments=[(0,6,RADIX_PREFIX_SEG0_HASH)]
+    req.pic_segment_entries={RADIX_PREFIX_SEG0_HASH:SimpleNamespace(full_kv_slots=source)}
+    pool=_FakeReqToTokenPool(2,16,_FakeMambaPool())
+    batch=SimpleNamespace(reqs=[req],tree_cache=pic,req_to_token_pool=pool,device='cpu')
+    monkeypatch.setattr(pic_storage,'alloc_req_slots',lambda *args:[0])
+    output,_,_=pic_alloc_for_extend(batch)
+    private,public,state=req.pic_miss_segment_slots[(2,6)]
+    assert private.numel()==0 and public.numel()==4 and state is not None
+    torch.testing.assert_close(pool.req_to_token[0,:6].long(),source)
+    assert not torch.isin(public,source).any()
+    assert output.numel()==1 and req.uni_radix_prefix_len==6
+    assert req.pic_segment_workspace[(2,6)].numel()==4
+    assert req.pic_inflight_tokens==9 and req.pic_inflight_mamba==1
+
+
+def test_home_cache_only_compile_reserves_physical_rows_without_logical_misses():
+    from nebula.integrations.sglang.serving.admission import NebulaPrefillAdder
+
+    req=SimpleNamespace(pic_segments=[(0,6),(6,7)],
+        pic_segment_roles=['system','query'],pic_segment_cacheable=[True,False],
+        pic_prebase_segments=[(0,2),(2,6),(6,7)],
+        pic_prebase_roles=['system','chunk','query'],
+        uni_radix_prefix_len=6,_pic_home_fused_spans={(2,6):123},
+        pic_miss_segments=[(6,7)],pic_hit_segments=[],pic_hit_seam_positions={})
+    adder=NebulaPrefillAdder.__new__(NebulaPrefillAdder)
+    adder.tree_cache=SimpleNamespace(algorithm=get_algorithm('hypic',HYPICSetting(recompute_tokens=0,dummy_tokens=4)),
+        dummy_token_ids=(77,)*4,req_to_token_pool=SimpleNamespace(mamba_allocator=object()))
+    assert adder._pic_extra_forward_tokens(req)==8
+    assert req.pic_miss_segments==[(6,7)] and req.uni_radix_prefix_len==6
+
+
+def test_home_cache_only_token_prefix_shadow_keeps_allocated_compile_receipt(monkeypatch):
+    from nebula.algorithms.a3 import A3Algorithm
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+    from nebula.integrations.sglang.execution.segment_forward import build_segment_forward
+    from nebula.integrations.sglang.execution.segment_plan import cache_only_compile_spans
+
+    pic=_make_picache()
+    pic.algorithm=A3Algorithm()
+    pic.mamba_allocator=None
+    pic.dummy_token_ids=()
+    source=torch.arange(80,86)
+    req=_make_req()
+    req.is_pic_combine=True
+    req.origin_input_ids=list(range(1,8))
+    req.get_fill_ids=lambda:req.origin_input_ids
+    req.pic_segments=[(0,6),(6,7)]
+    req.pic_segment_cacheable=[True,False]
+    req.pic_segment_roles=['system','query']
+    req.pic_prebase_segments=[(0,2),(2,6),(6,7)]
+    req.pic_prebase_roles=['system','chunk','query']
+    req.pic_prebase_cacheable=[True,True,False]
+    req.uni_radix_prefix_len=req.kv.cache_protected_len=6
+    req._pic_home_fused_spans={(2,6):123}
+    req.pic_miss_segments=[(6,7)]
+    req.pic_miss_token_positions=torch.tensor([6])
+    req.pic_hit_segments=[(0,6,RADIX_PREFIX_SEG0_HASH)]
+    req.pic_hit_seam_positions={}
+    req.pic_segment_entries={RADIX_PREFIX_SEG0_HASH:SimpleNamespace(full_kv_slots=source)}
+    pool=_FakeReqToTokenPool(2,16,None)
+    batch=SimpleNamespace(reqs=[req],tree_cache=pic,req_to_token_pool=pool,device='cpu')
+    monkeypatch.setattr(pic_storage,'alloc_req_slots',lambda *args:[0])
+    out,_,_=pic_alloc_for_extend(batch)
+    req.kv.req_pool_idx=0
+    assert req.uni_radix_prefix_len==0
+    assert cache_only_compile_spans(req)==[((2,6),'chunk')]
+    forward=SimpleNamespace(input_ids=torch.tensor([7]),out_cache_loc=out,
+        seq_lens_cpu=torch.tensor([7]),extend_seq_lens_cpu=[1],pic_algorithm=pic.algorithm)
+    plan=build_segment_forward(batch,forward)
+    assert plan.works[0].cache_only and plan.works[0].span==(2,6)
+    pic.cache_unfinished_req(req)
+    key=pic.segment_key(req,(2,6),original=True)
+    assert pic._entries[key].seg_token_hash==123
+    assert req.pic_inflight_tokens==7
+    pc_source=req.pic_segment_entries[RADIX_PREFIX_SEG0_HASH].full_kv_slots
+    torch.testing.assert_close(pc_source,source)
+    pic._settle_radix_adopt(req)
+    assert pic._inflight_full_tokens==pic._inflight_mamba_slots==0
+    assert cache_only_compile_spans(req)==[]

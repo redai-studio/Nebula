@@ -689,3 +689,69 @@ def test_release_row_excludes_recorded_borrowed_slots():
     pc._active_kv_reqs = {id(kv): req}
     pc.free_kv_row(kv, [(0, 4)])
     assert pc.token_to_kv_pool_allocator.last_free.tolist() == [20, 21]
+
+
+@pytest.mark.parametrize("certified", [False, True])
+def test_taken_home_compile_publishes_only_certified_original_span(certified):
+    pc, _, _ = _pc()
+    private = torch.tensor([90,91,92])
+    public = torch.tensor([100,101,102])
+    other_public = torch.tensor([120,121])
+    req = SimpleNamespace(
+        origin_input_ids=[1,2,3,4,5,6],
+        pic_segments=[(0,3),(3,5),(5,6)],
+        pic_segment_cacheable=[True,True,False],
+        pic_miss_segments=[(0,3),(3,5),(5,6)],
+        pic_segment_entries={},pic_settled_miss_segments=set(),
+        pic_miss_segment_slots={(0,3):(private,public,10),
+            (3,5):(torch.tensor([93,94]),other_public,11),
+            (5,6):(torch.tensor([95]),None,None)},
+        is_pic_combine=True, kv=SimpleNamespace(req_pool_idx=None,mamba_pool_idx=None),
+        _pic_home_fused_spans={(0,3):1234},
+        _pic_independent_compile_spans={(0,3),(3,5)} if certified else {(3,5)},
+    )
+    _allocate_state(pc,req,pin_published=True)
+    pc.cache_unfinished_req(req)
+    key=pc.segment_key(req,(0,3))
+    assert (key in pc._entries) == certified
+    assert pc.segment_key(req,(3,5)) not in pc._entries
+    if certified:
+        entry=pc._entries[key]
+        torch.testing.assert_close(entry.full_kv_slots, public)
+        assert entry.mamba_state_slot == 10
+        assert entry.seg_token_hash == 1234
+        assert entry.lock_ref == 1
+    pc._settle_radix_adopt(req)
+    assert pc._inflight_full_tokens == pc._inflight_mamba_slots == 0
+    if certified:
+        assert pc._entries[key].lock_ref == 0
+
+
+def test_home_cache_only_compile_publishes_original_recipe_with_pc_prefix():
+    pc,_,_=_pc()
+    pc.algorithm=get_algorithm("hypic",HYPICSetting(recompute_tokens=0,dummy_tokens=4))
+    pc.dummy_token_ids=(77,)*4
+    req=SimpleNamespace(origin_input_ids=[1,2,3,4,5,6,7],
+        pic_segments=[(0,6),(6,7)],pic_segment_roles=['system','query'],
+        pic_segment_cacheable=[True,False],
+        pic_prebase_segments=[(0,2),(2,6),(6,7)],
+        pic_prebase_roles=['system','chunk','query'],
+        pic_prebase_cacheable=[True,True,False],
+        uni_radix_prefix_len=6,pic_miss_segments=[(6,7)],
+        pic_segment_entries={},pic_settled_miss_segments=set(),
+        pic_miss_segment_slots={(6,7):(torch.tensor([90]),None,None),
+            (2,6):(torch.empty(0,dtype=torch.int64),torch.arange(100,104),10)},
+        is_pic_combine=True,kv=SimpleNamespace(req_pool_idx=None,mamba_pool_idx=None),
+        _pic_home_fused_spans={(2,6):1234},_pic_independent_compile_spans={(2,6)})
+    _allocate_state(pc,req,pin_published=True)
+    pc.cache_unfinished_req(req)
+    key=pc.segment_key(req,(2,6),original=True)
+    isolated=SimpleNamespace(origin_input_ids=[3,4,5,6],pic_segments=[(0,4)],
+        pic_segment_roles=['chunk'],pic_segment_cacheable=[True])
+    assert key==pc.segment_key(isolated,(0,4))
+    assert pc._entries[key].seg_token_hash==1234
+    torch.testing.assert_close(pc._entries[key].full_kv_slots,torch.arange(100,104))
+    assert req.uni_radix_prefix_len==6 and req.pic_miss_segments==[(6,7)]
+    assert req.pic_inflight_tokens==1 and req.pic_inflight_mamba==0
+    pc._settle_radix_adopt(req)
+    assert pc._inflight_full_tokens==pc._inflight_mamba_slots==0

@@ -200,7 +200,8 @@ class LightningPICMixin:
                     if publish and dummy:
                         # Match warm replay's rounding through the persisted state.
                         replay.update(slot=slot, rotation=span[0])
-                compiled.setdefault((request, span), []).append(replay)
+                if not getattr(work, "cache_only", False):
+                    compiled.setdefault((request, span), []).append(replay)
             if local:
                 local_orders.append(local)
 

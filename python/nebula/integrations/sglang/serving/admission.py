@@ -3,9 +3,10 @@
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 
 from nebula.integrations.sglang.execution.segment_plan import (
-    cold_recompute_tokens, scores_independent_hits, segment_forward_rows,
+    cache_only_compile_spans, cold_recompute_tokens, scores_independent_hits, segment_forward_rows,
 )
 from nebula.integrations.sglang.cache.allocation import resolve_request_storage
+from nebula.integrations.sglang.serving.segments import segment_dummy_ids
 from sglang.srt.runtime_context import get_server_args
 
 
@@ -19,8 +20,12 @@ class NebulaPrefillAdder(PrefillAdder):
             req, pic.algorithm, has_state=getattr(pool, "mamba_allocator", None) is not None
         )
         scoring = scores_independent_hits(req, settings)
+        extra_compile_rows = sum(
+            end - start + len(segment_dummy_ids(dummy_ids, role, local=True))
+            for (start, end), role in cache_only_compile_spans(req)
+        )
         if not dummy_ids and not scoring and not any(cold_seams.values()):
-            return 0
+            return extra_compile_rows
         misses = set(req.pic_miss_segments)
         physical_rows = sum(
             len(positions) + len(dummy)
@@ -31,7 +36,7 @@ class NebulaPrefillAdder(PrefillAdder):
         # Native admission already bills logical misses and recomputed hit seams.
         hit_seams = getattr(req, "pic_hit_seam_positions", {})
         logical_rows = sum(end - start for start, end in misses) + sum(map(len, hit_seams.values()))
-        return physical_rows - logical_rows
+        return physical_rows - logical_rows + extra_compile_rows
 
     def _pic_storage(self, req):
         pic = getattr(self.tree_cache, "pic", self.tree_cache)
@@ -47,7 +52,7 @@ class NebulaPrefillAdder(PrefillAdder):
             req, extend_input_len=extend_input_len
         )
         storage = self._pic_storage(req)
-        physical = sum((miss.end - miss.start) * (1 + miss.public) + miss.temporary_tokens for miss in storage.misses)
+        physical = sum((miss.end - miss.start) * (miss.private + miss.public) + miss.temporary_tokens for miss in storage.misses)
         physical += sum(hit.end - hit.start for hit in storage.hits if hit.private)
         if extend_input_len is None:
             extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
