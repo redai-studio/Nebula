@@ -1,0 +1,236 @@
+"""Physical forward rows for independent compilation and causal PIC linking.
+
+Request coordinates stay logical. Dummy rows exist only in this execution view
+and use separately owned temporary slots, never request-level or published KV.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+import torch
+
+from nebula.integrations.sglang.execution.segment_plan import (
+    cold_recompute_tokens, cold_seam_length, independent_hit_segments, segment_forward_rows,
+)
+
+
+@dataclass
+class SegmentWork:
+    request: int
+    span: tuple[int, int]
+    role: str
+    local: bool
+    kind: str
+    row_start: int
+    real_row_start: int
+    row_end: int
+    real_positions: tuple[int, ...]
+
+
+@dataclass
+class SegmentForward:
+    input_ids: torch.Tensor
+    positions: torch.Tensor
+    out_cache_loc: torch.Tensor
+    extend_lengths: list[int]
+    works: list[SegmentWork]
+
+
+@dataclass(kw_only=True)
+class PICForwardBatch:
+    # PIC: None when PIC is disabled for this batch.
+    pic_algorithm: object | None = None
+    pic_segment_forward: SegmentForward | None = None
+    pic_token_selection: object | None = None
+    pic_reqs: list | None = None
+
+    def init_pic_metadata(self, batch):
+        from nebula.integrations.sglang.cache.picache import PICache
+
+        cache = getattr(batch.tree_cache, "pic", batch.tree_cache)
+        self.pic_algorithm = cache.algorithm if isinstance(cache, PICache) else None
+        self.pic_reqs = batch.reqs if self.pic_algorithm is not None else None
+
+    def init_pic_positions(self, batch, device):
+        if self.pic_algorithm is not None and batch.reqs is not None:
+            pic_pos_chunks = []
+            for r in batch.reqs:
+                pos = getattr(r, "pic_miss_token_positions", None)
+                if pos is None:
+                    pic_pos_chunks = None
+                    break
+                pic_pos_chunks.append(pos)
+            if pic_pos_chunks:
+                self.positions = torch.cat(pic_pos_chunks).to(
+                    device, non_blocking=True
+                )
+
+
+def pic_rope_positions(positions, q, forward_batch):
+    """Use PIC row positions when Qwen3.5 passes its mRoPE view to the layer."""
+    fbp = getattr(forward_batch, "positions", None)
+    if (
+        getattr(forward_batch, "pic_algorithm", None) is not None
+        and fbp is not None
+        and fbp.shape[0] == q.shape[0]
+    ):
+        return fbp
+    return positions
+
+
+def linear_compute_rows(work, algorithm):
+    """Physical ranges for the dummy, recomputed prefix, and remaining tokens."""
+    assert work.kind != "score", "linear models do not use content selection"
+    seam = 0
+    if work.kind == "compile" and work.role == "chunk":
+        start, end = work.span
+        seam = cold_seam_length(algorithm, end - start, has_state=True)
+    splits = (work.row_start, work.real_row_start, work.real_row_start + seam, work.row_end)
+    return [(begin, end) for begin, end in zip(splits, splits[1:]) if begin < end]
+
+
+def linear_segment_slots(req):
+    """Logical spans in order with a physical state slot for each hit."""
+    spans = [(start, end, req.pic_segment_entries[key].mamba_state_slot)
+             for start, end, key in req.pic_hit_segments]
+    spans.extend((start, end, None) for start, end in req.pic_miss_segments)
+    return sorted(spans, key=lambda span: span[:2])
+
+
+def build_segment_forward(batch, forward_batch, *, score_hits=False):
+    """Compile misses locally; optionally score a dense link view before selection."""
+    device = forward_batch.input_ids.device
+    cache = getattr(batch.tree_cache, "pic", batch.tree_cache)
+    dummy_ids = cache.dummy_token_ids
+    tokens, positions, locations, works, lengths = [], [], [], [], []
+    logical_lengths = forward_batch.seq_lens_cpu.tolist()
+    for request_index, (req, logical_length) in enumerate(zip(batch.reqs, logical_lengths)):
+        base = len(tokens)
+        fill = req.get_fill_ids()
+        misses = set(req.pic_miss_segments)
+        seams = getattr(req, 'pic_hit_seam_positions', {})
+        algorithm = getattr(forward_batch, "pic_algorithm", None)
+        cold_seams = cold_recompute_tokens(req, algorithm,
+            has_state=getattr(batch.req_to_token_pool, "mamba_allocator", None) is not None)
+        row_slots = batch.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :logical_length]
+        covered = set()
+
+        def add(span, role, kind, real_positions, dummy_ids=(), *, local):
+            if kind == 'compile':
+                private, public, _ = req.pic_miss_segment_slots[span]
+                workspace = req.pic_segment_workspace.get(span, private[:0])
+                scratch = workspace[len(dummy_ids):]
+                # Keep public KV separate from the link lane's private KV.
+                write_real = public if public is not None else (scratch if scratch.numel() else private)
+            else:
+                selected = torch.tensor(real_positions, dtype=torch.int64, device='cpu').to(device, non_blocking=True)
+                write_real = row_slots[selected].long()
+            if dummy_ids:
+                dummy_slots = workspace[:len(dummy_ids)]
+                assert dummy_slots.numel() == len(dummy_ids), 'dummy allocation disagrees with execution'
+                write_slots = torch.cat([dummy_slots, write_real])
+            else:
+                write_slots = write_real
+            row_start = len(tokens)
+            tokens.extend(dummy_ids)
+            tokens.extend(fill[p] for p in real_positions)
+            if kind == 'compile':
+                positions.extend(range(len(dummy_ids) + len(real_positions)))
+            else:
+                positions.extend(real_positions)
+            real_start = row_start + len(dummy_ids)
+            covered.update(real_positions)
+            works.append(SegmentWork(request_index, span, role, local, kind, row_start, real_start,
+                                     len(tokens), real_positions))
+            locations.append(write_slots)
+
+        scoring = score_hits and bool(independent_hit_segments(req))
+        for span, role, local, kind, real_positions, dummy in segment_forward_rows(
+            req, misses, cold_seams, scoring=scoring, dummy_ids=dummy_ids
+        ):
+            add(span, role, kind, tuple(real_positions), dummy, local=local)
+
+        if scoring:
+            original_positions = range(logical_length)
+        else:
+            original_positions = {p for span in misses for p in range(*span)}
+            original_positions.update(p for selected in seams.values() for p in selected)
+        expected = logical_length if scoring else forward_batch.extend_seq_lens_cpu[request_index]
+        assert len(original_positions) == expected and covered.issuperset(original_positions), (
+            'PIC real rows disagree with scheduler'
+        )
+        lengths.append(len(tokens)-base)
+    return SegmentForward(
+        torch.tensor(tokens, dtype=forward_batch.input_ids.dtype, device='cpu').to(device, non_blocking=True),
+        torch.tensor(positions, dtype=torch.int64, device='cpu').to(device, non_blocking=True),
+        torch.cat(locations).to(forward_batch.out_cache_loc.dtype),
+        lengths, works,
+    )
+
+
+def segment_batch_view(model_runner, original, plan):
+    """Change physical rows while retaining logical request/sequence ownership."""
+    view = replace(original)
+    bind_segment_forward(view, plan, model_runner.kv_index_translator)
+    return view
+
+
+def bind_segment_forward(batch, plan, translator):
+    """Install a physical row layout, retaining request-level metadata."""
+    batch.pic_segment_forward = plan
+    batch.input_ids = plan.input_ids
+    batch.positions = plan.positions
+    batch.out_cache_loc = plan.out_cache_loc
+    batch.extend_seq_lens = torch.tensor(plan.extend_lengths, dtype=torch.int32, device='cpu').to(plan.input_ids.device, non_blocking=True)
+    batch.extend_seq_lens_cpu = plan.extend_lengths
+    batch.extend_prefix_lens = torch.zeros_like(batch.extend_prefix_lens)
+    batch.extend_prefix_lens_cpu = [0] * len(plan.extend_lengths)
+    mrope = getattr(batch, "mrope_positions", None)
+    if mrope is not None and mrope.shape[-1] != plan.positions.numel():
+        batch.mrope_positions = plan.positions.expand(mrope.shape[0], -1).contiguous()
+    if batch.return_logprob:
+        batch.extend_logprob_start_lens_cpu = plan.extend_lengths
+    num_tokens = plan.positions.shape[0]
+    batch.extend_num_tokens = num_tokens
+    batch.extend_start_loc = torch.nn.functional.pad(
+        batch.extend_seq_lens.cumsum(0, dtype=torch.int32)[:-1], (1, 0)
+    )
+    batch.global_num_token_non_padded_cpu = num_tokens
+    if batch.global_num_token_non_padded is not None:
+        batch.global_num_token_non_padded = torch.full_like(
+            batch.global_num_token_non_padded, num_tokens
+        )
+    if batch.num_token_non_padded is not None:
+        batch.num_token_non_padded = torch.full_like(batch.num_token_non_padded, num_tokens)
+    # Native MHA dispatch selects these flags again for the new layout.
+    batch.mha_one_shot = None
+    batch.mha_return_lse = False
+    batch.mha_one_shot_kv_indices = None
+    batch.attn_attend_prefix_cache = None
+    translator.bind_own_plan(batch)
+
+
+def select_segment_forward(plan, selected_by_request):
+    """Keep compilation lanes intact; trim the scoring lane to query/corrections."""
+    tokens, works, lengths = [], [], [0]*len(plan.extend_lengths)
+    for work in plan.works:
+        if work.kind == "compile":
+            rows = list(range(work.row_start,work.row_end))
+            positions = work.real_positions
+        else:
+            selected = set(selected_by_request[work.request])
+            keep = [i for i,p in enumerate(work.real_positions) if not work.local or p in selected]
+            if not keep:
+                continue
+            rows = [work.real_row_start+i for i in keep]
+            positions = tuple(work.real_positions[i] for i in keep)
+        begin = len(tokens)
+        tokens.extend(rows)
+        dummy = work.real_row_start-work.row_start if work.kind == "compile" else 0
+        works.append(replace(work,kind="compile" if work.kind == "compile" else "link",
+                             row_start=begin,real_row_start=begin+dummy,row_end=len(tokens),
+                             real_positions=positions))
+        lengths[work.request] += len(rows)
+    rows = torch.tensor(tokens,dtype=torch.int64,device=plan.input_ids.device)
+    return SegmentForward(plan.input_ids[rows],plan.positions[rows],plan.out_cache_loc[rows],
+                          lengths,works), rows

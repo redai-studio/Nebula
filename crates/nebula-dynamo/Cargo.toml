@@ -1,0 +1,23 @@
+[package]
+name = "nebula-dynamo"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Nebula frontend and lifecycle adapter for Dynamo"
+
+# The engine adapter is built with the matching Dynamo fork; core stays standalone.
+[workspace]
+
+[dependencies]
+nebula-core = "=0.1.0"
+dynamo-llm = { version = "1.6.0", default-features = false }
+dynamo-kv-router = { version = "1.6.0", features = ["runtime-protocols"] }
+dynamo-runtime = "1.6.0"
+anyhow = "1"
+futures = "0.3"
+rand = "0.9"
+serde = "1"
+serde_json = "1"
+tokio = { version = "=1.52.4", features = ["sync", "time", "macros", "rt-multi-thread"] }
+tokio-util = "0.7"
+tracing = "0.1"

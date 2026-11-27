@@ -1,0 +1,113 @@
+"""Reserve PIC KV copies and snapshots alongside native prefill admission."""
+
+from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+
+from nebula.integrations.sglang.execution.segment_plan import (
+    cold_recompute_tokens, scores_independent_hits, segment_forward_rows,
+)
+from nebula.integrations.sglang.cache.allocation import resolve_request_storage
+from sglang.srt.runtime_context import get_server_args
+
+
+class NebulaPrefillAdder(PrefillAdder):
+    def _pic_extra_forward_tokens(self, req):
+        pic = getattr(self.tree_cache, "pic", self.tree_cache)
+        settings = pic.algorithm.settings
+        dummy_ids = pic.dummy_token_ids
+        pool = getattr(self.tree_cache, "req_to_token_pool", None)
+        cold_seams = cold_recompute_tokens(
+            req, pic.algorithm, has_state=getattr(pool, "mamba_allocator", None) is not None
+        )
+        scoring = scores_independent_hits(req, settings)
+        if not dummy_ids and not scoring and not any(cold_seams.values()):
+            return 0
+        misses = set(req.pic_miss_segments)
+        physical_rows = sum(
+            len(positions) + len(dummy)
+            for _, _, _, _, positions, dummy in segment_forward_rows(
+                req, misses, cold_seams, scoring=scoring, dummy_ids=dummy_ids
+            )
+        )
+        # Native admission already bills logical misses and recomputed hit seams.
+        hit_seams = getattr(req, "pic_hit_seam_positions", {})
+        logical_rows = sum(end - start for start, end in misses) + sum(map(len, hit_seams.values()))
+        return physical_rows - logical_rows
+
+    def _pic_storage(self, req):
+        pic = getattr(self.tree_cache, "pic", self.tree_cache)
+        return resolve_request_storage(
+            req, pic.algorithm,
+            has_state=getattr(self.tree_cache.req_to_token_pool, "mamba_allocator", None) is not None,
+            min_tokens=getattr(get_server_args(), "pic_segment_min_tokens", -1),
+            dummy_ids=pic.dummy_token_ids,
+        )
+
+    def _request_slot_reserve_for_req(self, req, *, extend_input_len=None):
+        reserve = super()._request_slot_reserve_for_req(
+            req, extend_input_len=extend_input_len
+        )
+        storage = self._pic_storage(req)
+        physical = sum((miss.end - miss.start) * (1 + miss.public) + miss.temporary_tokens for miss in storage.misses)
+        physical += sum(hit.end - hit.start for hit in storage.hits if hit.private)
+        if extend_input_len is None:
+            extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        # The native check and commit both charge the extension already. Add
+        # only the physical KV beyond it; seam recompute tokens are included in
+        # that extension, while even a truncated forward allocates all PIC KV.
+        return reserve + max(physical - extend_input_len, 0)
+
+    def _pic_mamba_slots(self, req):
+        return sum(miss.state for miss in self._pic_storage(req).misses)
+
+    def _mamba_gap_budget_for_req(self, req, *, include_host_hit=False):
+        reserve = super()._mamba_gap_budget_for_req(req, include_host_hit=include_host_hit)
+        if self._mamba_slot_cost:
+            reserve += self._pic_mamba_slots(req) * self._mamba_slot_cost
+        return reserve
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        pool = self.tree_cache.req_to_token_pool
+        allocator = getattr(pool, "mamba_allocator", None)
+        if allocator is not None:
+            # Unused bulk COW reservations return before this batch allocates PIC snapshots.
+            allocator.alloc_group_end()
+            needed = sum(
+                int(not r.kv.holds_mamba)
+                + (pool.mamba_initial_tracking_slots
+                   if r.kv.mamba_ping_pong_track_buffer is None else 0)
+                + self._pic_mamba_slots(r)
+                for r in [*self.can_run_list, req]
+            ) + getattr(req, "mamba_host_hit_length", 0)
+            with self._lock_node(req.last_node, req=req):
+                available = (
+                    allocator.schedulable_available_size()
+                    + self.tree_cache.mamba_evictable_size()
+                )
+                if needed > available:
+                    self._release_waiting_combine_holds(req)
+                    return AddReqResult.NO_TOKEN
+        extra = self._pic_extra_forward_tokens(req)
+        self.rem_input_tokens -= extra
+        try:
+            result = super().add_one_req(req, has_chunked_req, truncation_align_size)
+        finally:
+            if req not in self.can_run_list:
+                self.rem_input_tokens += extra
+        if result == AddReqResult.NO_TOKEN and req not in self.can_run_list:
+            self._release_waiting_combine_holds(req)
+        return result
+
+    def _release_waiting_combine_holds(self, blocked_req):
+        from nebula.integrations.sglang.transfer.scatter_xfer import release_combine_holds
+
+        scheduler_ref = getattr(self.tree_cache, "_pic_scheduler", None)
+        scheduler = scheduler_ref() if scheduler_ref is not None else None
+        if scheduler is None:
+            return
+        if not self.can_run_list and getattr(blocked_req, "is_pic_combine", False):
+            blocked_req._pic_admission_deferred_at = scheduler.forward_ct
+        # Ready transfers must not pin the space their queued private copies need.
+        # Native admission re-matches on retry; admitted requests keep their holds.
+        for req in scheduler.waiting_queue:
+            if getattr(req, "is_pic_combine", False) and req not in self.can_run_list:
+                release_combine_holds(scheduler, req)

@@ -1,0 +1,216 @@
+"""Submitted DMA ownership on the native v0.5.22 NIXL lifecycle."""
+
+import threading
+from collections import defaultdict
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
+
+from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.nixl.conn import GUARD, NixlKVSender
+from nebula.integrations.sglang.transfer.nixl import NebulaNixlKVManager
+from sglang.srt.disaggregation.utils import DisaggregationMode
+
+
+def _manager(manager_class=NebulaNixlKVManager):
+    manager = object.__new__(manager_class)
+    manager.kv_args = SimpleNamespace(engine_rank=0)
+    manager._worker_handles = threading.local()
+    manager.request_status = {}
+    manager.transfer_infos = {}
+    manager.req_to_decode_prefix_len = {}
+    manager.aborted_rooms = {}
+    manager._staging_outstanding = defaultdict(int)
+    manager._deferred_ack_targets = {}
+    manager._deferred_ack_poisoned_rooms = set()
+    manager.deferred_bootstrap = None
+    manager.enable_deferred_decode_kv_release = False
+    manager.disaggregation_mode = DisaggregationMode.PREFILL
+    return manager
+
+
+def test_post_registers_handle_before_failed_submission():
+    manager = _manager()
+    handle = object()
+    handles = []
+    manager._worker_handles.value = handles
+
+    error = RuntimeError("post failed")
+
+    def fail_after_registration(posted):
+        assert posted is handle
+        assert handles == [handle]
+        raise error
+
+    manager.agent = SimpleNamespace(transfer=fail_after_registration)
+    with pytest.raises(RuntimeError, match="post failed") as caught:
+        manager._post_xfer(handle, "unused")
+    assert caught.value is error
+    handles.clear()
+    manager.agent = SimpleNamespace(transfer=lambda _: "ERR")
+    with pytest.raises(RuntimeError, match="returned ERR"):
+        manager._post_xfer(handle, "returned ERR")
+    assert handles == [handle]
+
+
+def test_err_handle_does_not_skip_other_active_handle():
+    manager = _manager()
+    slow_states = iter(["PROC", "DONE"])
+    manager.agent = SimpleNamespace(
+        check_xfer_state=lambda h: "ERR" if h == "failed" else next(slow_states)
+    )
+    with patch("sglang.srt.disaggregation.nixl.conn.time.sleep") as sleep:
+        assert manager._await_handles(["failed", "slow"], failure_seen=False) == (
+            True, True
+        )
+    sleep.assert_called_once_with(0)
+
+
+def test_status_query_exception_is_retried_until_done():
+    manager = _manager()
+    outcomes = iter([RuntimeError("temporary"), "PROC", "DONE"])
+
+    def check(_):
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    manager.agent = SimpleNamespace(check_xfer_state=check)
+    with patch("sglang.srt.disaggregation.nixl.conn.time.sleep") as sleep:
+        assert manager._await_handles(["handle"], failure_seen=True) == (True, True)
+    assert sleep.call_count == 2
+
+
+def test_failed_sender_waits_for_native_dma_count_to_drain():
+    manager = _manager()
+    manager.request_status[21] = KVPoll.Failed
+    manager._staging_outstanding[21] = 1
+    sender = object.__new__(NixlKVSender)
+    sender.kv_mgr = manager
+    sender.bootstrap_room = 21
+    sender._send_failed = True
+    assert sender.is_transfer_active()
+    assert sender.poll() == KVPoll.Transferring
+    manager._staging_outstanding[21] = 0
+    assert not sender.is_transfer_active()
+    assert sender.poll() == KVPoll.Failed
+
+
+def _run_bootstrap(manager, messages):
+    class StopBootstrapLoop(Exception):
+        pass
+
+    manager.enable_staging = False
+    manager.server_socket = SimpleNamespace(
+        recv_multipart=MagicMock(side_effect=[*messages, StopBootstrapLoop])
+    )
+    manager.resolve_kv_replica_factor = lambda _: None
+    with patch("sglang.srt.disaggregation.nixl.conn.threading.Thread") as thread:
+        manager._start_bootstrap_thread()
+    with pytest.raises(StopBootstrapLoop):
+        thread.call_args.kwargs["target"]()
+
+
+def _guard(room):
+    return [
+        GUARD, str(room).encode(), b"decode", b"1234", b"peer",
+        np.array([1], dtype=np.int32).tobytes(), b"0", b"1", b"", b"",
+    ]
+
+
+def test_abort_tombstone_drops_late_guard():
+    manager = _manager()
+    _run_bootstrap(manager, [[b"ABORT", b"17"], _guard(17)])
+    assert manager.check_status(17) == KVPoll.Failed
+    assert 17 not in manager.transfer_infos
+    assert 17 not in manager.req_to_decode_prefix_len
+
+
+@pytest.mark.parametrize(("pending_staging", "status"), [
+    (0, KVPoll.Success),
+    (1, KVPoll.Failed),
+])
+def test_late_abort_checks_pending_staging_and_deferred_ack(pending_staging, status):
+    manager = _manager()
+    manager.request_status[17] = KVPoll.Success
+    manager._staging_outstanding[17] = pending_staging
+    manager._handle_deferred_abort_ack = MagicMock()
+    manager.record_failure = MagicMock()
+
+    assert manager._handle_abort_notification([b"ABORT", b"17"])
+    assert manager.check_status(17) == status
+    assert manager.is_room_aborted(17) == bool(pending_staging)
+    assert manager.record_failure.call_count == pending_staging
+    manager._handle_deferred_abort_ack.assert_called_once()
+
+
+def test_unknown_frame_does_not_stop_bootstrap():
+    manager = _manager()
+    _run_bootstrap(manager, [[b"UNKNOWN", b"junk"], _guard(18)])
+    assert manager.check_status(18) == KVPoll.WaitingForInput
+    assert "peer" in manager.transfer_infos[18]
+
+
+def test_failed_room_cannot_be_revived_after_clear():
+    manager = _manager()
+    manager.request_status[23] = KVPoll.Bootstrapping
+    manager.update_status(23, KVPoll.Failed)
+    manager.request_status.pop(23)
+    manager.update_status(23, KVPoll.WaitingForInput)
+    assert 23 not in manager.request_status
+    assert manager.check_status(23) == KVPoll.Failed
+
+
+def test_cross_rank_failure_keeps_local_dma_source_owned(monkeypatch):
+    import inspect
+    from sglang.srt.disaggregation import prefill
+
+    sender = SimpleNamespace(is_transfer_active=lambda: True, abort=MagicMock())
+    req = SimpleNamespace(pending_bootstrap=False, disagg_kv_sender=sender)
+    scheduler = SimpleNamespace(
+        disagg_prefill_inflight_queue=[req],
+        attn_cp_cpu_group=None,
+        attn_tp_cpu_group=None,
+        handle_inflight_transfer_failure=MagicMock(),
+        output_streamer=SimpleNamespace(stream_output=MagicMock()),
+    )
+    monkeypatch.setattr(
+        prefill, "poll_and_all_reduce_attn_cp_tp_group", lambda *_: [KVPoll.Failed]
+    )
+    process = inspect.unwrap(
+        prefill.SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue
+    )
+    assert process(scheduler) == []
+    assert scheduler.disagg_prefill_inflight_queue == [req]
+    sender.abort.assert_called_once()
+    scheduler.handle_inflight_transfer_failure.assert_not_called()
+
+
+def test_scatter_abort_query_preserves_tombstone_and_active_dma_lifetime():
+    manager = _manager(NebulaNixlKVManager)
+    room = 31
+    assert not manager.is_room_aborted(room)
+    manager.request_status[room] = KVPoll.Transferring
+    manager._staging_outstanding[room] = 1
+    manager.update_status(room, KVPoll.Failed)
+    assert manager.is_room_aborted(room)
+
+    sender = object.__new__(NixlKVSender)
+    sender.kv_mgr = manager
+    sender.bootstrap_room = room
+    sender._send_failed = True
+    assert sender.is_transfer_active()
+    assert sender.poll() == KVPoll.Transferring
+
+    # Status cleanup cannot erase the abort seen by parked scatter requests.
+    manager.request_status.pop(room)
+    assert manager.is_room_aborted(room)
+    manager.update_status(room, KVPoll.WaitingForInput)
+    assert room not in manager.request_status
+    manager._staging_outstanding[room] = 0
+    assert not sender.is_transfer_active()
+    assert sender.poll() == KVPoll.Failed
+    assert manager.is_room_aborted(room)

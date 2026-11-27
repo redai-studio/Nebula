@@ -1,0 +1,185 @@
+"""Real token buffers with prefix-local cache identity for PIC compilation scopes."""
+from array import array
+import struct
+
+import numpy as np
+
+from nebula.integrations.sglang.serving.segments import (
+    resolve_segment_roles, seg_is_cacheable, segment_dummy_ids, segment_hash,
+)
+
+
+RADIX_PREFIX_SEG0_HASH = b"__radix_prefix_seg0__"
+
+
+class ScopedTokens(array):
+    """Keep model IDs unchanged; only radix comparison and hashing read scopes."""
+    def __new__(cls, values=(), scopes=None):
+        result = super().__new__(cls, 'q', values)
+        scopes = getattr(values, 'scopes', ()) if scopes is None else scopes
+        normalized = []
+        for start, end, identity in scopes:
+            if not 0 <= start <= end or len(identity) != 16:
+                raise ValueError('invalid prefix-cache scope')
+            end = min(end, len(result))
+            if start >= end:
+                continue
+            if normalized and normalized[-1][1] > start:
+                raise ValueError('overlapping prefix-cache scopes')
+            if normalized and normalized[-1][1] == start and normalized[-1][2] == identity:
+                normalized[-1] = (normalized[-1][0], end, identity)
+            else:
+                normalized.append((start, end, identity))
+        result.scopes = tuple(normalized)
+        return result
+
+    def __getitem__(self, key):
+        values = super().__getitem__(key)
+        if not isinstance(key, slice):
+            return values
+        start, stop, step = key.indices(len(self))
+        if step != 1:
+            scopes = [(i, i+1, identity) for i, p in enumerate(range(start, stop, step))
+                      if (identity := self._scope_at(p)) is not None]
+        else:
+            scopes = [(max(s,start)-start, min(e,stop)-start, identity)
+                      for s,e,identity in self.scopes if s < stop and e > start]
+        return type(self)(values, scopes)
+
+    def __eq__(self, other):
+        equal = array.__eq__(self, other)
+        return equal if equal is NotImplemented else equal and self.scopes == getattr(other, 'scopes', ())
+
+    def __ne__(self, other):
+        return not self == other
+
+    def _scope_at(self, offset):
+        return next((identity for s,e,identity in self.scopes if s <= offset < e), None)
+
+    def cache_key_copy(self):
+        return self[:]
+
+    __copy__ = cache_key_copy
+
+    def extend(self, values):
+        offset = len(self)
+        scopes = getattr(values, 'scopes', ())
+        super().extend(values)
+        if scopes:
+            merged = list(self.scopes)
+            for start,end,identity in scopes:
+                start,end = start+offset,end+offset
+                if merged and merged[-1][1] == start and merged[-1][2] == identity:
+                    merged[-1] = (merged[-1][0],end,identity)
+                else:
+                    merged.append((start,end,identity))
+            self.scopes = tuple(merged)
+
+    def cache_concat(self, values):
+        result = self[:]
+        result.extend(values)
+        return result
+
+    def cache_prepend(self, values):
+        return type(self)(values).cache_concat(self)
+
+    __add__ = cache_concat
+    __radd__ = cache_prepend
+
+    def cache_child_key(self, offset, page_size, is_bigram):
+        end = offset + page_size + int(is_bigram)
+        plain = ([(self[i], self[i+1]) for i in range(offset, offset+page_size)]
+                 if is_bigram else list(array.__getitem__(self, slice(offset, end))))
+        plain = plain[0] if page_size == 1 else tuple(plain)
+        scopes = tuple(self._scope_at(i) for i in range(offset, end))
+        return (plain, scopes) if any(scopes) else plain
+
+    def cache_hash(self, prior_digest, page_size, is_bigram=False):
+        # Hash pages in native C++; fully global pages keep native byte identity.
+        from sglang.srt.mem_cache.cpp_utils.native_hash import get_native_hash, _load_native_hash_module
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        raw = np.frombuffer(self, dtype=np.int64)
+        n = max(0, len(self)-int(is_bigram))
+        if not self.scopes or n == 0:
+            return get_native_hash(RadixKey(array('q', self), is_bigram=is_bigram), prior_digest, page_size)
+        if page_size is not None and page_size <= 0:
+            raise ValueError('page_size must be positive')
+        size = page_size or n
+        dirty = np.zeros(n, dtype=bool)
+        for start,end,_ in self.scopes:
+            dirty[max(0,start-int(is_bigram)):min(end,n)] = True
+        pages = np.logical_or.reduceat(dirty, np.arange(0,n,size))
+        boundaries = [0, *(np.flatnonzero(pages[1:] != pages[:-1])+1).tolist(), len(pages)]
+        result = []
+        for first,last in zip(boundaries,boundaries[1:]):
+            start,end = first*size, min(last*size,n)
+            if not pages[first]:
+                key = RadixKey(array('q', array.__getitem__(self, slice(start,end+int(is_bigram)))), is_bigram=is_bigram)
+                hashes = get_native_hash(key, prior_digest, page_size)
+            else:
+                values = raw[start:end+int(is_bigram)]
+                if np.any(values < 0) or np.any(values > np.iinfo(np.uint32).max):
+                    raise ValueError('token id does not fit in uint32')
+                words = np.zeros((end-start, 6*(1+int(is_bigram))), dtype=np.uint32)
+                for shift in range(1+int(is_bigram)):
+                    base = shift*6
+                    words[:,base+1] = raw[start+shift:end+shift]
+                    for s,e,identity in self.scopes:
+                        a,b = max(s,start+shift), min(e,end+shift)
+                        if a < b:
+                            words[a-start-shift:b-start-shift,base] = 1
+                            words[a-start-shift:b-start-shift,base+2:base+6] = np.frombuffer(identity,dtype='<u4')
+                hashes = _load_native_hash_module().get_hash(words.reshape(-1),end-start,words.shape[1],False,prior_digest,page_size)
+            if page_size is None:
+                return hashes
+            result.extend(hashes)
+            if hashes:
+                prior_digest = bytes.fromhex(hashes[-1])
+        return result
+
+
+def segment_cache_key(
+    req, span, *, dummy_ids=(), recurrent_prefix=0, position_correction=True,
+    recurrent_transition=None, original=False,
+) -> bytes:
+    """Compilation recipe is part of identity; placement is deliberately absent."""
+    segments = getattr(req, "pic_prebase_segments", None) if original else None
+    roles = getattr(req, "pic_prebase_roles", None) if original else None
+    segments = segments if segments is not None else req.pic_segments
+    roles = roles if roles is not None else resolve_segment_roles(req)
+    index = list(map(tuple, segments)).index(tuple(span))
+    context = b""
+    if roles[index] == "chunk":
+        flags = getattr(req, "pic_prebase_cacheable", None) if original else None
+        local = flags[index] if flags is not None else seg_is_cacheable(req, index)
+        dummy = segment_dummy_ids(dummy_ids, roles[index], local=local)
+        if dummy or recurrent_prefix:
+            context = struct.pack("<II?", recurrent_prefix, len(dummy), bool(dummy) and position_correction)
+            context += b"".join(struct.pack("<I", token) for token in dummy)
+    if recurrent_transition:
+        context += b"transition-state\0"
+    return segment_hash(req.origin_input_ids[span[0]:span[1]], context=context)
+
+
+def scope_request_tokens(req, algorithm, *, dummy_ids=(), contextual_only=False):
+    """Freeze identity from the original plan, before radix rebasing or decode."""
+
+    origin = req.origin_input_ids
+    if isinstance(origin, ScopedTokens):
+        return
+    scopes = []
+    if not contextual_only:
+        recipe = repr((algorithm.name, algorithm.settings)).encode()
+        roles = resolve_segment_roles(req)
+        for i, (start,end) in enumerate(req.pic_segments):
+            if not req.pic_segment_cacheable[i]:
+                continue
+            if not 0 <= start < end <= len(origin):
+                raise ValueError('local span is outside the request')
+            dummy = segment_dummy_ids(dummy_ids, roles[i], local=True)
+            context = (b'Nebula-prefix-v1\0' + recipe + roles[i].encode()
+                       + bytes([i == len(req.pic_segments)-1]) + array('q',dummy).tobytes())
+            scopes.append((start,end,segment_hash(origin[start:end],context=context)))
+    req.origin_input_ids = ScopedTokens(origin, scopes)
+    req.full_untruncated_fill_ids = ScopedTokens(getattr(req,'full_untruncated_fill_ids',origin), scopes)

@@ -1,0 +1,36 @@
+{
+  "nebula_version": "0.1.0",
+  "runtime": {
+    "python": "3.12",
+    "cuda": "13.0.3",
+    "rust": "1.96.1"
+  },
+  "services": {
+    "etcd": {
+      "version": "v3.5.34",
+      "url": "https://github.com/etcd-io/etcd/releases/download/v3.5.34/etcd-v3.5.34-linux-amd64.tar.gz",
+      "sha256": "eb10a9f3c8d547c4a76c8c39ab6bcd56e95c8da6aec86d4136e433ef6d39977b",
+      "member": "etcd-v3.5.34-linux-amd64/etcd"
+    },
+    "nats-server": {
+      "version": "v2.14.8",
+      "url": "https://github.com/nats-io/nats-server/releases/download/v2.14.8/nats-server-v2.14.8-linux-amd64.tar.gz",
+      "sha256": "c60504071c86bced5fc1d89410cee2b319a07e01ee64cb14f5934a2238022021",
+      "member": "nats-server-v2.14.8-linux-amd64/nats-server"
+    }
+  },
+  "sglang": {
+    "repository": "https://github.com/redai-studio/sglang.git",
+    "upstream": "v0.5.22",
+    "base_commit": "baa9befa381511cd4d56f83980951e5a45fffc6d",
+    "branch": "pic/nebula-sglang-v0.5.22",
+    "commit": "a11dac19cad78f7917c9346a0776e91b18ec9549"
+  },
+  "dynamo": {
+    "repository": "https://github.com/redai-studio/dynamo.git",
+    "upstream": "v1.6.0",
+    "base_commit": "701da25292ecca8f64d770cc0b17d389200019a1",
+    "branch": "pic/nebula-dynamo-v1.6.0",
+    "commit": "c9e7120edf106e53f118cdb517fc24361bad4d70"
+  }
+}

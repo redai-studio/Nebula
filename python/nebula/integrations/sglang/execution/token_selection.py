@@ -1,0 +1,179 @@
+"""Score independent hits and compact rows at native decoder boundaries."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from nebula.algorithms.interface import TokenSelectionInput, valid_checkpoint_layer
+from nebula.integrations.sglang.attention.flashattention import _pic_rotate
+from nebula.integrations.sglang.execution.native_layer import decompress_kv
+from nebula.integrations.sglang.execution.segment_plan import independent_hit_segments
+from nebula.integrations.sglang.execution.segment_forward import (
+    bind_segment_forward, build_segment_forward, segment_batch_view, select_segment_forward,
+)
+from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.model_executor.forward_context import get_attn_backend, get_token_to_kv_pool
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+
+@dataclass
+class TokenSelection:
+    layer_id: int
+    translator: object
+    selected: list[list[int]] | None = None
+
+
+def enable_token_selection(result, model, *args, **kwargs):
+    model.supports_pic_token_selection = True
+    return result
+
+
+def forward_token_selection_layer(original, layer, positions, hidden_states, forward_batch, *args, **kwargs):
+    selection = getattr(forward_batch, "pic_token_selection", None)
+    if selection is None:
+        return original(layer, positions, hidden_states, forward_batch, *args, **kwargs)
+    hidden_states = original(layer, forward_batch.positions, hidden_states, forward_batch, *args, **kwargs)
+    if layer.self_attn.attn.layer_id == selection.layer_id:
+        hidden_states = finish_token_selection(forward_batch, hidden_states)
+    return hidden_states
+
+
+def forward_token_selection_logits(original, processor, input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs):
+    if getattr(logits_metadata, "pic_token_selection", None) is not None:
+        input_ids = logits_metadata.input_ids
+    return original(processor, input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs)
+
+
+def validate_selection(positions, hit_chunks, device):
+    """Check external correction output before positions index any tensor."""
+    if (not isinstance(positions, torch.Tensor) or positions.ndim != 1
+            or positions.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("selected_positions must be a one-dimensional integer tensor")
+    positions = positions.to(device=device, dtype=torch.int64)
+    member = torch.zeros_like(positions, dtype=torch.bool)
+    for start, end in hit_chunks:
+        member |= (positions >= start) & (positions < end)
+    # CUDA asserts stay on stream; CPU fails synchronously before tensor indexing.
+    torch._assert_async(member.all(), "selected_positions must belong to candidate HIT chunks")
+    return positions
+
+
+def _cached_key(attn, pool, slots, start):
+    # Cached keys already include their within-segment positions.
+    offset = torch.full((slots.shape[0],), start, dtype=torch.int64, device=slots.device)
+    if not hasattr(attn, "attn_mha"):
+        return _pic_rotate(pool.get_key_buffer(attn.layer_id)[slots], attn.rotary_emb, offset)
+    kv_a, k_pe = pool.get_mla_kv_buffer(attn.attn_mha, slots)
+    k_pe = _pic_rotate(k_pe, attn.rotary_emb, offset)
+    return decompress_kv(attn, kv_a.squeeze(1), k_pe)[0]
+
+
+def prepare_token_selection(model_runner, batch, forward_batch, pic_algorithm):
+    model = model_runner.model
+    layers = pic_algorithm.settings.check_layers
+    if not valid_checkpoint_layer(layers) or layers[0] >= len(model.model.layers):
+        raise ValueError("PIC checkpoint selector requires exactly one valid decoder layer")
+
+    if not getattr(model.model, "supports_pic_token_selection", False):
+        raise RuntimeError("PIC token selection requires SGLang's check-layer handoff")
+    args = model_runner.server_args
+    if (args.pp_size != 1 or args.attn_cp_size != 1 or args.dcp_size != 1
+            or forward_batch.global_num_tokens_cpu is not None):
+        raise ValueError("PIC token selection requires unpadded prefill with PP=1 and CP=1")
+
+    attn = model.model.layers[layers[0]].self_attn
+    if hasattr(attn, "attn_mha") and (attn.q_lora_rank is not None or attn.use_dsa):
+        raise ValueError("PIC content selection requires non-DSA MHA without Q-LoRA")
+    if forward_batch.input_embeds is not None or forward_batch.replace_embeds is not None:
+        raise ValueError("PIC token selection requires token IDs without embedding overrides")
+    if forward_batch.is_prefill_only and (
+        forward_batch.token_indices_to_pool is not None
+        or forward_batch.multi_item_delimiter_indices is not None
+    ):
+        raise ValueError("PIC token selection cannot score untrimmed prompt positions")
+    capture = forward_batch.capture_hidden_mode
+    if model.capture_aux_hidden_states or (capture is not None and capture.is_full()):
+        raise ValueError("PIC token selection cannot return hidden states for all prompt rows")
+    if get_global_experts_capturer() is not None:
+        raise ValueError("PIC token selection cannot capture routed experts with compacted rows")
+
+    plan = build_segment_forward(batch, forward_batch, score_hits=True)
+    if model_runner.attn_tp_sequence_sharded(plan.input_ids.numel()):
+        raise ValueError("PIC token selection requires replicated token rows across attention TP ranks")
+    view = segment_batch_view(model_runner, forward_batch, plan)
+    # The selector changes the batch inside the ordinary layer loop.
+    view.tbo_split_seq_index = None
+    view.pic_token_selection = TokenSelection(layers[0], model_runner.kv_index_translator)
+    return view
+
+
+def score_token_selection(attn, q, batch, k=None):
+    """Read check-layer projections before the attention layer writes hit KV."""
+    algorithm = batch.pic_algorithm
+    settings = algorithm.settings
+    plan = batch.pic_segment_forward
+    pool = get_token_to_kv_pool()
+    if settings.needs_fresh_k and k is None:
+        kv_a, k_pe = pool.get_mla_kv_buffer(attn.attn_mha, batch.out_cache_loc)
+        k, _ = decompress_kv(attn, kv_a.squeeze(1), k_pe)
+    if settings.needs_fresh_k and settings.needs_query_q and k.shape[1] != q.shape[1]:
+        # A3 concatenates query heads; GQA shares each key across its query group.
+        if q.shape[1] % k.shape[1]:
+            raise ValueError("Query heads must be divisible by KV heads")
+        k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
+    group = get_parallel().attn_tp_group
+    selected = []
+    # A subclass can replace selection, so each concrete class opts in separately.
+    validate_positions = not vars(type(algorithm)).get("selection_returns_candidate_positions", False)
+    for idx, req in enumerate(batch.pic_reqs):
+        hits = sorted(independent_hit_segments(req), key=lambda hit: hit[0])
+        hit_keys = {(start, end): key for start, end, key in hits}
+        candidates = algorithm.candidate_chunks(tuple(hit_keys))
+        if not candidates:
+            selected.append([])
+            continue
+        request_rows = torch.tensor([
+            row for work in plan.works if work.request == idx and work.kind == "score"
+            for row in range(work.real_row_start, work.row_end)
+        ], dtype=torch.int64, device=q.device)
+        start, end = req.pic_segments[-1]
+        state = TokenSelectionInput(
+            fresh_k_by_chunk=tuple(
+                k[request_rows[left:right]] for left, right in candidates
+            ) if settings.needs_fresh_k else (),
+            old_k_by_chunk=tuple(
+                _cached_key(attn, pool, req.pic_segment_entries[hit_keys[span]].full_kv_slots, span[0])
+                for span in candidates
+            ) if settings.needs_old_k else (),
+            query_q=q[request_rows[start:end]] if settings.needs_query_q else q[:0],
+            hit_chunks=candidates,
+            reduce_head_scores=group.all_reduce if group.world_size > 1 else None,
+            head_partition_count=group.world_size,
+        )
+        positions = algorithm.select(state)
+        if validate_positions:
+            positions = validate_selection(positions, candidates, q.device)
+        selected.append(positions.tolist())
+    batch.pic_token_selection.selected = selected
+
+
+def finish_token_selection(batch, hidden_states):
+    """Install compact rows only after the full check layer completes."""
+    selection = batch.pic_token_selection
+    if selection.selected is None:
+        raise RuntimeError("PIC checkpoint layer did not score its projected rows")
+
+    plan, rows = select_segment_forward(batch.pic_segment_forward, selection.selected)
+    selection.selected = None
+
+    stream = batch.residual_stream
+    output, residual = stream.export(hidden_states)
+    update = stream.pending.update if stream.pending is not None else None
+    output, batch.residual_stream = ResidualStream.from_handoff(
+        output[rows], residual[rows] if residual is not None else None, update,
+    )
+    bind_segment_forward(batch, plan, selection.translator)
+    get_attn_backend().init_forward_metadata(batch)
+    return output

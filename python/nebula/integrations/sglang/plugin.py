@@ -1,0 +1,279 @@
+"""Register Nebula adapters through SGLang's existing plugin mechanism."""
+
+from functools import partial
+
+from nebula.algorithms.interface import LinearAttentionPIC
+from nebula.integrations.sglang.server_args import is_pic_enabled, resolve_algorithm
+
+
+def _linear_settings(server_args):
+    algorithm = resolve_algorithm(server_args)
+    if not isinstance(algorithm, LinearAttentionPIC):
+        raise ValueError("selected algorithm has no linear-attention capability")
+    return algorithm.settings
+
+from nebula.integrations.sglang.models.ring import (
+    adapt_ring_config,
+    configure_ring_gate_norm,
+    register_ring_models,
+    ring_qk_norm,
+)
+
+
+def _create_flash_backend(original, runner, **kwargs):
+    args = runner.server_args
+    if is_pic_enabled(args):
+        from nebula.integrations.sglang.attention.flashattention import FlashAttentionPICBackend
+
+        kwargs.setdefault("backend_cls", FlashAttentionPICBackend)
+    return original(runner, **kwargs)
+
+
+def _register_attention_backends():
+    from sglang.srt.utils import is_cuda
+
+    if not is_cuda():
+        return
+    from sglang.srt.layers.attention.attention_registry import (
+        ATTENTION_BACKENDS,
+        register_attention_backend,
+    )
+
+    for name in ("fa3", "fa4"):
+        original = ATTENTION_BACKENDS[name]
+        if getattr(original, "func", None) is not _create_flash_backend:
+            register_attention_backend(name)(partial(_create_flash_backend, original))
+
+
+def _create_unified_cache(original, ctx, **kwargs):
+    if is_pic_enabled(ctx.server_args):
+        from nebula.integrations.sglang.cache.radix import NebulaRadixCache
+
+        kwargs.setdefault("cache_class", NebulaRadixCache)
+    return original(ctx, **kwargs)
+
+
+def _get_prefill_adder_class(original, scheduler):
+    if is_pic_enabled(scheduler.server_args):
+        from nebula.integrations.sglang.serving.admission import NebulaPrefillAdder
+
+        return NebulaPrefillAdder
+    return original(scheduler)
+
+
+def _get_replay_forward_context_batch(original, forward_batch, static_forward_batch):
+    if getattr(forward_batch, "pic_algorithm", None) is not None:
+        return forward_batch
+    return original(forward_batch, static_forward_batch)
+
+
+def _wrap_attention_backend(original, runner, full_attn_backend, **kwargs):
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+    from sglang.srt.utils import is_npu
+
+    if (
+        is_pic_enabled(runner.server_args)
+        and mambaish_config(runner.model_config) is not None
+        and not is_npu()
+    ):
+        from nebula.integrations.sglang.attention.hybrid import (
+            NebulaHybridLinearAttnBackend,
+        )
+
+        kwargs.setdefault(
+            "hybrid_backend_factory",
+            partial(NebulaHybridLinearAttnBackend, model_runner=runner),
+        )
+    elif is_pic_enabled(runner.server_args) and not is_npu():
+        from nebula.integrations.sglang.attention.flashattention import FlashAttentionPICMixin
+
+        if not isinstance(getattr(full_attn_backend,"prefill_backend",full_attn_backend),FlashAttentionPICMixin):
+            from nebula.integrations.sglang.attention.flashattention import get_native_pic_backend
+            from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+            full_attn_backend = HybridAttnBackend(runner,get_native_pic_backend(runner),full_attn_backend)
+        prefill = getattr(full_attn_backend,"prefill_backend",None)
+        if prefill is not None:
+            full_attn_backend.can_run_prefill_cuda_graph = prefill.can_run_prefill_cuda_graph
+    return original(runner, full_attn_backend, **kwargs)
+
+
+def _create_hybrid_req_pool(original, configurator, **kwargs):
+    if is_pic_enabled(configurator.server_args):
+        from nebula.integrations.sglang.cache.mamba_pool import NebulaReqToTokenPool
+
+        settings = _linear_settings(configurator.server_args)
+        kwargs.setdefault("req_pool_factory", partial(NebulaReqToTokenPool,
+            transition=settings.needs_transition_state, conv_tails=settings.needs_conv_tails))
+    return original(configurator, **kwargs)
+
+
+def _create_decode_req_pool(original, configurator, **kwargs):
+    if is_pic_enabled(configurator.server_args):
+        from nebula.integrations.sglang.cache.mamba_pool import build_decode_req_pool
+
+        settings = _linear_settings(configurator.server_args)
+        kwargs.setdefault("req_pool_factory", partial(build_decode_req_pool,
+            transition=settings.needs_transition_state, conv_tails=settings.needs_conv_tails))
+    return original(configurator, **kwargs)
+
+
+def _configure_mamba_pool(_result, configurator):
+    if is_pic_enabled(configurator.server_args) and configurator.mambaish_config is not None:
+        configurator.extra_mamba_cache_bytes_per_req = _extra_mamba_state_bytes(
+            configurator, _linear_settings(configurator.server_args)
+        )
+
+
+def _create_mamba_host_pool(original, mamba_pool, **kwargs):
+    from nebula.integrations.sglang.cache.mamba_pool import NebulaMambaPool
+
+    if isinstance(mamba_pool, NebulaMambaPool):
+        from nebula.integrations.sglang.cache.mamba_host_pool import NebulaMambaPoolHost
+
+        kwargs.setdefault("mamba_host_pool_cls", NebulaMambaPoolHost)
+    return original(mamba_pool, **kwargs)
+
+
+def _create_kv_class(original, transfer_backend, class_type):
+    from sglang.srt.disaggregation.utils import KVClassType, TransferBackend
+
+    selected = original(transfer_backend, class_type)
+    if transfer_backend == TransferBackend.NIXL and class_type == KVClassType.MANAGER:
+        from nebula.integrations.sglang.transfer.nixl import NebulaNixlKVManager, NixlKVManager
+
+        if selected is NixlKVManager:
+            return NebulaNixlKVManager
+    return selected
+
+
+def _extra_mamba_state_bytes(configurator, settings):
+    from math import prod
+
+    params = configurator.mambaish_config.mamba2_cache_params
+    extra = 0
+    if settings.needs_conv_tails:
+        extra += sum(prod(shape) for shape in params.shape.conv) * params.dtype.conv.itemsize
+    if settings.needs_transition_state:
+        shape = params.shape.temporal
+        extra += (
+            shape[0] * shape[2] * shape[2]
+            * params.dtype.temporal.itemsize
+        )
+    return extra * len(params.layers)
+
+
+def _create_tree_cache(original, ctx):
+    from nebula.integrations.sglang.cache.factory import validate_cache_configuration
+
+    validate_cache_configuration(ctx)
+    return original(ctx)
+
+
+def register():
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.utils import is_cuda
+    from sglang.srt.mem_cache.registry import register_radix_cache_backend
+    from nebula.integrations.sglang.cache.factory import build_cache
+
+    register_radix_cache_backend("nebula", build_cache)
+    HookRegistry.register(
+        "sglang.srt.mem_cache.registry.create_tree_cache",
+        _create_tree_cache,
+        HookType.AROUND,
+    )
+
+    HookRegistry.register(
+        "sglang.srt.utils.hf_transformers.config.get_config",
+        adapt_ring_config,
+        HookType.AFTER,
+    )
+    if is_cuda():
+        from nebula.integrations.sglang.attention.deepseek import forward_pic_mha_graph
+        from nebula.integrations.sglang.execution.token_selection import (
+            enable_token_selection,
+            forward_token_selection_layer,
+            forward_token_selection_logits,
+        )
+
+        for model, layer in (
+            ("llama.LlamaModel", "llama.LlamaDecoderLayer"),
+            ("qwen3_moe.Qwen3MoeModel", "qwen3_moe.Qwen3MoeDecoderLayer"),
+        ):
+            HookRegistry.register(
+                f"sglang.srt.models.{model}.__init__",
+                enable_token_selection,
+                HookType.AFTER,
+            )
+            HookRegistry.register(
+                f"sglang.srt.models.{layer}.forward",
+                forward_token_selection_layer,
+                HookType.AROUND,
+            )
+        HookRegistry.register(
+            "sglang.srt.layers.logits_processor.LogitsProcessor.forward",
+            forward_token_selection_logits,
+            HookType.AROUND,
+        )
+
+        HookRegistry.register(
+            "sglang.srt.models.deepseek_v2.DeepseekV2AttentionMLA.forward",
+            forward_pic_mha_graph,
+            HookType.AROUND,
+        )
+        HookRegistry.register(
+            "sglang.srt.models.bailing_moe_linear.layernorm_fn",
+            ring_qk_norm,
+            HookType.AROUND,
+        )
+        HookRegistry.register(
+            "sglang.srt.models.bailing_moe_linear.BailingGroupRMSNormGate.__init__",
+            configure_ring_gate_norm,
+            HookType.AFTER,
+        )
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.get_prefill_adder_class",
+        _get_prefill_adder_class,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.get_replay_forward_context_batch",
+        _get_replay_forward_context_batch,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.mem_cache.registry.create_unified_radix_cache",
+        _create_unified_cache,
+        HookType.AROUND,
+    )
+    for method, hook in (
+        ("_build_hybrid_req_pool", _create_hybrid_req_pool),
+        ("_build_hybrid_mamba_decode_req_pool", _create_decode_req_pool),
+    ):
+        HookRegistry.register(
+            "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator." + method,
+            hook,
+            HookType.AROUND,
+        )
+    HookRegistry.register(
+        "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator.__post_init__",
+        _configure_mamba_pool,
+        HookType.AFTER,
+    )
+    HookRegistry.register(
+        "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
+        _wrap_attention_backend,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler.build_mamba_host_pool",
+        _create_mamba_host_pool,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.disaggregation.utils.get_kv_class",
+        _create_kv_class,
+        HookType.AROUND,
+    )
+    _register_attention_backends()
+    register_ring_models()

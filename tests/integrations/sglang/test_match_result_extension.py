@@ -1,0 +1,22 @@
+from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+
+
+def test_pic_segment_entries_default_none_backward_compat():
+    r = MatchResult(
+        device_prefix_len=0,
+        last_device_node=None,
+        last_host_node=None,
+        best_match_node=None,
+    )
+    assert r.pic_segment_entries is None
+
+
+def test_pic_segment_entries_can_be_set():
+    r = MatchResult(
+        device_prefix_len=0,
+        last_device_node=None,
+        last_host_node=None,
+        best_match_node=None,
+        pic_segment_entries=[None, "fake-entry-1", None],
+    )
+    assert r.pic_segment_entries[1] == "fake-entry-1"

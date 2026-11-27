@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nebula"
+version = "0.1.0"
+description = "Nebula Distributed Position-Independent Caching for LLM Serving"
+requires-python = ">=3.10"
+readme = "README.md"
+license = {file = "LICENSE"}
+
+[project.entry-points."sglang.srt.plugins"]
+nebula = "nebula.integrations.sglang.plugin:register"
+
+[project.entry-points."dynamo.router_modes"]
+nebula = "nebula.integrations.dynamo.configuration:router_modes"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["nebula*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integrations/sglang", "tests/integrations/dynamo"]
+addopts = "--import-mode=importlib"
+asyncio_mode = "auto"
+markers = [
+    "pre_merge: checks run before merging",
+    "unit: unit tests",
+    "sglang: tests for the SGLang integration",
+    "gpu_0: tests that do not allocate a GPU",
+]

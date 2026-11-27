@@ -1,0 +1,1649 @@
+"""PICache: segment-granularity position-independent cache for hybrid models.
+
+"""
+from __future__ import annotations
+
+from array import array
+
+import logging
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+from sglang.srt.mem_cache.base_prefix_cache import (
+    BasePrefixCache,
+    DecLockRefParams,
+    DecLockRefResult,
+    EvictParams,
+    EvictResult,
+    IncLockRefResult,
+    MatchPrefixParams,
+    MatchResult,
+)
+from sglang.srt.mem_cache.evict_policy import EvictionStrategy, LFUStrategy, LRUStrategy
+from sglang.srt.mem_cache.unified_cache.components import get_and_increase_time_counter
+from nebula.integrations.sglang.cache.prefix_keys import segment_cache_key
+from nebula.integrations.sglang.serving.segments import seg_is_cacheable
+from nebula.integrations.sglang.execution.segment_plan import (
+    prepare_reuse_plan, reset_reuse_plan,
+)
+from sglang.srt.runtime_context import get_server_args
+from nebula.integrations.sglang.cache import allocation
+
+
+def _segment_token_ids(origin, start, end):
+    # ScopedTokens already stores contiguous int64 IDs; preserve an owned copy.
+    if isinstance(origin, array) and origin.typecode == "q" and 0 <= start < end <= len(origin):
+        return torch.frombuffer(origin, dtype=torch.int64, count=end-start, offset=start*8).clone()
+    return torch.tensor(origin[start:end], dtype=torch.int64)
+
+
+def pic_global_segments(req):
+    """Contextual segments own only request-private storage, at any position."""
+    return {tuple(span) for i, span in enumerate(req.pic_segments or ())
+            if not seg_is_cacheable(req, i)}
+
+
+@dataclass
+class SegmentEntry:
+    """One cached segment's footprint.
+
+    Field naming intentionally mirrors `mem_cache/radix_cache.py:TreeNode` so
+    that the existing `EvictionStrategy` classes (LRUStrategy/FIFOStrategy/...)
+    duck-type on us without modification.
+    """
+    seg_hash: bytes
+    full_kv_slots: torch.Tensor          # int64, len == segment length
+    token_ids: torch.Tensor              # for hash-collision fallback compare
+    # RedKnot z_off (docs/algorithms.md#redknot):
+    # per-layer local-head attention OUTPUT captured at prime, so reuse can skip
+    # recomputing local-head attention. Dict {layer_id: tensor}, each tensor is
+    # [seg_len, num_local(layer), v_head_dim] on CPU (loaded to GPU at reuse);
+    # only layers that have local heads appear. None for non-RedKnot entries.
+    z_off: Optional[dict] = None
+    # MambaPool slot id, or None for non-hybrid models (e.g. DeepSeek) that
+    # have no Mamba/SSM state to cache.
+    mamba_state_slot: Optional[int] = None
+    lock_ref: int = 0
+    last_access_time: float = 0.0
+    creation_time: float = 0.0
+    hit_count: int = 0
+    priority: int = 0
+    # Router-directory key (u64 seg_token_hash) for standalone scatter entries.
+    seg_token_hash: Optional[int] = None
+    # True if obtained via transfer (inject_received_segment) rather than computed
+    # locally — i.e. a redundant replica whose owner lives on another worker.
+    is_replica: bool = False
+    host_value: Optional[torch.Tensor] = None       # KV host indices (device-absent copy)
+    mamba_host_value: Optional[int] = None          # mamba host slot
+    # Over-quota scatter data lives only until its active transfer/request ends.
+    transient: bool = False
+
+
+def release_segment_lock(cache, entry, count=1):
+    """Release one request/transfer hold; active-only data has no idle lifetime."""
+    if entry.lock_ref > 0:
+        entry.lock_ref -= count
+        if entry.lock_ref == 0 and getattr(entry, "transient", False):
+            cache._drop_entry(entry)
+
+
+def _entry_tier(e: SegmentEntry) -> str:
+    """Derived residency tier of a SegmentEntry (spec §3.1).
+
+    Device dominates host: an entry with device slots is device-tier even if a
+    host copy also exists. Mirrors the established idiom used throughout this
+    file (`full_kv_slots is None and host_value is not None` == host-only; e.g.
+    picache.py membership at demote and load-back).
+    """
+    if e.full_kv_slots is not None:
+        return "device"
+    if e.host_value is not None:
+        return "host"
+    raise ValueError(
+        f"SegmentEntry seg_hash={getattr(e, 'seg_hash', b'').hex()} has neither "
+        "device (full_kv_slots) nor host (host_value) residency; it should have "
+        "been dropped"
+    )
+
+
+@dataclass
+class _PICMatchLock:
+    entries: tuple
+    radix_lock: Any = None
+    released: bool = False
+
+
+class PICache(BasePrefixCache):
+    """Segment-granularity position-independent cache.
+
+    Match semantics: any subset of pic_segments may hit, in any order;
+    last segment is never cached.
+    """
+
+    def __init__(
+        self,
+        req_to_token_pool,
+        token_to_kv_pool_allocator,
+        mamba_pool,
+        page_size: int,
+        disable: bool,
+        enable_metrics: bool = False,
+        *,
+        algorithm,
+    ):
+        if algorithm is None:
+            raise ValueError("PICache requires a configured PIC algorithm")
+        directory_mode = os.environ.get("PIC_DIRECTORY_MODE", "hybrid")
+        if directory_mode not in ("events", "optimistic", "hybrid"):
+            raise ValueError(
+                f"invalid PIC_DIRECTORY_MODE={directory_mode!r}; expected events, "
+                "optimistic, or hybrid"
+            )
+        self._pic_directory_mode = directory_mode
+        self._pic_residency_emission_enabled = directory_mode != "optimistic"
+        logger.info("PICache directory mode: %s", directory_mode)
+        self.req_to_token_pool = req_to_token_pool
+        self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        self.mamba_pool = mamba_pool
+        self.dummy_token_ids: tuple[int, ...] = ()
+        # v0.5.14 split slot alloc/free out of MambaPool into MambaSlotAllocator.
+        # PICache manages mamba slots directly, so route through the allocator.
+        # None for non-hybrid models (e.g. DeepSeek): no Mamba/SSM state exists,
+        # so no Mamba slots are ever allocated/read/freed on that branch.
+        self.mamba_allocator = getattr(req_to_token_pool, "mamba_allocator", None)
+        self.page_size = page_size
+        self.disable = disable
+        self._backed_evict_first = os.environ.get("PIC_BACKED_EVICT_FIRST", "1") == "1"
+        self._host_device_evict_first = (
+            os.environ.get("PIC_HOST_DEVICE_EVICT_FIRST", "1") == "1"
+        )
+        # xxhash is a HARD dependency of the PIC directory: a transfer-injected
+        # replica's directory key (`_seg_token_hash_from_ids`) must be byte-
+        # identical to the frontend's `pic_seg_token_hash`, or replicas land under
+        # the wrong key — and a SILENT fallback would make them permanently
+        # invisible, re-opening the ~8pt hit deficit with no signal. Assert at
+        # construction (PIC enabled) so we fail LOUD at startup, not on the first
+        # replica in the request hot path.
+        if not disable:
+            try:
+                import xxhash  # noqa: F401
+            except Exception as e:
+                raise RuntimeError(
+                    "xxhash required for PIC directory-key parity; refusing to "
+                    "run with silent replica-invisibility"
+                ) from e
+        self.algorithm = algorithm
+        # Device->host tier: set during hierarchical cache initialization (R3). B3/B4
+        # READ this to drive load-back through the native HiCache controller.
+        self._hicache_controller = None
+        # Foreign-ack bookkeeping for the shared hicache controller (spec §4.5).
+        # Sentinel ids start at -1000 and decrement; -1 is reserved by the
+        # controller (merge_ops placeholder, hybrid_cache_controller.py:95) so we
+        # never use it. _pic_pending maps sentinel -> (entry, kind, pinned_device_slots).
+        self._pic_pending: Dict[int, tuple] = {}
+        self._pic_sentinel = -1000
+
+        self._active_kv_reqs = {}
+        self._entries: Dict[bytes, SegmentEntry] = {}
+        # host-LRU over SegmentEntry (spec §4.5): membership = host-resident AND
+        # device-absent (host_value set, full_kv_slots None). Appended on demote
+        # (oldest at front), popped on host-full. A B4 load-back rebind sets
+        # full_kv_slots -> the entry auto-drops out of membership (lazily cleaned
+        # at pop). Symmetric to the device-side _entries LRU; NOT radix's
+        # TreeNode-based drive_host_eviction (spec §4.5). Empty unless hierarchical.
+        self._host_lru: List[SegmentEntry] = []
+        eviction_policy = os.environ.get("PIC_SEGMENT_EVICT_POLICY", "lru")
+        strategies = {"lru": LRUStrategy, "lfu": LFUStrategy}
+        if eviction_policy not in strategies:
+            raise ValueError("PIC_SEGMENT_EVICT_POLICY must be lru or lfu")
+        self.eviction_strategy: EvictionStrategy = strategies[eviction_policy]()
+        # Redundancy control (A/B flag, spec §9 取舍1): when set, evict transfer-
+        # injected replicas before any locally-owned segment. In the tier regime
+        # replicas are DROPPED (not demoted) at eviction and skip host backup
+        # (_should_back_to_host). Locally computed provenance does not prove global
+        # uniqueness, so replica-first can still change device redundancy. Default
+        # ON; set PIC_REPLICA_EVICT_FIRST=0 for uniform LRU within each backup class.
+        self._replica_evict_first = (
+            os.environ.get("PIC_REPLICA_EVICT_FIRST", "1") == "1"
+        )
+        self._inflight_full_tokens: int = 0
+        self._inflight_mamba_slots: int = 0
+        # PIC C3: residency deltas (scatter seg_token_hash store/remove) queued here
+        # and drained by the owning Scheduler onto its _pic_out_queue each tick
+        # (same channel as scatter envelopes). Untouched for non-scatter caches.
+        # Keyed by seg_token_hash so intra-tick churn COALESCES: on this worker a
+        # seg_token_hash maps to at most one entry, so the net per-tick op is well
+        # defined. A store followed by a remove in the same undrained batch (the
+        # inject→evict-first replica storm) cancels to nothing; later ops overwrite
+        # earlier ones (latest-wins). This preserves router↔worker view-consistency
+        # at every drain boundary while killing the store/remove event storm that
+        # regressed high-volume scatter (task-16 scatter@32).
+        self._pic_residency_deltas: Dict[int, Any] = {}
+
+        if enable_metrics:
+            self.init_metrics_collector()
+
+    def _next_sentinel(self) -> int:
+        s = self._pic_sentinel
+        self._pic_sentinel -= 1
+        return s
+
+    def pic_mark_host_xfer(self, entry: SegmentEntry) -> int:
+        """Pin a host-only segment against host eviction while its host->peer
+        scatter WRITE is in flight (inv-7, symmetric to the device lock_ref pin).
+
+        Registers a NO-FREE "host_xfer" sentinel in the SAME _pic_pending dict the
+        device evict exclusion and the host-victim selection read, so the segment
+        drops out of host-tier eviction until the DMA drains. Returns the sentinel
+        id to hand back to pic_clear_host_xfer on WRITE completion."""
+        sentinel = self._next_sentinel()
+        self._pic_pending[sentinel] = (entry, "host_xfer", None)
+        return sentinel
+
+    def pic_clear_host_xfer(self, sentinel: int) -> None:
+        """Release a host_xfer pin on scatter WRITE completion. NO-FREE, like the
+        wt_backup ack branch in on_hicache_ack: popping the sentinel is the whole
+        effect — the segment becomes host-evictable again."""
+        self._pic_pending.pop(sentinel, None)
+
+    def alloc_for_extend(self, batch):
+        result = allocation.alloc_for_extend(batch)
+        # Native decode increments these lengths from the prefill frontier;
+        # release_kv_cache uses them to reclaim the complete row, including decode.
+        for req, seq_len in zip(batch.reqs, batch.seq_lens_cpu.tolist()):
+            self._active_kv_reqs[id(req.kv)] = req
+            req.kv.cache_protected_len = getattr(req, "uni_radix_prefix_len", 0)
+            req.kv.kv_allocated_len = seq_len
+            req.kv.kv_committed_len = seq_len
+        return result
+
+    def checkpoint(self, req, *, up_to, **kwargs):
+        self.cache_unfinished_req(req, **kwargs)
+
+    def prefix_device_indices(self, req):
+        return req._pic_prefix_indices[:req.prefix_len]
+
+    def lock_request(self, req):
+        return self.lock(req)
+
+    def temporary_match_lock(self, req):
+        entries = tuple((getattr(req, "pic_segment_entries", None) or {}).values())
+        for entry in entries:
+            entry.lock_ref += 1
+        return _PICMatchLock(entries)
+
+    def lock(self, node):
+        return None if node is None else super().lock(node)
+
+    def supports_prefix_sharing(self):
+        return not self.disable
+
+    def root_node_handle(self, extra_key=None):
+        return None
+
+    def dfs_weight_order(self, node_handles):
+        return list(range(len(node_handles)))
+
+    def free_kv_row(self, kv, ranges):
+        req = self._active_kv_reqs.get(id(kv))
+        shared = list(req.pic_borrowed_hit_slots.values()) if req is not None else []
+        if not shared:
+            return super().free_kv_row(kv, ranges)
+        # Scatter hit rows borrow the public segment's slots without owning them.
+        row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
+        borrowed = torch.cat(shared)
+        for start, end in ranges:
+            indices = row[start:end]
+            owned = indices[~torch.isin(indices, borrowed)]
+            if owned.numel():
+                self.token_to_kv_pool_allocator.free(owned)
+
+    def on_release(self, req, *, checkpointed):
+        # Native release already returned the request-owned KV row.
+        self.release_segment_workspace(req)
+        miss_slots = getattr(req, "pic_miss_segment_slots", None) or {}
+        settled = getattr(req, "pic_settled_miss_segments", ())
+        orphan_public, orphan_mamba = [], []
+        for key, (priv, public, mamba) in miss_slots.items():
+            if key in settled:
+                continue
+            if public is not None:
+                orphan_public.append(public)
+            if mamba is not None:
+                orphan_mamba.append(mamba)
+        if orphan_public:
+            self.token_to_kv_pool_allocator.free(torch.cat(orphan_public))
+        if orphan_mamba:
+            device = next(iter(miss_slots.values()))[0].device
+            self.mamba_allocator.free(
+                torch.tensor(orphan_mamba, dtype=torch.int64, device=device)
+            )
+        if req.pic_inflight_tokens or req.pic_inflight_mamba:
+            self._remove_req_inflight(req, req.pic_inflight_tokens, req.pic_inflight_mamba)
+        miss_slots.clear()
+        req.pic_owned_hit_slots.clear()
+        if req.kv.mamba_pool_idx is not None and hasattr(self.req_to_token_pool, "free_mamba_cache"):
+            self.req_to_token_pool.free_mamba_cache(req)
+        if not getattr(req, "_pic_locks_released", False):
+            self.release_req_segment_locks(req)
+        self._active_kv_reqs.pop(id(req.kv), None)
+
+    def unlock(self, lock):
+        if isinstance(lock, _PICMatchLock):
+            if not lock.released:
+                for entry in lock.entries:
+                    release_segment_lock(self, entry)
+                lock.released = True
+            return
+        if lock is not None and not getattr(lock.node, "_pic_locks_released", False):
+            self.release_req_segment_locks(lock.node)
+
+    @property
+    def full_kv_pool_host(self):
+        controller = self._hicache_controller
+        return controller.mem_pool_host if controller is not None else None
+
+    def init_hicache(self, controller, write_lru_size: int = 8) -> None:
+        # Native method-style tier enablement (mirrors
+        # UnifiedRadixCache.init_hicache, spec §3.8): internalize the device->host
+        # controller wiring UniCache used to poke in from the factory. B3/B4 READ
+        # _hicache_controller to drive load-back through the shared HiCache
+        # controller. OFF path never calls this -> _hicache_controller stays None.
+        self._hicache_controller = controller
+        self.cache_controller = controller
+        self.write_lru_size = write_lru_size
+
+    def try_hicache_ack(self, ack_id: int) -> bool:
+        if ack_id not in self._pic_pending and ack_id not in self.__dict__.get("_pic_synced_write_acks", ()):
+            return False
+        self.on_hicache_ack(ack_id)
+        return True
+
+    def on_hicache_ack(self, ack_id: int) -> None:
+        # A synchronous demote leaves exactly one delivery on the shared queue.
+        if ack_id in self.__dict__.get("_pic_synced_write_acks", ()):
+            self._pic_synced_write_acks.remove(ack_id)
+            return
+        entry, kind, pinned = self._pic_pending.pop(ack_id)
+        if kind == "write":
+            # ONLY safe point to free the device source of a demote write-back
+            # (spec §4.3): DMA done, source slot can be reclaimed. Then finalize
+            # the entry to host-only (device-absent) and add it to the host-LRU —
+            # done HERE, not at submit, so match_prefix never sees a host-only
+            # predicate while the host DMA is still in flight (would re-load-back
+            # from an incomplete host copy). B5's demote write-back is the sole
+            # kind=="write" producer (B3 write-through deliberately does not
+            # register), so this finalize only fires for a demote.
+            if entry.lock_ref > 0:
+                # Re-locked while the demote write was in flight. Between demote
+                # (device still resident: full_kv_slots set) and this ack, a new
+                # request matched the segment as a DEVICE hit (match_prefix skips
+                # load-back because full_kv_slots is not None) and inc_lock_ref'd
+                # it. The device slots are now owned by that live forward — freeing
+                # them here corrupts it. The host copy is already complete
+                # (host_value/mamba_host_value were set at demote-submit) and
+                # persists for a future demote (the write_through-sync branch of
+                # _demote_or_drop will free device once lock_ref hits 0). So: leave
+                # device resident, do NOT free, do NOT join host-LRU. Sentinel is
+                # already popped above.
+                return
+            self._free_device_slots(pinned)
+            entry.full_kv_slots = None
+            entry.mamba_state_slot = None
+            self._host_lru_add(entry)
+            # device→host demote (write_back ack landed, entry now host-only): the
+            # segment survives on host, so re-advertise it as host-resident (reuse
+            # store, tier flips; spec §3.2). Unique-only — replicas never reach the
+            # write_back demote path (P1.6 routes them to drop).
+            if entry.seg_token_hash is not None:
+                self._emit_residency(
+                    entry.seg_token_hash, "store", entry.is_replica, tier="host"
+                )
+        # kind == "load": enqueue-rebind already swapped entry.full_kv_slots at
+        # submit time (spec §4.2.3); nothing to do here.
+        # kind == "wt_backup": write-through backup completed -> host copy now valid.
+        # The segment stays device-resident (write-through is a copy); do NOT free.
+        # Popping it above is the whole effect: the entry drops out of evict()'s
+        # in-flight exclusion and becomes freely evictable again.
+
+    def _free_device_slots(self, pinned) -> None:
+        # Free the device source slots (KV + mamba) pinned for a demote write-back
+        # once its DMA to host is acked. Same two primitives the LRU evictor uses
+        # (evict_segments, picache.py free-entry path): token_to_kv_pool_allocator.free
+        # + mamba_allocator.free. pinned = (full_kv_slots, mamba_state_slot | None).
+        kv_slots, mamba_slot = pinned
+        self.token_to_kv_pool_allocator.free(kv_slots)
+        if mamba_slot is not None:
+            self.mamba_allocator.free(
+                torch.tensor([mamba_slot], dtype=torch.int64, device=kv_slots.device)
+            )
+
+    def _should_back_to_host(self, e: SegmentEntry) -> bool:
+        """Back hierarchical entries that were computed locally. `not is_replica`
+        records local provenance; it does not prove this hash is globally unique.
+        A transfer-injected replica already has a peer source, so it skips host
+        backup and is DROPPED (not demoted) at eviction.
+
+        `_hicache_controller is not None` is the established hierarchical signal in
+        this file (every tier behavior gates on it). Returns False on the OFF path
+        (controller None) so the plain-nebula path stays bit-identical (inv-5)."""
+        return self._hicache_controller is not None and not e.is_replica
+
+    def _pic_inc_hit_count(self, entry: SegmentEntry) -> None:
+        """Count an access to `entry` and back it to host per the shared hicache
+        write policy — the PIC mirror of native HiRadixCache._inc_hit_count
+        (hiradix_cache.py:896). Called on every access (segment registration ==
+        first access, and every subsequent match), so a segment's host copy
+        appears exactly when native would back the equivalent radix node:
+
+          write_through  (threshold 1): back up on registration (eager).
+          write_through_selective (2): back up on the first reuse (2nd access).
+          write_through_lru:             never here — selected on the cache tick.
+          write_back:                   never here — deferred to demote
+                                        (_demote_write_back), device freed on ack.
+
+        Access counts also drive device eviction without a host cache; only
+        host backup requires the shared hicache controller.
+        """
+        entry.hit_count += 1
+        if self._hicache_controller is None:
+            return
+        if not self._should_back_to_host(entry):
+            # Transfer-injected replica: keep no extra host copy; eviction drops it
+            # and a later request can fetch it from a peer source.
+            return
+        policy = self._hicache_controller.write_policy
+        if policy in ("write_back", "write_through_lru"):
+            return  # These policies do not write on the access path.
+        threshold = 1 if policy == "write_through" else 2  # selective == 2
+        if entry.host_value is None and entry.hit_count >= threshold:
+            self._pic_host_write(entry)
+
+    def _pic_host_write(self, entry: SegmentEntry) -> None:
+        """Back up a device-resident segment (KV + mamba) to host. Idempotent
+        (skips if a host copy already exists) — the sole backup primitive, gated
+        by the access or cold-window trigger per the write policy.
+        The segment stays DEVICE-RESIDENT — host is a copy (spec
+        §4.1). controller.write self-pumps; native `_resolve_pool_transfers_allocation`
+        backfills the MAMBA PoolTransfer.host_indices IN PLACE, and the KV host
+        indices are the write() return value.
+
+        HAZARD (spec §4.5): this write's completion produces an ack that routes for
+        our PIC sentinel via the native tolerant pop -> foreign_ack_handler ->
+        on_hicache_ack. We register it as kind=="wt_backup" (a NO-FREE pending op):
+        on ack, on_hicache_ack must NOT free the device (write-through keeps the
+        segment device-resident — freeing would corrupt the still-live slot; only
+        B5's demote kind=="write" frees on ack). The registration exists solely so
+        evict() excludes this entry until the ack lands: host_value is set at SUBMIT
+        but the host copy is not VALID until the deferred DMA (pic_drain_writes)
+        completes, so a same-step evict seeing host_value would free the device
+        source before the backup DMA reads it -> dirty host copy (silent corruption).
+        """
+        if self._hicache_controller is None or entry.host_value is not None:
+            return
+        from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+
+        # Non-hybrid models (e.g. DeepSeek-V2-Lite) have no mamba pool at all,
+        # so entries never get a mamba_state_slot -- only back up KV in that
+        # case (extra_pools=[]), matching the mamba-less signal used elsewhere
+        # (registry.py's `getattr(rtp, "mamba_pool", None)`).
+        mamba_transfer = None
+        extra_pools = []
+        if entry.mamba_state_slot is not None:
+            mamba_transfer = PoolTransfer(
+                name=PoolName.MAMBA,
+                device_indices=torch.tensor(
+                    [entry.mamba_state_slot],
+                    dtype=torch.int64,
+                    device=entry.full_kv_slots.device,
+                ),
+            )
+            extra_pools = [mamba_transfer]
+        # flush=False: enqueue only (host alloc + PoolTransfer backfill happen
+        # synchronously so host_indices/mamba_host_value are set below), deferring
+        # the .cpu() index move + write_stream launch to the per-step pump
+        # (pic_drain_writes). This removes the finish-path inline stall.
+        sentinel = self._next_sentinel()
+        host_indices = self._hicache_controller.write(
+            device_indices=entry.full_kv_slots,
+            node_id=sentinel,
+            extra_pools=extra_pools,
+            flush=False,
+        )
+        if host_indices is None:
+            return  # host pool full: no backup this round, device copy still live.
+        # KV host = write() return; mamba host = the SAME backfilled PoolTransfer.
+        entry.host_value = host_indices
+        if mamba_transfer is not None:
+            entry.mamba_host_value = int(mamba_transfer.host_indices[0])
+        # Register a NO-FREE pending op so evict() skips this entry until the deferred
+        # backup DMA completes (its ack no-ops in on_hicache_ack — device stays
+        # resident). Prevents a same-step evict from freeing the device source before
+        # the backup reads it (dirty host copy).
+        self._pic_pending[sentinel] = (entry, "wt_backup", None)
+
+    def prepare_lru_writes(self) -> None:
+        """Back up K cold locally computed positions; backed/pending positions count."""
+        if (
+            self._hicache_controller is None
+            or self._hicache_controller.write_policy != "write_through_lru"
+            or self.disable
+        ):
+            return
+        inflight = {
+            id(entry)
+            for entry, kind, _ in self._pic_pending.values()
+            if kind != "wt_backup"
+        }
+        candidates = [
+            entry
+            for entry in self._entries.values()
+            if entry.lock_ref == 0
+            and entry.full_kv_slots is not None
+            and not entry.is_replica
+            and id(entry) not in inflight
+        ]
+        candidates.sort(key=self.eviction_strategy.get_priority)
+        for entry in candidates[: self.write_lru_size]:
+            self._pic_host_write(entry)
+
+    def pic_drain_writes(self) -> None:
+        """Per-step pump: flush all deferred PIC host-backup writes in ONE batched
+        start_writing() (merge_ops coalesces them — plus any radix write-through in
+        the shared queue — into a single .cpu() sync). Dormant (controller None) ->
+        no-op, so the hierarchical-OFF path is bit-identical. Called from
+        UniCache.check_hicache_events BEFORE writing_check drains the acks."""
+        if self._hicache_controller is None:
+            return
+        self._hicache_controller.start_writing()
+
+    def _pic_host_load_back(self, entry: SegmentEntry) -> bool:
+        """Load a host-only segment (KV + mamba) back to device and enqueue-rebind
+        immediately (spec §4.2). Returns True once the entry is device-resident
+        (rebound), False if load-back cannot proceed (controller dormant, or device
+        pool full -> entry stays host-only and the caller treats it as a non-hit
+        this round; spec §4.2/§5① never falls back to b=0 for the segment).
+
+        Correctness does NOT depend on DMA completion: full_kv_slots /
+        mamba_state_slot are swapped at SUBMIT time (spec §4.2.3); the DMA lands
+        later and forward waits per-layer via the pool's layer_transfer_counter.
+        The scheduler's existing ready_to_load_host_cache pump takes the queued
+        load — we NEVER self-call start_loading (spec §5③: self-pumping steals a
+        producer slot and corrupts the consumer index).
+        """
+        if self._hicache_controller is None:
+            return False  # dormant: unreachable (B3 gates write-through); OFF bit-identical.
+        from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+        from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
+
+        device = (self.token_to_kv_pool_allocator.device
+                  if hasattr(self.token_to_kv_pool_allocator, "device") else "cpu")
+        # Non-hybrid models (e.g. DeepSeek-V2-Lite) have no mamba pool at all --
+        # _pic_host_write never sets mamba_host_value for such entries (see its
+        # own `entry.mamba_state_slot is not None` guard), so its absence here
+        # is the load-back-side signal to skip mamba re-allocation entirely.
+        new_mamba = None
+        mamba_transfer = None
+        extra_pools = []
+        if entry.mamba_host_value is not None:
+            # The controller allocates KV slots. Reclaim Mamba state from both
+            # indices when they share the device pool.
+            new_mamba = _alloc_one_mamba(
+                self.mamba_allocator, getattr(self, "_uni_cache", None) or self
+            )
+            # int -> len-1 int64 tensor: the controller measures the mamba pool via
+            # len(host_indices), so mamba_host_value must be re-wrapped before the call.
+            mamba_transfer = PoolTransfer(
+                name=PoolName.MAMBA,
+                host_indices=torch.tensor(
+                    [entry.mamba_host_value], dtype=torch.int64,
+                    device=entry.host_value.device,
+                ),
+                device_indices=torch.tensor([new_mamba], dtype=torch.int64, device=device),
+            )
+            extra_pools = [mamba_transfer]
+        # BOTH host+device given on the MAMBA transfer -> controller skips its own
+        # mamba alloc (alloc_host=False). It still allocs the KV device from
+        # host_indices and returns those indices.
+        sentinel = self._next_sentinel()
+        device_kv = self._hicache_controller.load(
+            host_indices=entry.host_value,
+            node_id=sentinel,
+            extra_pools=extra_pools,
+        )
+        if device_kv is None:
+            # Device KV pool full: cannot rebind. Free the mamba slot we reserved
+            # and leave the entry host-only (caller treats as non-hit; never b=0).
+            if new_mamba is not None:
+                self.mamba_allocator.free(
+                    torch.tensor([new_mamba], dtype=torch.int64, device=device)
+                )
+            return False
+        # enqueue-rebind (spec §4.2.3): device-resident NOW; DMA lands later, forward
+        # waits per-layer via the pool's layer_transfer_counter. Setting full_kv_slots
+        # also clears the host-only predicate automatically (B4 does NOT build a
+        # host-LRU — B5 owns that structure).
+        entry.full_kv_slots = device_kv
+        if new_mamba is not None:
+            entry.mamba_state_slot = new_mamba
+        # Register the load ack: B2's load-branch is a deliberate no-op (enqueue-
+        # rebind already made it correct). No pinned device slots to free.
+        self._pic_pending[sentinel] = (entry, "load", None)
+        # host→device promote: re-advertise the holder as device-resident so the
+        # router routes to it as a device hit (spec §3.2 — reuse store, tier flips).
+        if entry.seg_token_hash is not None:
+            self._emit_residency(
+                entry.seg_token_hash, "store", entry.is_replica, tier="device"
+            )
+        return True
+
+    def _emit_residency(
+        self, seg_token_hash: int, op: str, is_replica: bool = False, tier: str = "device"
+    ) -> None:
+        """Queue a scatter-segment residency delta for the Scheduler to drain,
+        coalescing per seg_token_hash within the current (undrained) tick. A
+        store+remove pair for the same key cancels (the inject→evict-first replica
+        churn); otherwise the latest op wins. Net per-tick state is advertised, so
+        the router directory stays consistent with physical residency at each drain
+        boundary. ponytail: per-key latest-wins collapse; a rare remove-store-remove
+        within one tick can leave a transient advisory phantom that self-heals on
+        the next real event (directory lookups are advisory — a stale answer only
+        degrades to a recompute, never wrong output; the snapshot alarm flags drift).
+
+        tier-flip coalescing (inv-3): a device→demote(host)→load-back(device) burst
+        in one tick emits store(device), store(host), store(device) for the same
+        hash. Only the remove-after-store pair cancels; a store never cancels a
+        store, so each store overwrites its predecessor and the SURVIVING struct
+        carries the LATEST tier — exactly the current physical residency at the
+        drain boundary."""
+        if not getattr(self, "_pic_residency_emission_enabled", True):
+            return
+
+        from nebula.integrations.sglang.serving.messages import PicResidencyDeltaOut
+
+        seg_token_hash = int(seg_token_hash)
+        prev = self._pic_residency_deltas.get(seg_token_hash)
+        if op == "remove" and prev is not None and prev.op == "store":
+            # inject→evict-first same tick: net absent -> drop both.
+            del self._pic_residency_deltas[seg_token_hash]
+            return
+        self._pic_residency_deltas[seg_token_hash] = PicResidencyDeltaOut(
+            seg_token_hash=seg_token_hash, op=op, is_replica=bool(is_replica), tier=tier
+        )
+
+    def _seg_token_hash_from_ids(self, token_ids: torch.Tensor) -> int:
+        """Router-directory key (u64) for a segment: xxh3-64 (seed 0) over the
+        segment's own token ids as int32/u32 little-endian bytes — byte-identical
+        to the frontend's ``pic_seg_token_hash`` (preprocessor.rs). A
+        transfer-injected replica is only given the seg_token_hash locally (the
+        combine wire never carries it), so we recompute it here so the replica lands
+        under the SAME directory key its owner has. xxhash is a hard PIC dependency
+        (asserted at construction); an ImportError here propagates rather than
+        silently disabling replica visibility."""
+        import xxhash
+
+        arr = token_ids.detach().to(torch.int32).cpu().contiguous().numpy().tobytes()
+        return int(xxhash.xxh3_64_intdigest(arr, seed=0))
+
+    def supports_mamba(self) -> bool:
+        return self.mamba_allocator is not None
+
+    def reset(self) -> None:
+        # `Scheduler.flush_cache` calls this immediately before clearing the
+        # backing KV allocator and HybridReqToTokenPool/MambaPool wholesale.
+        # Freeing thousands of segment entries one by one would repeatedly
+        # grow allocator free lists via torch.cat, which is slow and can OOM
+        # when HAPIC keeps many segment states. Drop the index here and let
+        # the pools' clear() methods rebuild their free lists in one shot.
+        self._entries.clear()
+        # Hierarchical: flush wholesale-clears the host pool + KV allocator, so a
+        # retained host-LRU member or pinned write-back now references reindexed
+        # slots -> a later _host_evict_one / late write-ack would free live slots
+        # (corruption). Drop both. OFF path: both always empty -> no-op.
+        self._host_lru.clear()
+        self._pic_pending.clear()
+        self.__dict__.pop("_pic_synced_write_acks", None)
+        self._inflight_full_tokens = 0
+        self._inflight_mamba_slots = 0
+        # Sidecar PIC state is keyed per-entry; a wholesale flush drops every
+        # entry, so also drop queued residency deltas and the combine hit-hash
+        # set (else stale "store"s / hashes outlive their entries until the next
+        # GetInternalState snapshot reconciles the directory).
+        self._pic_residency_deltas.clear()
+        hit_hashes = self.__dict__.get("_pic_combine_hit_hashes")
+        if hit_hashes is not None:
+            hit_hashes.clear()
+
+    def evictable_size(self) -> int:
+        # `full_kv_slots is not None` skips host-only (demoted) entries: they hold
+        # no DEVICE tokens. No-op filter on the OFF path (no host-only entries).
+        return sum(
+            int(e.full_kv_slots.numel())
+            for e in self._entries.values()
+            if e.lock_ref == 0 and e.full_kv_slots is not None
+        )
+
+    def protected_size(self) -> int:
+        return sum(
+            int(e.full_kv_slots.numel())
+            for e in self._entries.values()
+            if e.lock_ref > 0 and e.full_kv_slots is not None
+        )
+
+    def total_size(self) -> int:
+        return sum(
+            int(e.full_kv_slots.numel())
+            for e in self._entries.values()
+            if e.full_kv_slots is not None
+        )
+
+    def resident_seg_token_hashes(self) -> List[int]:
+        """Router-directory keys (u64 seg_token_hash) of every currently-resident
+        scatter segment. Derived from live _entries, so evicted segments drop
+        out — unlike the frontend's grow-only advertisement set."""
+        return sorted(
+            {int(e.seg_token_hash) for e in self._entries.values()
+             if e.seg_token_hash is not None and not e.transient}
+        )
+
+    def resident_seg_tiers(self) -> Dict[int, str]:
+        """Residency tier ("device"/"host") per currently-resident router-directory
+        key, parallel to resident_seg_token_hashes() (which stays the hash list).
+        Ground truth for the router's tier-aware resync (inv-3). Device dominates on
+        the rare same-key collision (mirrors _entry_tier). Injected replicas carry
+        seg_token_hash=None and drop out (as they do from resident_seg_token_hashes).
+        OFF path: every entry is device-resident -> all "device" (inv-5)."""
+        tiers: Dict[int, str] = {}
+        for e in self._entries.values():
+            if e.seg_token_hash is None or e.transient:
+                continue
+            h = int(e.seg_token_hash)
+            try:
+                tier = _entry_tier(e)
+            except ValueError:
+                # Transient double-None entry (device+host both None; should have
+                # been dropped): skip it rather than crash the get_internal_state
+                # RPC. Intentional asymmetry with resident_seg_token_hashes(), which
+                # filters only seg_token_hash — such an entry still appears in
+                # `hashes` but is absent here, so the router seeds it tier-less =>
+                # Device (graceful degrade, identical to pre-tier behavior).
+                continue
+            if tiers.get(h) != "device":  # device wins any collision
+                tiers[h] = tier
+        return tiers
+
+    def resident_seg_hashes(self) -> List[str]:
+        """Token-level seg_hash (hex) of every resident entry, replicas included.
+        Cross-worker overlap of these = physical cache redundancy (a hot segment
+        held on N workers appears N times) — the observability signal behind the
+        replica-eviction optimization. Distinct from resident_seg_token_hashes(), which
+        is the router-directory key and excludes injected replicas (seg_token_hash=None)."""
+        return [e.seg_hash.hex() for e in self._entries.values() if not e.transient]
+
+    def full_evictable_size(self) -> int:
+        return self.evictable_size()
+
+    def mamba_evictable_size(self) -> int:
+        return sum(
+            1 for e in self._entries.values()
+            if e.lock_ref == 0 and e.full_kv_slots is not None and e.mamba_state_slot is not None
+        )
+
+    def mamba_protected_size(self) -> int:
+        return sum(
+            1 for e in self._entries.values()
+            if e.lock_ref > 0 and e.full_kv_slots is not None and e.mamba_state_slot is not None
+        ) + self._inflight_mamba_slots
+
+    def full_protected_size(self) -> int:
+        return self.protected_size() + self._inflight_full_tokens
+
+    def add_inflight(self, num_tokens: int, num_mamba_slots: int) -> None:
+        self._inflight_full_tokens += num_tokens
+        self._inflight_mamba_slots += num_mamba_slots
+
+    def remove_inflight(self, num_tokens: int, num_mamba_slots: int) -> None:
+        self._inflight_full_tokens = max(0, self._inflight_full_tokens - num_tokens)
+        self._inflight_mamba_slots = max(0, self._inflight_mamba_slots - num_mamba_slots)
+
+    def sanity_check(self) -> None:
+        pass
+
+    def all_values_flatten(self):
+        vals = [e.full_kv_slots for e in self._entries.values()
+                if e.full_kv_slots is not None]
+        if not vals:
+            return torch.empty(0, dtype=torch.int64)
+        return torch.cat(vals)
+
+    def all_mamba_values_flatten(self):
+        # Filter on mamba_state_slot itself, not full_kv_slots: non-hybrid
+        # models (e.g. DeepSeek) have real entries with full_kv_slots set but
+        # mamba_state_slot=None (no SSM state) — filtering on full_kv_slots
+        # would let those None slots through into torch.tensor(...) and crash.
+        slots = [
+            e.mamba_state_slot for e in self._entries.values()
+            if e.mamba_state_slot is not None
+        ]
+        if not slots:
+            return torch.empty(0, dtype=torch.int64)
+        return torch.tensor(slots, dtype=torch.int64)
+
+    def pretty_print(self) -> None:
+        import logging
+
+        logging.getLogger(__name__).info(
+            "PICache: %d entries, %d tokens cached (%d protected)",
+            len(self._entries),
+            self.total_size(),
+            self.protected_size(),
+        )
+
+    def _match_segment(self, seg_hash: bytes, token_ids: torch.Tensor) -> Optional[SegmentEntry]:
+        entry = self._entries.get(seg_hash)
+        if entry is None:
+            return None
+        if entry.token_ids.shape != token_ids.shape or not bool(
+            torch.equal(entry.token_ids, token_ids.to(entry.token_ids.dtype))
+        ):
+            return None
+        entry.last_access_time = get_and_increase_time_counter()
+        self._pic_inc_hit_count(entry)  # count access + policy-gated host backup
+        return entry
+
+    def _insert_segment(
+        self,
+        seg_hash: bytes,
+        token_ids: torch.Tensor,
+        full_kv_slots: torch.Tensor,
+        mamba_state_slot: Optional[int],
+        seg_token_hash: Optional[int] = None,
+        is_replica: bool = False,
+        allow_transient: bool = False,
+    ) -> Optional[SegmentEntry]:
+        """Idempotent: if seg_hash already present (and matches token_ids), return existing entry.
+        Caller is responsible for freeing its own (full_kv_slots, mamba_state_slot) when this happens.
+        """
+        existing = self._match_segment(seg_hash, token_ids)
+        if existing is not None:
+            if seg_token_hash is not None and existing.seg_token_hash is None and not existing.transient:
+                existing.seg_token_hash = int(seg_token_hash)
+                self._emit_residency(
+                    existing.seg_token_hash, "store", existing.is_replica
+                )
+            return existing
+        owner = getattr(self, "_uni_cache", None)
+        retained = owner is None or owner._reserve_fixed_cache(
+            1, full_kv_slots.numel(), int(mamba_state_slot is not None)
+        )
+        if not retained and not allow_transient:
+            return None  # The caller still owns and releases all incoming slots.
+        now = get_and_increase_time_counter()
+        entry = SegmentEntry(
+            seg_hash=seg_hash,
+            # Clone to own storage. Mirrors RadixCache convention
+            # (radix_cache.py:767 `new_node.value = value.clone()`):
+            # slot-index tensors stored in long-lived cache structures must
+            # not be views of the allocator's free_pages buffer, or they
+            # pin a fresh ~16 MiB stale storage per entry after the next
+            # free() rotates self.free_pages via torch.cat.
+            full_kv_slots=full_kv_slots.clone(),
+            mamba_state_slot=mamba_state_slot,
+            token_ids=token_ids.detach().clone(),
+            lock_ref=0,
+            last_access_time=now,
+            creation_time=now,
+            seg_token_hash=int(seg_token_hash) if seg_token_hash is not None else None,
+            is_replica=is_replica,
+            transient=not retained,
+        )
+        if (indices := getattr(full_kv_slots, "_pic_xfer_indices", None)) is not None:
+            entry.full_kv_slots._pic_xfer_indices = indices
+        if (indices_cpu := getattr(full_kv_slots, "_pic_xfer_indices_cpu", None)) is not None:
+            entry.full_kv_slots._pic_xfer_indices_cpu = indices_cpu
+        self._entries[seg_hash] = entry
+        if entry.seg_token_hash is not None and retained:
+            self._emit_residency(entry.seg_token_hash, "store", entry.is_replica)
+        # Registration == a segment's first access (spec §4.1): route it through the
+        # hit-count funnel so the host backup fires per the shared write policy
+        # (write_through eager here; selective waits for the first reuse; write_back
+        # defers to demote). Sole segment-registration funnel: cache_unfinished_req
+        # and inject_received_segment both land here, so this covers every new
+        # cacheable segment (addition/transition/rope/combine/scatter/replica).
+        # Host backup is dormant unless hierarchical; reuse counts remain active.
+        if retained:
+            self._pic_inc_hit_count(entry)
+        return entry
+
+    def inject_received_segment(self, seg_hash, token_ids, full_kv_slots, mamba_state_slot):
+        existing = self._entries.get(seg_hash)
+        if existing is not None:
+            existing.lock_ref += 1
+            return existing
+        # Faithful replica visibility (DEFAULT-ON): give this transfer-injected copy
+        # the SAME router-directory key its owner has (xxh3 over the segment's own
+        # tokens) and emit a "store" so the router directory sees the physical
+        # replica. This yields full router↔worker view-consistency
+        # (dir_holders==phys_holders) and deliberate multi-holder. The router's
+        # tiered resolve_holder now EXPLOITS this: home-coincidence hits read the
+        # local replica, and remote pulls prefer durable owners over evict-first'd
+        # replicas. is_replica stays True (drives PIC_REPLICA_EVICT_FIRST); evict()
+        # emits the matching "remove". Residency-event churn from the inject→evict
+        # storm is coalesced per drain-tick in `_emit_residency`.
+        seg_token_hash = self._seg_token_hash_from_ids(token_ids)
+        entry = self._insert_segment(
+            seg_hash,
+            token_ids,
+            full_kv_slots,
+            mamba_state_slot,
+            seg_token_hash=seg_token_hash,
+            is_replica=True,
+            allow_transient=True,
+        )
+        entry.lock_ref += 1
+        return entry
+
+    def segment_key(self, req, span, *, original=False):
+        settings = self.algorithm.settings
+        has_state = self.mamba_pool is not None
+        recurrent_prefix = self.algorithm.cold_recompute_prefix_tokens(span[1] - span[0]) if has_state else 0
+        return segment_cache_key(req, span, dummy_ids=self.dummy_token_ids,
+            recurrent_prefix=recurrent_prefix,
+            position_correction=settings.position_correction,
+            recurrent_transition=settings.needs_transition_state if has_state else None,
+            original=original)
+
+    def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        """Caller-writes; temporary match pins leave lock_ref unchanged on return.
+        Admission locks are acquired later in schedule_policy._req_inc_lock_ref.
+        """
+        req = params.req
+        device = (self.token_to_kv_pool_allocator.device
+                  if hasattr(self.token_to_kv_pool_allocator, "device") else "cpu")
+        empty_indices = torch.empty((0,), dtype=torch.int64, device=device)
+        if req is not None:
+            req._pic_prefix_indices = empty_indices
+        empty = MatchResult(
+            device_prefix_len=0,
+            last_device_node=None,
+            last_host_node=None,
+            best_match_node=None,
+            pic_segment_entries=None,
+        )
+        if self.disable or req is None or getattr(req, "pic_segments", None) is None or len(req.pic_segments) == 0:
+            return empty
+
+        segments = req.pic_segments
+        # The unre-based combine plan already computed these recipe-aware keys.
+        prepared_keys = (
+            getattr(req, "_pic_combine_seg_hashes", {})
+            if getattr(req, "pic_prebase_segments", None) is None else {}
+        )
+        per_seg: List[Optional[SegmentEntry]] = [None] * len(segments)
+        reset_reuse_plan(req, self.algorithm.settings)
+
+        # A later host load can evict any earlier hit from the shared pool.
+        pinned = []
+        try:
+            for i, (start, end) in enumerate(segments):
+                if (i == len(segments) - 1 or not seg_is_cacheable(req, i)
+                        or i in getattr(req, "_pic_recompute_segments", ())):
+                    continue
+                min_tokens = getattr(get_server_args(), "pic_segment_min_tokens", -1)
+                if min_tokens > 0 and end - start < min_tokens:
+                    continue
+                seg_token_ids = _segment_token_ids(req.origin_input_ids, start, end)
+                h_bytes = prepared_keys.get(i)
+                if h_bytes is None:
+                    h_bytes = self.segment_key(req, (start, end))
+                entry = self._match_segment(h_bytes, seg_token_ids)
+                if entry is not None:
+                    entry.lock_ref += 1
+                    pinned.append(entry)
+                    if entry.full_kv_slots is None and entry.host_value is not None:
+                        # host-only hit (device demoted, host copy live): load back to
+                        # device + enqueue-rebind BEFORE we read full_kv_slots below
+                        # (spec §4.2). Device full -> stays host-only, non-hit this round.
+                        if not self._pic_host_load_back(entry):
+                            continue
+                    per_seg[i] = entry
+
+            # Execution receives borrowed cache data, never entry ownership.
+            hit_slot_tensors = prepare_reuse_plan(
+                req,
+                self.algorithm,
+                [entry.full_kv_slots if entry is not None else None for entry in per_seg],
+                has_state=self.mamba_pool is not None,
+            )
+
+            if hit_slot_tensors:
+                device_indices = torch.cat(hit_slot_tensors).to(device)
+            else:
+                device_indices = empty_indices
+
+            req._pic_prefix_indices = device_indices
+            return MatchResult(
+                device_prefix_len=int(device_indices.numel()),
+                last_device_node=None,
+                last_host_node=None,
+                best_match_node=None,
+                pic_segment_entries=per_seg,
+            )
+        finally:
+            for entry in pinned:
+                release_segment_lock(self, entry)
+
+    def cache_unfinished_req(self, req, **kwargs) -> None:
+        """Forward completed: register miss segments in the index.
+
+        Pre-condition (set by pic_alloc_for_extend), unified across all policies:
+          req.pic_miss_segment_slots[(s, e)] = (private, public_or_None, mamba_or_None)
+        A cacheable (non-sub-min) miss seg has public + mamba; the query and
+        sub-min segs are private-only (public is None). The cache entry owns the
+        public slots (entry.full_kv_slots = public); the private slots stay with
+        the request (req_to_token points at them) and are freed at finish.
+
+        Publication holds follow the execution-provided storage lifetime contract.
+        """
+        # Native result processing has joined the forward stream before publication.
+        self.release_segment_workspace(req)
+        miss_segments: List = getattr(req, "pic_miss_segments", []) or []
+        miss_slots: Dict = getattr(req, "pic_miss_segment_slots", {}) or {}
+        if not miss_slots:
+            return
+        protect_registered = req.pic_pin_published
+
+        inflight_tokens = 0
+        inflight_mamba = 0
+        settled = req.pic_settled_miss_segments
+        min_tokens = getattr(get_server_args(), "pic_segment_min_tokens", -1)
+        globals_ = pic_global_segments(req)
+        # Scatter snapshots use their router-directory key. An omitted stale home
+        # scatter is compiled independently by the combine and publishes likewise.
+        inline_recompute = getattr(req, "_pic_inline_recompute_spans", ())
+        _scatter_meta = getattr(req, "pic_scatter_meta", None)
+        _scatter_seg_token_hash = (
+            _scatter_meta.get("seg_token_hash")
+            if (getattr(req, "pic_scatter_single_seg", False)
+                and isinstance(_scatter_meta, dict))
+            else None
+        )
+        for (start, end) in miss_segments:
+            if (start, end) in settled:
+                continue
+            if (start, end) in globals_:
+                continue
+            # ponytail: on the PD-decode side the req carries pic_miss_segments
+            # (from tokenization) but no locally-allocated slots — it received the
+            # full KV via PD transfer and must not re-cache segments. Skip those.
+            if (start, end) not in miss_slots:
+                continue
+            slot_tuple = miss_slots[(start, end)]
+            # pic_alloc.py's converged contract: every miss segment slot tuple
+            # is (private, public_or_None, mamba_or_None) regardless of policy.
+            _private_slots, public_slots, mamba_slot = slot_tuple
+            inline_fallback = (start, end) in inline_recompute
+            if ((getattr(req, "is_pic_combine", False) and not inline_fallback)
+                    or (min_tokens > 0 and end - start < min_tokens)):
+                # Keep request-private KV; discard snapshots ineligible for reuse.
+                if public_slots is not None:
+                    self.token_to_kv_pool_allocator.free(public_slots)
+                    inflight_tokens += public_slots.numel()
+                if mamba_slot is not None:
+                    self.mamba_allocator.free(
+                        torch.tensor([mamba_slot], dtype=torch.int64, device=_private_slots.device)
+                    )
+                    inflight_mamba += 1
+                settled.add((start, end))
+                continue
+            seg_ids = _segment_token_ids(req.origin_input_ids, start, end)
+            seg_hash = self.segment_key(req, (start, end))
+            seg_token_hash = (self._seg_token_hash_from_ids(seg_ids)
+                              if inline_fallback else _scatter_seg_token_hash)
+            assert public_slots is not None, (
+                "cacheable miss segment must have a public slot"
+            )
+            kv_slots = public_slots
+            # mamba_allocator is None for non-hybrid models (e.g. DeepSeek):
+            # no SSM state exists, so mamba_slot is legitimately None there too.
+            assert self.mamba_allocator is None or mamba_slot is not None, (
+                "cacheable miss segment must have a mamba slot"
+            )
+            existing = self._match_segment(seg_hash, seg_ids)
+            entry = existing
+            if existing is not None:
+                if seg_token_hash is not None and existing.seg_token_hash is None and not existing.transient:
+                    existing.seg_token_hash = int(seg_token_hash)
+                    self._emit_residency(
+                        existing.seg_token_hash, "store", existing.is_replica
+                    )
+                # req_to_token already points at this seg's private slots (the
+                # forward wrote the model's K/V there), so no rewrite is needed.
+                # Free the now-redundant public + mamba we allocated for the dup.
+                self.token_to_kv_pool_allocator.free(kv_slots)
+                if mamba_slot is not None:
+                    self.mamba_allocator.free(torch.tensor([mamba_slot], dtype=torch.int64, device=kv_slots.device))
+                req.pic_segment_entries[seg_hash] = existing
+                settled.add((start, end))
+            else:
+                if (self.mamba_allocator is None and not self.algorithm.settings.position_correction
+                        and not inline_fallback):
+                    # Native full-attention kernels write only request-private KV.
+                    allocation.copy_kv_slots(
+                        self.token_to_kv_pool_allocator, kv_slots, _private_slots
+                    )
+                entry = self._insert_segment(
+                    seg_hash,
+                    seg_ids,
+                    kv_slots,
+                    mamba_slot,
+                    seg_token_hash=seg_token_hash,
+                    allow_transient=inline_fallback or getattr(req, "pic_scatter_single_seg", False),
+                )
+                if entry is None:
+                    self.token_to_kv_pool_allocator.free(kv_slots)
+                    if mamba_slot is not None:
+                        self.mamba_allocator.free(torch.tensor(
+                            [mamba_slot], dtype=torch.int64, device=kv_slots.device
+                        ))
+                    settled.add((start, end))
+                    inflight_tokens += kv_slots.numel()
+                    inflight_mamba += int(mamba_slot is not None)
+                    continue
+                captured = getattr(req, "pic_zoff_cap", None)
+                # Pin captured local-head outputs once for asynchronous reuse.
+                entry.z_off = {
+                    layer: values[start:end].to("cpu").contiguous().pin_memory()
+                    for layer, values in captured.items()
+                } if captured else None
+                req.pic_segment_entries[seg_hash] = entry
+                settled.add((start, end))
+
+            # Active-only entries must stay pinned until their request hands off.
+            if (protect_registered or entry.transient) and seg_hash not in req.pic_entry_locks:
+                self._acquire_req_entry_lock(req, entry)
+
+            if protect_registered or entry.transient:
+                inflight_tokens += kv_slots.numel()
+                inflight_mamba += int(mamba_slot is not None)
+
+        # Released sub-min allocations and protected entries no longer count
+        # against the request; unpinned publication retains accounting to finish.
+        if inflight_tokens or inflight_mamba:
+            self._remove_req_inflight(req, inflight_tokens, inflight_mamba)
+
+    def _remove_req_inflight(self, req, tokens: int, mamba: int) -> None:
+        assert 0 <= tokens <= req.pic_inflight_tokens
+        assert 0 <= mamba <= req.pic_inflight_mamba
+        self.remove_inflight(tokens, mamba)
+        req.pic_inflight_tokens -= tokens
+        req.pic_inflight_mamba -= mamba
+
+    def release_segment_workspace(self, req) -> None:
+        slots = getattr(req, "pic_segment_workspace", None) or {}
+        if slots:
+            values = torch.cat(list(slots.values()))
+            self.token_to_kv_pool_allocator.free(values)
+            self._remove_req_inflight(req, values.numel(), 0)
+            slots.clear()
+
+    def _settle_radix_adopt(self, req) -> None:
+        """Radix owns private/hit/decode KV, including any duplicates it freed.
+
+        PIC releases only its request holds, residual accounting, and the query's
+        uncached segment Mamba snapshot; cache-entry snapshots remain cache-owned.
+        """
+        self.release_segment_workspace(req)
+        self.release_req_segment_locks(req)
+        miss_slots = getattr(req, "pic_miss_segment_slots", None) or {}
+        for span in pic_global_segments(req) if miss_slots else ():
+            if span not in miss_slots:
+                continue
+            private, _public, mamba = miss_slots[span]
+            if mamba is not None:
+                self.mamba_allocator.free(
+                    torch.tensor([mamba], dtype=torch.int64, device=private.device)
+                )
+        if req.pic_inflight_tokens or req.pic_inflight_mamba:
+            self._remove_req_inflight(req, req.pic_inflight_tokens, req.pic_inflight_mamba)
+        miss_slots.clear()
+        req.pic_owned_hit_slots.clear()
+
+    def peek_oldest_evictable(self, params: EvictParams) -> Optional[float]:
+        """Read-only: last_access_time of the entry this cache would evict next
+        (the LRU-oldest unlocked entry), or None if nothing is evictable.
+        Used by UniCache global-LRU to pick the globally-oldest side."""
+        inflight = (
+            {id(en) for (en, _kind, _p) in self._pic_pending.values()}
+            if params.host_backed_only else set()
+        )
+        ages = [
+            e.last_access_time for e in self._entries.values()
+            if e.lock_ref == 0 and e.full_kv_slots is not None
+            and (
+                not params.host_backed_only
+                or (id(e) not in inflight and self._device_eviction_is_host_backed(e))
+            )
+        ]
+        return min(ages) if ages else None
+
+    def _device_eviction_is_host_backed(self, e: SegmentEntry) -> bool:
+        # Callers exclude in-flight entries: host indices precede the write ACK.
+        return (
+            self._should_back_to_host(e)
+            and e.host_value is not None
+            and (e.mamba_state_slot is None or e.mamba_host_value is not None)
+        )
+
+    def peek_oldest_evictable_host(self, params: EvictParams) -> Optional[float]:
+        """Read-only host-tier mirror of peek_oldest_evictable: last_access_time of
+        the host-resident/device-absent entry this cache would evict next, or None
+        when the host tier is empty. Host entries are SegmentEntry objects carrying
+        last_access_time on the SAME clock (get_and_increase_time_counter) as device
+        entries, so ages are comparable across tiers for a cross-cache arbiter.
+
+        Excludes a segment with an in-flight host_xfer (host->peer scatter WRITE):
+        its host slots must not be reclaimed mid-DMA (inv-7). Same _pic_pending
+        in-flight idiom as evict()."""
+        inflight = {id(en) for (en, _kind, _p) in self._pic_pending.values()}
+        if params.device_backed_only or getattr(
+            self, "_host_device_evict_first", False
+        ):
+            backed_ages = [
+                e.last_access_time
+                for e in self._entries.values()
+                if id(e) not in inflight
+                and e.lock_ref == 0
+                and self._host_entry_is_device_backed(e)
+            ]
+            if backed_ages:
+                return min(backed_ages)
+            if params.device_backed_only:
+                return None
+        ages = [
+            e.last_access_time
+            for e in self._host_lru
+            if self._host_only(e) and id(e) not in inflight and e.lock_ref == 0
+        ]
+        return min(ages) if ages else None
+
+    # --- host tier (spec §4.3/§4.5): demote primitives + host-LRU -------------
+
+    @staticmethod
+    def _host_only(e: SegmentEntry) -> bool:
+        """host-LRU membership predicate: host-resident AND device-absent."""
+        return e.host_value is not None and e.full_kv_slots is None
+
+    @staticmethod
+    def _host_entry_is_device_backed(e: SegmentEntry) -> bool:
+        """Every host component on this entry has a usable device counterpart."""
+        return (
+            e.host_value is not None
+            and e.full_kv_slots is not None
+            and (e.mamba_host_value is None or e.mamba_state_slot is not None)
+        )
+
+    def _host_lru_add(self, e: SegmentEntry) -> None:
+        # identity check, NOT `in` (SegmentEntry.__eq__ compares tensor fields ->
+        # ambiguous-truth error). This list tracks membership; victim selection
+        # sorts it by each entry's current last_access_time.
+        if not any(x is e for x in self._host_lru):
+            self._host_lru.append(e)
+
+    def _host_lru_pop_victim(
+        self, device_backed_only: bool = False
+    ) -> Optional[SegmentEntry]:
+        """Oldest safe device-backed entry, or ordinary host-only LRU victim.
+
+        The ordinary pass lazily discards stale members (rebound by B4 load-back,
+        or already host-dropped). Both passes keep pending transfers and locks.
+        """
+        inflight = {id(en) for (en, _kind, _p) in self._pic_pending.values()}
+        if device_backed_only:
+            return min(
+                (
+                    e
+                    for e in self._entries.values()
+                    if self._host_entry_is_device_backed(e)
+                    and id(e) not in inflight
+                    and e.lock_ref == 0
+                ),
+                key=lambda e: e.last_access_time,
+                default=None,
+            )
+        self._host_lru.sort(key=lambda e: e.last_access_time)
+        skipped: List[SegmentEntry] = []
+        victim: Optional[SegmentEntry] = None
+        while self._host_lru:
+            e = self._host_lru.pop(0)
+            if not self._host_only(e):
+                continue  # stale: rebound/dropped -> discard permanently
+            if id(e) in inflight or e.lock_ref > 0:
+                # pinned -> keep on the LRU. host_xfer: WRITE in flight (inv-7).
+                # lock_ref>0: a hit-hold (scatter-hit shortcut) or any in-use pin;
+                # host eviction must respect lock_ref exactly as device evict()
+                # does (`e.lock_ref == 0`, picache.py:1470) — else the shortcut's
+                # +1 hit-hold fails to protect a host-only entry through the
+                # enqueue->retire window (concern P1.7).
+                skipped.append(e)
+                continue
+            victim = e
+            break
+        if skipped:
+            # restore pinned members to the front (oldest position), order preserved.
+            self._host_lru[:0] = skipped
+        return victim
+
+    def _pic_host_free(self, kv_host, mamba_host) -> None:
+        """Free host-tier slots via the shared free PRIMITIVES (spec §4.5):
+        KV -> controller.evict_host(backup_only=True) (cache_controller.py:811);
+        mamba -> the MAMBA host pool's free (MambaPoolHost.free,
+        memory_pool_host.py:1630), reached through the controller's host pool group
+        entry_map. NOT drive_host_eviction (TreeNode-organized; SegmentEntry isn't
+        in it)."""
+        ctrl = self._hicache_controller
+        if kv_host is not None:
+            ctrl.evict_host(kv_host, backup_only=True)
+        if mamba_host is not None:
+            from sglang.srt.mem_cache.hicache_storage import PoolName
+
+            mamba_pool = ctrl.mem_pool_host.entry_map[PoolName.MAMBA].host_pool
+            mamba_pool.free(torch.tensor([mamba_host], dtype=torch.int64))
+
+    def _host_evict_one(
+        self, device_backed_only: bool = False
+    ) -> Optional[Tuple[int, int]]:
+        """Drop one host copy, optionally requiring a usable device counterpart.
+
+        A host-only victim is fully evicted and removed from the index. A dual
+        resident victim keeps its device slots and index entry.
+        """
+        victim = self._host_lru_pop_victim(device_backed_only=device_backed_only)
+        if victim is None:
+            return None
+        kv_tokens = (
+            int(victim.host_value.numel()) if victim.host_value is not None else 0
+        )
+        mamba_slots = 1 if victim.mamba_host_value is not None else 0
+        self._pic_host_free(victim.host_value, victim.mamba_host_value)
+        victim.host_value = None
+        victim.mamba_host_value = None
+        if victim.full_kv_slots is None:
+            # host-only -> gone from both tiers: remove from directory + index.
+            if victim.seg_token_hash is not None:
+                self._emit_residency(victim.seg_token_hash, "remove", victim.is_replica)
+            self.__dict__.get("_pic_combine_hit_hashes", set()).discard(victim.seg_hash)
+            self._entries.pop(victim.seg_hash, None)
+        return kv_tokens, mamba_slots
+
+    def evict_host(self, params: EvictParams) -> EvictResult:
+        """Evict host-tier entries up to the budgets in `params`, popping the host
+        LRU (oldest first) via _host_evict_one until both the token and mamba
+        budgets are met or the host tier is empty. Symmetric with
+        NebulaRadixCache.evict_host_budget so a cross-cache arbiter can drive either
+        identically. Returns the reclaimed counts."""
+        need_tokens = params.num_tokens
+        need_mamba = params.mamba_num
+        evicted_tokens = 0
+        evicted_mamba = 0
+        passes = (
+            (True, False)
+            if getattr(self, "_host_device_evict_first", False)
+            and not params.device_backed_only
+            else (params.device_backed_only,)
+        )
+        for device_backed_only in passes:
+            while evicted_tokens < need_tokens or evicted_mamba < need_mamba:
+                freed = self._host_evict_one(
+                    device_backed_only=device_backed_only
+                )
+                if freed is None:
+                    break
+                evicted_tokens += freed[0]
+                evicted_mamba += freed[1]
+        return EvictResult(
+            num_tokens_evicted=evicted_tokens,
+            mamba_num_evicted=evicted_mamba,
+        )
+
+    def _demote_write_back(self, e: SegmentEntry) -> bool:
+        """Async fallback demote (spec §4.3): no host copy yet -> controller.write
+        the device copy, keep the device slot PINNED, and record a write pending so
+        on_hicache_ack frees + finalizes it only after the DMA acks. host full ->
+        evict a host-LRU victim and retry once. Returns True once the write is in
+        flight (device pinned), False if it could not be backed this round (device
+        stays resident, no pending)."""
+        from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+
+        # Non-hybrid models (e.g. DeepSeek-V2-Lite) have no mamba pool at all,
+        # so e.mamba_state_slot is always None -- skip the mamba leg entirely
+        # (same signal/pattern as _pic_host_write above).
+        has_mamba = e.mamba_state_slot is not None
+
+        def _issue():
+            mamba_transfer = None
+            extra_pools = []
+            if has_mamba:
+                mamba_transfer = PoolTransfer(
+                    name=PoolName.MAMBA,
+                    device_indices=torch.tensor(
+                        [e.mamba_state_slot], dtype=torch.int64,
+                        device=e.full_kv_slots.device,
+                    ),
+                )
+                extra_pools = [mamba_transfer]
+            sentinel = self._next_sentinel()
+            host_indices = self._hicache_controller.write(
+                device_indices=e.full_kv_slots,
+                node_id=sentinel,
+                extra_pools=extra_pools,
+            )
+            return sentinel, host_indices, mamba_transfer
+
+        sentinel, host_indices, mamba_transfer = _issue()
+        if host_indices is None:
+            # host full: route to the UniCache arbiter when hierarchical (may
+            # reclaim from radix OR PIC, spec §3.7); self-only when standalone.
+            owner = getattr(self, "_uni_cache", None)
+            if owner is not None:
+                r = owner.evict_host(
+                    EvictParams(num_tokens=int(e.full_kv_slots.numel()), mamba_num=1 if has_mamba else 0)
+                )
+                made_progress = r.num_tokens_evicted > 0 or r.mamba_num_evicted > 0
+            else:
+                made_progress = self._host_evict_one() is not None
+            if made_progress:
+                sentinel, host_indices, mamba_transfer = _issue()
+        if host_indices is None:
+            return False  # host full + nothing to evict: leave device resident.
+        e.host_value = host_indices
+        if mamba_transfer is not None:
+            e.mamba_host_value = int(mamba_transfer.host_indices[0])
+        # pin the device source until the write-ack (spec §4.3 sole safe free point).
+        self._pic_pending[sentinel] = (
+            e, "write", (e.full_kv_slots, e.mamba_state_slot)
+        )
+        return True
+
+    def _drop_entry(self, e: SegmentEntry) -> tuple:
+        """Free the entry's device slots and delete it, keeping no host copy —
+        the PIC mirror of native _evict_regular. Used on the dormant (non-tier)
+        path and when a demote has no host copy to keep (write_back is off, so
+        nothing to back up: a write_through segment whose insert-time backup lost
+        the host-pool race, or a write_through_selective segment never reused).
+        Returns (tokens, 1) freed this call."""
+        n_tokens = int(e.full_kv_slots.numel())
+        self.token_to_kv_pool_allocator.free(e.full_kv_slots)
+        # mamba_allocator is None for non-hybrid models (e.g. DeepSeek); such
+        # entries also always have mamba_state_slot=None (nothing to free).
+        freed_mamba = 0
+        if self.mamba_allocator is not None and e.mamba_state_slot is not None:
+            self.mamba_allocator.free(torch.tensor(
+                [e.mamba_state_slot], dtype=torch.int64, device=e.full_kv_slots.device
+            ))
+            freed_mamba = 1
+        if e.seg_token_hash is not None and not e.transient:
+            self._emit_residency(e.seg_token_hash, "remove", e.is_replica)
+        self.__dict__.get("_pic_combine_hit_hashes", set()).discard(e.seg_hash)
+        del self._entries[e.seg_hash]
+        return n_tokens, freed_mamba
+
+    def _demote_or_drop(self, e: SegmentEntry) -> tuple:
+        """Reclaim one device-resident entry, returning (tokens, mamba) actually
+        freed THIS call (spec §4.3). Mirrors native eviction under the shared write
+        policy: dormant -> drop (bit-identical to the pre-tier evictor). Host copy
+        present (write_through at insert / selective on reuse) -> free DEVICE sync,
+        entry survives host-only, joins host-LRU. No host copy + write_back ->
+        controller.write then SYNC-drain the ack (native writing_check(write_back=True)
+        mirror) -> device freed this call, returns (tokens, 1). No host copy +
+        write_through(_selective) -> drop (native _evict_regular)."""
+        if not self._should_back_to_host(e):
+            # Dormant (OFF path, bit-identical to pre-tier) OR a replica: DROP —
+            # free device, keep no host copy. A transfer-injected replica is never
+            # demoted; it can be fetched from a peer source. Replicas never carry
+            # host_value (backup funnel skips them), so this frees device only.
+            return self._drop_entry(e)
+        if e.host_value is not None:
+            # host copy already exists -> free device sync, keep the entry
+            # (host-only) + host copy; segment survives (spec §4.3).
+            n_tokens = int(e.full_kv_slots.numel())
+            self._free_device_slots((e.full_kv_slots, e.mamba_state_slot))
+            e.full_kv_slots = None
+            e.mamba_state_slot = None
+            self._host_lru_add(e)
+            # device→host demote (host copy already present, device freed sync):
+            # entry survives host-only, re-advertise as host-resident (reuse store,
+            # tier flips; spec §3.2). Unique-only (replicas drop, P1.6).
+            if e.seg_token_hash is not None:
+                self._emit_residency(
+                    e.seg_token_hash, "store", e.is_replica, tier="host"
+                )
+            return n_tokens, 1
+        if self._hicache_controller.write_policy == "write_back":
+            # Allocation retries use the count returned here before the scheduler
+            # can drain backup acks. Wait for these slots to become reusable.
+            n_tokens = int(e.full_kv_slots.numel())
+            if not self._demote_write_back(e):
+                return 0, 0  # host full: nothing backed up, device stays resident.
+            self._pic_writing_check_sync()
+            return n_tokens, 1
+        # write_through(_selective) with no host copy: nothing to back up -> drop.
+        return self._drop_entry(e)
+
+    def _pic_writing_check_sync(self) -> None:
+        """Wait for eviction write-backs so their device slots can be reused.
+
+        Apply PIC acknowledgments here and leave shared queue entries for the
+        native drain. Allow one repeat delivery for each acknowledgment consumed here.
+        """
+        cc = self._hicache_controller
+        # controller.write(flush=True) already recorded each demote's finish_event on
+        # the write stream (both KV and mamba DMA on that stream before the event), so
+        # blocking on every queued write event makes all in-flight demote copies
+        # complete. Synchronizing radix's own write-through events too is idempotent.
+        for ack in list(cc.ack_write_queue):
+            ack.finish_event.synchronize()
+            for sentinel in ack.node_ids:
+                pending = self._pic_pending.get(sentinel)
+                if pending is not None and pending[1] == "write":
+                    self.on_hicache_ack(sentinel)
+                    self.__dict__.setdefault("_pic_synced_write_acks", set()).add(sentinel)
+
+    def evict(self, params: EvictParams) -> EvictResult:
+        start_time = time.perf_counter()
+        need_tokens = params.num_tokens
+        need_mamba = params.mamba_num
+        if need_tokens <= 0 and need_mamba <= 0:
+            return EvictResult()
+        # Exclude host-only entries (no device slots) and entries with ANY in-flight
+        # hicache op — freeing their device slots mid-flight corrupts data:
+        #   "write"     demote write-back: device pinned until ack frees it.
+        #   "load"      load-back in flight: device slots are being written by the
+        #               load DMA (rebound at submit, DMA lands later) — freeing them
+        #               lets another req reuse a slot the load then overwrites.
+        #   "wt_backup" write-through backup in flight: host_value is set at submit
+        #               but the host copy is NOT valid until the deferred DMA
+        #               (pic_drain_writes) completes; freeing the device source now
+        #               makes the backup read a reused/overwritten slot -> dirty host
+        #               copy (which a later load-back composes into wrong output).
+        # All empty on the OFF path (_pic_pending only populated when hierarchical).
+        # ponytail: this can defer evicting a just-backed entry to the next round; a
+        # degenerate single-step burst that fills the pool entirely with un-acked
+        # entries could under-reclaim, but the pool holds many steps' worth so drained
+        # prior-step entries are always available in practice.
+        inflight = {id(en) for (en, _kind, _p) in self._pic_pending.values()}
+        candidates = [
+            e for e in self._entries.values()
+            if e.lock_ref == 0 and e.full_kv_slots is not None and id(e) not in inflight
+            and (not params.host_backed_only or self._device_eviction_is_host_backed(e))
+        ]
+        if self._replica_evict_first:
+            # replicas (is_replica=True) sort first -> evicted before owners of
+            # equal LRU age; within each group, ordinary strategy order.
+            candidates.sort(
+                key=lambda e: (not e.is_replica, self.eviction_strategy.get_priority(e))
+            )
+        else:
+            candidates.sort(key=self.eviction_strategy.get_priority)
+        if getattr(self, "_backed_evict_first", False) and not params.host_backed_only:
+            # Stable grouping preserves the E/LRU order within each class.
+            candidates.sort(key=lambda e: not self._device_eviction_is_host_backed(e))
+        evicted_tokens = 0
+        evicted_mamba = 0
+        for e in candidates:
+            if evicted_tokens >= need_tokens and evicted_mamba >= need_mamba:
+                break
+            # Each PIC "drop" becomes "demote first" when hierarchical; dormant ->
+            # plain drop (bit-identical). Returns tokens/mamba freed THIS call.
+            # _drop_entry/_free_device_slots guard mamba_allocator/mamba_state_slot
+            # being None (non-hybrid models, e.g. DeepSeek).
+            nt, nm = self._demote_or_drop(e)
+            evicted_tokens += nt
+            evicted_mamba += nm
+        self.update_eviction_metrics(evicted_tokens, start_time)
+        return EvictResult(
+            num_tokens_evicted=evicted_tokens,
+            mamba_num_evicted=evicted_mamba,
+        )
+
+    @staticmethod
+    def _acquire_req_entry_lock(req, entry) -> None:
+        held = req.pic_entry_locks.get(entry.seg_hash)
+        count = held[1] if held is not None else 0
+        req.pic_entry_locks[entry.seg_hash] = (entry, count + 1)
+        entry.lock_ref += 1
+        req._pic_locks_released = False
+
+    def inc_lock_ref(self, node: Any) -> IncLockRefResult:
+        entries = getattr(node, "pic_segment_entries", None) or {}
+        for entry in entries.values():
+            self._acquire_req_entry_lock(node, entry)
+        return IncLockRefResult(delta=len(entries))
+
+    def dec_lock_ref(
+        self, node: Any, params: Optional[DecLockRefParams] = None
+    ) -> DecLockRefResult:
+        delta = 0
+        for seg_hash, (entry, count) in list(node.pic_entry_locks.items()):
+            assert entry.lock_ref >= count
+            release_segment_lock(self, entry)
+            delta -= 1
+            if count == 1:
+                del node.pic_entry_locks[seg_hash]
+            else:
+                node.pic_entry_locks[seg_hash] = (entry, count - 1)
+        return DecLockRefResult(delta=delta)
+
+    def release_req_segment_locks(self, req) -> None:
+        """Release only this request's acquired holds; DMA holds remain pinned."""
+        for entry, count in req.pic_entry_locks.values():
+            assert entry.lock_ref >= count
+            release_segment_lock(self, entry, count)
+        req.pic_entry_locks.clear()
+        req._pic_locks_released = True

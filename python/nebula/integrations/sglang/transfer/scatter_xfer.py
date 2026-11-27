@@ -1,0 +1,1878 @@
+"""Nebula destination allocation, NIXL transfer and completion lifecycle.
+
+Cache slots, holds, source pins and late-WRITE quarantine remain scheduler-owned.
+Outgoing Dynamo messages are constructed in control_plane; this module reuses
+only the engine's existing prefill NIXL manager for device and host transfers.
+"""
+
+import base64
+import logging
+import os
+import time
+
+import numpy as np
+import torch
+
+from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.mem_cache.allocation import alloc_token_slots
+from sglang.srt.runtime_context import get_parallel
+from nebula.integrations.sglang.serving.control_plane import (
+    dispatch_handle_envelope as _dispatch_envelope,
+    emit_pic_compute_done_once,
+)
+from nebula.integrations.sglang.diagnostics.pic_perf import log_pic_perf
+from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
+from nebula.integrations.sglang.cache.picache import _entry_tier, release_segment_lock
+
+logger = logging.getLogger(__name__)
+
+def _get_manager(scheduler):
+    # Reuse the prefill-role NixlKVManager (bootstrap queue .kv_manager) so
+    # callers reach send_kvcache / maybe_send_extra without a new agent.
+    queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+    mgr = getattr(queue, "kv_manager", None) if queue is not None else None
+    if mgr is None:
+        raise RuntimeError("scatter_xfer: prefill NixlKVManager not found")
+    return mgr
+
+
+def _alloc_dst(
+    scheduler,
+    room,
+    seg_index,
+    n_tokens,
+    seg_hash,
+    token_ids,
+    combine_hold_hashes,
+    combine_instance_id,
+    dst_buf_info,
+    agent_meta_b64,
+):
+    """Allocate dst KV+mamba slots on the combine node for one scattered seg,
+    stash pending (with seg_hash+token_ids for later inject), and return a
+    handle dict organized by KVArgsRegisterInfo+TransferInfo fields. Rollback
+    order frees kv_slots / mamba_slot / inflight on any mid-alloc failure."""
+    tc = scheduler.tree_cache
+    mamba_pool = getattr(scheduler.req_to_token_pool, "mamba_allocator", None)
+    kv_slots = None
+    mamba_slot = None
+    inflight = False
+    stashed = False
+    try:
+        kv_slots = alloc_token_slots(tc, n_tokens).clone()
+        # I-1: coerce to Python int at alloc so the except block's
+        # torch.tensor([mamba_slot]) can't hit a numpy scalar.
+        if mamba_pool is not None:
+            mamba_slot = int(_alloc_one_mamba(mamba_pool, tc))
+        tc.add_inflight(n_tokens, 1)
+        inflight = True
+        if not hasattr(scheduler, "_pic_scatter_pending"):
+            scheduler._pic_scatter_pending = {}
+        scheduler._pic_scatter_pending[(room, seg_index)] = {
+            "kv_slots": kv_slots,
+            "mamba_slot": mamba_slot,
+            "n_tokens": n_tokens,
+            "seg_hash": seg_hash,
+            "token_ids": token_ids,
+            "combine_hold_hashes": combine_hold_hashes,
+        }
+        stashed = True
+        dst_kv_indices = [int(x) for x in kv_slots.cpu().tolist()]
+        kv_slots._pic_xfer_indices = np.asarray(dst_kv_indices, dtype=np.int32)
+        handle = {
+            "room": room,
+            "seg_index": seg_index,
+            "combine_instance_id": combine_instance_id,
+            "agent_meta_b64": agent_meta_b64,
+            **dst_buf_info,
+            "dst_kv_indices": dst_kv_indices,
+            "dst_state_indices": [int(mamba_slot)] if mamba_slot is not None else [],
+            "notif_kv": f"{room}|{seg_index}|kv",
+            "notif_mamba": f"{room}|{seg_index}|mamba",
+            "segment_cache_key": seg_hash.hex(),
+        }
+    except Exception:
+        if stashed:
+            scheduler._pic_scatter_pending.pop((room, seg_index), None)
+        if inflight:
+            try:
+                tc.remove_inflight(n_tokens, 1)
+            except Exception:
+                logger.exception("scatter_xfer: inflight allocation rollback failed")
+        if mamba_slot is not None:
+            try:
+                mamba_pool.free(
+                    torch.tensor(
+                        [mamba_slot], dtype=torch.int64, device=kv_slots.device
+                    )
+                )
+            except Exception:
+                logger.exception("scatter_xfer: mamba allocation rollback failed")
+        if kv_slots is not None:
+            try:
+                scheduler.token_to_kv_pool_allocator.free(kv_slots)
+            except Exception:
+                logger.exception("scatter_xfer: KV allocation rollback failed")
+        raise
+    return handle
+
+
+def prealloc_and_push_handles(scheduler, req):
+    """Combine side, on combine-request arrival (before self forward): batch
+    pre-allocate every remote destination, then dispatch all handles atomically.
+    Local legs take a request-owned cache hold but allocate no transfer target."""
+    pic_combine = getattr(req, "pic_combine", None)
+    if not pic_combine:
+        return
+    segments = getattr(req, "pic_segments", None)
+    if not segments:
+        return
+    flags = req.pic_segment_cacheable
+    if any(not 0 <= item["seg_index"] < len(flags) or not flags[item["seg_index"]]
+           for item in pic_combine):
+        raise ValueError("Only local PIC segments may be scattered or independently reused")
+    if hasattr(req, "_pic_combine_hold_hashes"):
+        return
+    original_combine = list(pic_combine)
+
+    terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
+    early_errors = {
+        (item["room"], item["seg_index"])
+        for item in pic_combine
+        if (item["room"], item["seg_index"]) in terminal_errors
+    }
+    deadlines = scheduler.__dict__.get("_pic_scatter_orphan_deadlines", {})
+    for key in early_errors:
+        terminal_errors.pop(key, None)
+        deadlines.pop(key, None)
+    if early_errors:
+        req.pic_combine = [
+            item
+            for item in pic_combine
+            if (item["room"], item["seg_index"]) not in early_errors
+        ]
+        pic_combine = req.pic_combine
+        logger.warning(
+            "scatter_xfer: %s sources failed before preallocation; "
+            "recomputing locally",
+            len(early_errors),
+        )
+
+    hold_hashes = []
+    req._pic_combine_hold_hashes = hold_hashes
+    seg_hashes = {}
+    req._pic_combine_seg_hashes = seg_hashes
+    if not hasattr(scheduler, "_pic_skip_transfer"):
+        scheduler._pic_skip_transfer = os.environ.get("PIC_SKIP_TRANSFER", "1") == "1"
+        logger.info(
+            "PIC scatter config: PIC_SKIP_TRANSFER=%s", int(scheduler._pic_skip_transfer)
+        )
+
+    # Pin omitted home hits immediately on arrival, before destination
+    # allocation or the combine gate can yield to eviction. A directory hit
+    # may have gone stale; all TP shards must then recompute the same span.
+    inline_items = [item for item in original_combine if item.get("inline_local", False)]
+    inline_entries = []
+    for item in inline_items:
+        seg_index = item["seg_index"]
+        seg_hash = scheduler.tree_cache.segment_key(req, segments[seg_index], original=True)
+        seg_hashes[seg_index] = seg_hash
+        entry = scheduler.tree_cache._entries.get(seg_hash)
+        inline_entries.append(entry)
+        if entry is not None:
+            entry.lock_ref += 1
+            hold_hashes.append(seg_hash)
+            # The omitted scatter hit still owns its original cache access.
+            from sglang.srt.mem_cache.unified_cache.components.base import (
+                get_and_increase_time_counter,
+            )
+            entry.last_access_time = get_and_increase_time_counter()
+            scheduler.tree_cache._pic_inc_hit_count(entry)
+
+    handles_by_worker = {}
+    allocated_keys = []
+    agent_meta_b64 = None
+    dst_buf_info = None
+    allocation_error = None
+    try:
+        for item in pic_combine.copy():
+            if item.get("inline_local", False):
+                continue  # The request already owns its hold above.
+            seg_index = item["seg_index"]
+            room = item["room"]
+            s, t = segments[seg_index]
+            token_ids = list(req.origin_input_ids[s:t])
+            n_tokens = t - s
+            seg_hash = scheduler.tree_cache.segment_key(req, (s, t), original=True)
+            seg_hashes[seg_index] = seg_hash
+            key = (room, seg_index)
+            entry = scheduler.tree_cache._entries.get(seg_hash)
+
+            if item.get("is_local", False):
+                deadlines.pop(key, None)
+                arrived = scheduler.__dict__.setdefault(
+                    "_pic_scatter_seg_recomputed", {}
+                )
+                if entry is not None:
+                    entry.lock_ref += 1
+                    hold_hashes.append(seg_hash)
+                    arrived.setdefault(key, False)
+                    scheduler.tree_cache.__dict__.setdefault(
+                        "_pic_combine_hit_hashes", set()
+                    ).add(seg_hash)
+                elif key in arrived:
+                    # The local source already retired but its entry was evicted.
+                    # Remove this gate and let the combine recompute the segment.
+                    arrived.pop(key)
+                    req.pic_combine.remove(item)
+                else:
+                    scheduler.__dict__.setdefault("_pic_local_hold_claims", {})[
+                        key
+                    ] = {
+                        "held": False,
+                        "hold_hashes": hold_hashes,
+                        "seg_hash": seg_hash,
+                    }
+                continue
+
+            target_instance_id = item.get("worker_instance_id")
+            combine_instance_id = item.get("combine_instance_id")
+            if target_instance_id is None or combine_instance_id is None:
+                raise ValueError(
+                    "remote pic_combine item requires worker_instance_id and "
+                    "combine_instance_id"
+                )
+            if scheduler._pic_skip_transfer and entry is not None:
+                entry.lock_ref += 1
+                hold_hashes.append(seg_hash)
+                scheduler.__dict__.setdefault("_pic_scatter_seg_recomputed", {})[
+                    key
+                ] = False
+                scheduler.tree_cache.__dict__.setdefault(
+                    "_pic_combine_hit_hashes", set()
+                ).add(seg_hash)
+                skip_handle = {
+                    "room": room,
+                    "seg_index": seg_index,
+                    "combine_instance_id": combine_instance_id,
+                    "skip_transfer": True,
+                    "segment_cache_key": seg_hash.hex(),
+                }
+                handles_by_worker.setdefault(target_instance_id, []).append(
+                    skip_handle
+                )
+                log_pic_perf("handle_skip", room, seg=seg_index)
+                continue
+            if agent_meta_b64 is None:
+                agent_meta_b64 = base64.b64encode(
+                    _get_manager(scheduler).agent.get_agent_metadata()
+                ).decode()
+            if dst_buf_info is None:
+                kv_pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+                kv_ptrs, _kvlen, kv_item = kv_pool.get_contiguous_buf_infos()
+                if hasattr(kv_pool, "get_state_buf_infos"):
+                    st_ptrs, _stlen, st_item = kv_pool.get_state_buf_infos()
+                else:
+                    st_ptrs, _stlen, st_item = [], [], []
+                st_dim = (
+                    kv_pool.get_state_dim_per_tensor()
+                    if hasattr(kv_pool, "get_state_dim_per_tensor")
+                    else None
+                )
+                # M-2: buf-info arrays may be numpy → np.int64 elements break
+                # json.dumps; normalize the pool-static values once per request.
+                dst_buf_info = {
+                    "dst_gpu_id": int(_get_manager(scheduler).kv_args.gpu_id),
+                    "dst_kv_ptrs": [int(x) for x in kv_ptrs],
+                    "dst_kv_item_len": [int(x) for x in kv_item],
+                    "dst_state_data_ptrs": [int(x) for x in st_ptrs],
+                    "dst_state_item_lens": [int(x) for x in st_item],
+                    "dst_state_dim_per_tensor": (
+                        [int(x) for x in st_dim] if st_dim is not None else None
+                    ),
+                }
+            handle = _alloc_dst(
+                scheduler,
+                room,
+                seg_index,
+                n_tokens,
+                seg_hash,
+                token_ids,
+                hold_hashes,
+                combine_instance_id,
+                dst_buf_info,
+                agent_meta_b64,
+            )
+            allocated_keys.append(key)
+            handles_by_worker.setdefault(target_instance_id, []).append(handle)
+            log_pic_perf("handle_post", room, seg=seg_index)
+    except Exception as e:
+        allocation_error = f"PIC scatter destination allocation failed: {e}"
+        logger.exception("scatter_xfer: %s", allocation_error)
+
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+    import torch.distributed as dist
+
+    allocation_failed = allocation_error is not None or len(req.pic_combine) != len(original_combine)
+    tp_vote = (getattr(scheduler, "disaggregation_mode", None) == DisaggregationMode.PREFILL
+               and _attn_tp_gt1(scheduler))
+    failed = None
+    if inline_items or tp_vote:
+        failed = torch.tensor(
+            [allocation_failed] + [entry is None for entry in inline_entries],
+            dtype=torch.int32, device="cpu",
+        )
+        if tp_vote:
+            # Vote on inline availability with the existing allocation collective.
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=scheduler.attn_tp_cpu_group)
+        allocation_failed = bool(failed[0].item())
+    for item, entry, stale in zip(inline_items, inline_entries, failed.tolist()[1:] if inline_items else ()):
+        seg_hash = seg_hashes[item["seg_index"]]
+        key = (item["room"], item["seg_index"])
+        if stale:
+            if entry is not None:
+                release_segment_lock(scheduler.tree_cache, entry)
+                hold_hashes.remove(seg_hash)
+            req.__dict__.setdefault("_pic_recompute_segments", set()).add(item["seg_index"])
+            req.__dict__.setdefault("_pic_inline_recompute_spans", set()).add(
+                tuple(segments[item["seg_index"]])
+            )
+            if item in req.pic_combine:
+                req.pic_combine.remove(item)
+        else:
+            scheduler.__dict__.setdefault("_pic_scatter_seg_recomputed", {})[key] = False
+            scheduler.tree_cache.__dict__.setdefault("_pic_combine_hit_hashes", set()).add(seg_hash)
+    if allocation_failed:
+        error = allocation_error or "PIC scatter preallocation unavailable on a TP shard"
+        logger.warning("scatter_xfer: %s; recomputing locally", error)
+        pending = getattr(scheduler, "_pic_scatter_pending", {})
+        for key in allocated_keys:
+            info = pending.get(key)
+            if info is not None:
+                try:
+                    _drop_pending_segment(scheduler, key, info)
+                except Exception:
+                    logger.exception("scatter_xfer: prealloc rollback failed for %s", key)
+                    info["terminal_error"] = error
+                    info["dma_terminal"] = True  # No handles were dispatched.
+        cleanup_aborted_combine(scheduler, req)
+        req.__dict__.setdefault("_pic_recompute_segments", set()).update(
+            item["seg_index"] for item in original_combine
+        )
+        req.pic_combine = []
+        # No handles were sent: release source holds instead of waiting 600s.
+        handles_by_worker.clear()
+        for item in original_combine:
+            worker = item.get("worker_instance_id")
+            home = item.get("combine_instance_id")
+            if not item.get("is_local", False) and worker is not None and home is not None:
+                handles_by_worker.setdefault(worker, []).append({
+                    "room": item["room"],
+                    "seg_index": item["seg_index"],
+                    "combine_instance_id": home,
+                    "skip_transfer": True,
+                })
+
+    # Tag every handle with this home scheduler's attn-TP rank so the holder can
+    # write each shard back to the matching home rank (equal-TP i↔i). The rank-0
+    # escape only carries rank-0's handles today; _pic_drain all-gathers the other
+    # ranks' handles across attn_tp_cpu_group and rank 0 escapes the union.
+    if handles_by_worker:
+        home_tp_rank = get_parallel().attn_tp_rank
+        for target_instance_id, handles in handles_by_worker.items():
+            for h in handles:
+                h["home_tp_rank"] = home_tp_rank
+            _dispatch_envelope(scheduler, target_instance_id, handles)
+
+
+def combine_gate_hashes(req):
+    """Hashes still owned by live local/remote scatter legs."""
+    seg_hashes = getattr(req, "_pic_combine_seg_hashes", {})
+    return [seg_hashes[item["seg_index"]] for item in req.pic_combine]
+
+
+def remember_handle_key(scheduler, key):
+    """Deduplicate retries and retain no-DMA tombstones for one timeout."""
+    now = time.monotonic()
+    seen = scheduler.__dict__.setdefault("_pic_scatter_handle_seen", {})
+    duplicate = key in seen
+    seen[key] = now + scheduler.server_args.pic_scatter_timeout_s
+    if duplicate:
+        return False
+    deadlines = scheduler.__dict__.setdefault("_pic_scatter_orphan_deadlines", {})
+    deadlines[key] = now + scheduler.server_args.pic_scatter_timeout_s
+    return True
+
+
+def _expire_scatter_state(scheduler):
+    now = time.monotonic()
+    if now < getattr(scheduler, "_pic_scatter_next_gc", 0.0):
+        return
+    scheduler._pic_scatter_next_gc = now + 1.0
+    deadlines = scheduler.__dict__.get("_pic_scatter_orphan_deadlines", {})
+    for key, deadline in list(deadlines.items()):
+        if deadline > now:
+            continue
+        deadlines.pop(key, None)
+        scheduler.__dict__.get("_pic_scatter_seg_recomputed", {}).pop(key, None)
+        scheduler.__dict__.get("_pic_scatter_terminal_errors", {}).pop(key, None)
+        scheduler.__dict__.get("_pic_scatter_handles", {}).pop(key, None)
+        scheduler.__dict__.get("_pic_scatter_terminal_sent", {}).pop(key, None)
+    seen = scheduler.__dict__.get("_pic_scatter_handle_seen", {})
+    for key, deadline in list(seen.items()):
+        if deadline <= now:
+            seen.pop(key, None)
+    # Retry confirmed terminal cleanup; elapsed time cannot fence a remote DMA.
+    if not _attn_tp_gt1(scheduler):
+        _reclaim_quarantine(scheduler, lambda key, info: info.get("dma_terminal", False))
+
+
+def _reclaim_quarantine(scheduler, ready):
+    """Physically free + drop quarantined dst slots for which `ready(key, info)`
+    holds (WRITE landed, or this shard's DMA is confirmed terminal). Frees exactly
+    once via _finish_pending_cleanup idempotent flags. Never injects — the leg
+    was already recomputed locally. Returns the number reclaimed."""
+    quarantine = scheduler.__dict__.get("_pic_scatter_quarantine", None)
+    if not quarantine:
+        return 0
+    notif_seen = scheduler.__dict__.get("_pic_scatter_seen_notifs", set())
+    reclaimed = 0
+    for (room, seg_index), info in list(quarantine.items()):
+        if not ready((room, seg_index), info):
+            continue
+        try:
+            _finish_pending_cleanup(scheduler, info, free_slots=True)
+        except Exception as e:
+            logger.warning(
+                "scatter_xfer: quarantine reclaim failed for %s: %s",
+                (room, seg_index), e,
+            )
+            continue
+        quarantine.pop((room, seg_index), None)
+        scheduler.__dict__.get("_pic_scatter_terminal_errors", {}).pop(
+            (room, seg_index), None
+        )
+        notif_seen.discard(f"{room}|{seg_index}|kv".encode())
+        notif_seen.discard(f"{room}|{seg_index}|mamba".encode())
+        reclaimed += 1
+    return reclaimed
+
+
+def release_combine_holds(scheduler, req):
+    """Release exactly the cache holds acquired for this combine request."""
+    entries = scheduler.tree_cache._entries
+    hold_hashes = getattr(req, "_pic_combine_hold_hashes", [])
+    for seg_hash in hold_hashes:
+        entry = entries.get(seg_hash)
+        if entry is not None and entry.lock_ref > 0:
+            release_segment_lock(scheduler.tree_cache, entry)
+    hold_hashes.clear()
+
+    claims = scheduler.__dict__.get("_pic_local_hold_claims", {})
+    for key in _combine_keys(req):
+        claim = claims.get(key)
+        if claim is not None and claim["hold_hashes"] is hold_hashes:
+            claims.pop(key, None)
+
+
+def _combine_keys(req):
+    return {
+        (item.get("room"), item.get("seg_index"))
+        for item in getattr(req, "pic_combine", None) or []
+    }
+
+
+def cleanup_aborted_combine(scheduler, req):
+    """Idempotently release PIC state on a pre-forward terminal path."""
+    if not hasattr(req, "_pic_combine_hold_hashes"):
+        return 0
+    keys = _combine_keys(req)
+    pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+    quarantined = 0
+    for key in keys:
+        info = pending.get(key)
+        if info is not None and not info.get("aborted"):
+            info["aborted"] = True
+            quarantined += 1
+    release_combine_holds(scheduler, req)
+    flags = scheduler.__dict__.get("_pic_scatter_seg_recomputed", {})
+    deadlines = scheduler.__dict__.get("_pic_scatter_orphan_deadlines", {})
+    for key in keys:
+        flags.pop(key, None)
+        deadlines.pop(key, None)
+    return quarantined
+
+
+def terminalize_pic_combine(scheduler, req):
+    emit_pic_compute_done_once(scheduler, req)
+    return cleanup_aborted_combine(scheduler, req)
+
+
+def terminalize_pic_before_forward(scheduler, req, reason):
+    if getattr(req, "pic_combine", None) is not None:
+        terminalize_pic_combine(scheduler, req)
+    elif getattr(req, "pic_scatter_meta", None) or getattr(
+        req, "pic_scatter_single_seg", False
+    ):
+        terminalize_pic_scatter_before_dma(scheduler, req, reason)
+
+
+def _abort_parked_entry(scheduler, parked, entry, abort_req):
+    """Return one terminal result without freeing a possibly-live DMA target."""
+    if entry.get("aborted"):
+        return
+    entry["aborted"] = True
+    req = entry["req"]
+    quarantined = terminalize_pic_combine(scheduler, req)
+
+    from sglang.srt.managers.io_struct import AbortReq
+
+    scheduler.ipc_channels.send_to_tokenizer.send_output(
+        AbortReq(
+            rid=req.rid,
+            finished_reason=getattr(abort_req, "finished_reason", None),
+            abort_message=getattr(abort_req, "abort_message", None),
+        ),
+        req,
+    )
+    parked.remove(entry)
+    if quarantined:
+        logger.error(
+            "scatter_xfer: quarantined %s live dst segments for aborted rid=%s",
+            quarantined,
+            req.rid,
+        )
+
+
+def abort_parked_combines(scheduler, abort_req):
+    """Abort PIC combines, which live outside standard scheduler queues."""
+    parked = getattr(scheduler, "_pic_combine_parked", None)
+    if not parked:
+        return
+    for entry in list(parked):
+        req = entry["req"]
+        if abort_req.abort_all or req.rid.startswith(abort_req.rid):
+            _abort_parked_entry(scheduler, parked, entry, abort_req)
+
+
+def combine_ready(scheduler, req, hashes):
+    """Return true only after this combine's own local/remote arrivals land."""
+    if not all(seg_hash in scheduler.tree_cache._entries for seg_hash in hashes):
+        return False
+    keys = _combine_keys(req)
+    pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+    if any(key in pending for key in keys):
+        return False
+    hold_hashes = getattr(req, "_pic_combine_hold_hashes", [])
+    claims = scheduler.__dict__.get("_pic_local_hold_claims", {})
+    return not any(
+        (claim := claims.get(key)) is not None
+        and claim["hold_hashes"] is hold_hashes
+        and not claim["held"]
+        for key in keys
+    )
+
+
+def _finish_pending_cleanup(scheduler, info, *, free_slots):
+    """Release destination resources exactly once across retryable failures."""
+    if free_slots and not info.get("kv_freed"):
+        scheduler.token_to_kv_pool_allocator.free(info["kv_slots"])
+        info["kv_freed"] = True
+    if free_slots and not info.get("mamba_freed"):
+        if info.get("mamba_slot") is not None:
+            scheduler.req_to_token_pool.mamba_allocator.free(
+                torch.tensor(
+                    [info["mamba_slot"]],
+                    dtype=torch.int64,
+                    device=info["kv_slots"].device,
+                )
+            )
+        info["mamba_freed"] = True
+    if not info.get("inflight_removed"):
+        scheduler.tree_cache.remove_inflight(info["n_tokens"], 1)
+        info["inflight_removed"] = True
+
+
+def _drop_pending_segment(scheduler, key, info):
+    _finish_pending_cleanup(
+        scheduler, info, free_slots=not info.get("injected") or info.get("was_present", False)
+    )
+    scheduler._pic_scatter_pending.pop(key, None)
+    room, seg_index = key
+    seen = scheduler.__dict__.get("_pic_scatter_seen_notifs", set())
+    seen.discard(f"{room}|{seg_index}|kv".encode())
+    seen.discard(f"{room}|{seg_index}|mamba".encode())
+    scheduler.__dict__.get("_pic_scatter_seg_recomputed", {}).pop(key, None)
+    deadlines = scheduler.__dict__.setdefault("_pic_scatter_orphan_deadlines", {})
+    deadlines.pop(key, None)
+    if key in scheduler.__dict__.get("_pic_scatter_terminal_errors", {}):
+        deadlines[key] = time.monotonic() + scheduler.server_args.pic_scatter_timeout_s
+
+
+def _fallback_terminal_segment(scheduler, entry, key, error, *, quarantine=False):
+    """Turn one scatter leg into a normal local PIC miss (LOGICAL drop).
+
+    Physical release requires this shard's terminal ACK. A data deadline or a
+    sibling shard's failure only permits local recompute: retain its destination
+    in quarantine until all WRITE notifications or its own terminal ACK arrive.
+    """
+    req = entry["req"]
+    # A sibling may already have cached this leg; matching must still agree.
+    req.__dict__.setdefault("_pic_recompute_segments", set()).add(key[1])
+    if key not in _combine_keys(req):
+        return False
+    claim = scheduler.__dict__.get("_pic_local_hold_claims", {}).get(key)
+    if claim is not None:
+        if claim["held"]:
+            held_entry = scheduler.tree_cache._entries.get(claim["seg_hash"])
+            if held_entry is not None and held_entry.lock_ref > 0:
+                release_segment_lock(scheduler.tree_cache, held_entry)
+            if claim["seg_hash"] in claim["hold_hashes"]:
+                claim["hold_hashes"].remove(claim["seg_hash"])
+        scheduler._pic_local_hold_claims.pop(key, None)
+    pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+    info = pending.get(key)
+    if _attn_tp_gt1(scheduler):
+        # Every shard keeps a completion record until collective reclamation.
+        quarantine = True
+        if info is None:
+            scheduler.__dict__.setdefault("_pic_scatter_quarantine", {}).setdefault(
+                key, dict(dma_terminal=True, kv_freed=True,
+                          mamba_freed=True, inflight_removed=True)
+            )
+    if info is not None:
+        info["aborted"] = True
+        info["terminal_error"] = error
+        quarantine = quarantine or not info.get("dma_terminal", False)
+        if quarantine:
+            pending.pop(key, None)
+            scheduler.__dict__.setdefault("_pic_scatter_quarantine", {})[key] = info
+        else:
+            try:
+                _drop_pending_segment(scheduler, key, info)
+            except Exception as cleanup_error:
+                logger.warning(
+                    "scatter_xfer: terminal cleanup retry needed for %s: %s",
+                    key,
+                    cleanup_error,
+                )
+                pending.pop(key, None)
+                scheduler.__dict__.setdefault("_pic_scatter_quarantine", {})[key] = info
+    req.pic_combine = [
+        item
+        for item in req.pic_combine
+        if (item["room"], item["seg_index"]) != key
+    ]
+    scheduler.__dict__.get("_pic_scatter_seg_recomputed", {}).pop(key, None)
+    entry["hashes"] = combine_gate_hashes(req)
+    logger.warning(
+        "scatter_xfer: segment %s will be recomputed on combine (%s): %s",
+        key,
+        "quarantined dst" if quarantine else "terminal",
+        error,
+    )
+    return True
+
+
+def handle_scatter_terminal(scheduler, room, seg_index, error, *, dma_terminal=True):
+    """Record failure, with a physical ACK only for this destination shard."""
+    key = (room, seg_index)
+    terminal_errors = scheduler.__dict__.setdefault(
+        "_pic_scatter_terminal_errors", {}
+    )
+    terminal_errors.setdefault(key, error)
+    pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+    info = pending.get(key)
+    if info is None:
+        info = scheduler.__dict__.get("_pic_scatter_quarantine", {}).get(key)
+    if info is not None:
+        info["aborted"] = True
+        info["terminal_error"] = error
+        if dma_terminal:
+            info["dma_terminal"] = True
+    else:
+        scheduler.__dict__.setdefault("_pic_scatter_orphan_deadlines", {})[
+            key
+        ] = time.monotonic() + scheduler.server_args.pic_scatter_timeout_s
+    _try_release_combines(scheduler)
+
+
+def _attn_tp_gt1(scheduler):
+    """True when attn-TP is a real multi-rank group → combine release/park must be
+    lockstep across ranks. Single source for the gate used by _try_release_combines,
+    _pic_drain, and the combine-gating park decision."""
+    import torch.distributed as dist
+
+    return (
+        dist.is_initialized()
+        and getattr(scheduler, "attn_tp_cpu_group", None) is not None
+        and dist.get_world_size(scheduler.attn_tp_cpu_group) > 1
+    )
+
+
+def _completed_on_all_ranks(scheduler, completed):
+    """Publish transfer state in the same order on every attention TP shard."""
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+    import torch.distributed as dist
+
+    if (getattr(scheduler, "disaggregation_mode", None) != DisaggregationMode.PREFILL
+            or not _attn_tp_gt1(scheduler)):
+        return completed
+    # Empty polling ticks need no object serialization once all shards agree.
+    any_completed = torch.tensor([bool(completed)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(any_completed, op=dist.ReduceOp.MAX, group=scheduler.attn_tp_cpu_group)
+    if not any_completed.item():
+        return {}
+    gathered = [None] * dist.get_world_size(scheduler.attn_tp_cpu_group)
+    dist.all_gather_object(gathered, completed, group=scheduler.attn_tp_cpu_group)
+    common = set.intersection(*(set(items) for items in gathered))
+    return {key: all(items[key] for items in gathered) for key in sorted(common)}
+
+
+def _release_parked_entry(scheduler, parked, entry):
+    """Release a ready combine to the prefill bootstrap queue and unpark it.
+    Shared by the TP1 (_try_release_combines) and TP>1 (_release_combines_lockstep)
+    paths so the release side-effects stay identical."""
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+
+    req = entry["req"]
+    room = getattr(req, "bootstrap_room", None)
+    try:
+        assert scheduler.disaggregation_mode == DisaggregationMode.PREFILL
+        scheduler._prefetch_kvcache(req)
+        scheduler.disagg_prefill_bootstrap_queue.add(
+            req, scheduler.model_config.num_key_value_heads
+        )
+        req.time_stats.set_prefill_bootstrap_queue_entry_time()
+        logger.info("PIC combine RELEASED to bootstrap queue: rid=%s", req.rid)
+        log_pic_perf("combine_released", room, rid=req.rid, nseg=len(entry["hashes"]))
+    except Exception as e:
+        logger.error("PIC combine release FAILED: rid=%s err=%r", req.rid, e)
+        raise
+    parked.remove(entry)
+
+
+def _agree_dispositions(ready_all, abort_any, kfail_any):
+    """Map cross-rank-reduced per-entry flags to identical dispositions.
+
+    Priority mirrors _try_release_combines: fallback > abort(+timeout) > release.
+    Inputs are already reduced (MIN ready / MAX abort / MAX per-key fail) so the
+    output is identical on every rank by construction."""
+    out = []
+    for ready, abort, kfail in zip(ready_all, abort_any, kfail_any):
+        fail_idx = [i for i, f in enumerate(kfail) if f]
+        if fail_idx:
+            out.append({"action": "fallback", "fail_idx": fail_idx})
+        elif abort:
+            out.append({"action": "abort", "fail_idx": []})
+        elif ready:
+            out.append({"action": "release", "fail_idx": []})
+        else:
+            out.append({"action": "wait", "fail_idx": []})
+    return out
+
+
+def _try_release_combines(scheduler, *, periodic=False):
+    """Release ready combines; safely terminate timed-out/aborted ones."""
+    parked = getattr(scheduler, "_pic_combine_parked", None)
+    if not parked:
+        return
+    if _attn_tp_gt1(scheduler):
+        # attn-TP>1: parked removal must be lockstep across ranks.
+        # Per-rank callers only update local state before reaching here; the
+        # every-tick _release_combines_lockstep owns release/abort/fallback so
+        # every rank mutates _pic_combine_parked / the bootstrap queue in
+        # lockstep. The TP1 path below is unchanged.
+        return
+    if periodic:
+        now = time.monotonic()
+        if now < getattr(scheduler, "_pic_combine_next_check", 0.0):
+            return
+        scheduler._pic_combine_next_check = now + 0.1
+    terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
+    manager = _get_manager(scheduler)
+    for entry in list(parked):
+        req = entry["req"]
+        failed = next(
+            (
+                (key, terminal_errors[key])
+                for key in _combine_keys(req)
+                if key in terminal_errors
+            ),
+            None,
+        )
+        if failed is not None:
+            failed_key, error = failed
+            if not _fallback_terminal_segment(scheduler, entry, failed_key, error):
+                continue
+            terminal_errors.pop(failed_key, None)
+            scheduler.__dict__.get("_pic_scatter_orphan_deadlines", {}).pop(
+                failed_key, None
+            )
+
+        # Barrier-less scatter safety: past the data deadline (default 300s),
+        # turn every still-missing gated leg into a local recompute instead of
+        # riding to the 600s hard abort. A leg is "missing" if its gated seg_hash
+        # has not landed in the tree cache OR its (room, seg_index) is still
+        # pending a WRITE. Its dst slot is QUARANTINED (not freed) because the
+        # WRITE may still be in flight — see _fallback_terminal_segment. It is
+        # idempotent (a leg already removed from pic_combine is skipped), so
+        # re-entry per tick is exact-once.
+        if time.monotonic() > entry.get("data_deadline", float("inf")) and not combine_ready(
+            scheduler, req, entry["hashes"]
+        ):
+            pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+            seg_hashes = getattr(req, "_pic_combine_seg_hashes", {})
+            for item in list(req.pic_combine):  # snapshot: _fallback mutates it
+                key = (item["room"], item["seg_index"])
+                seg_hash = seg_hashes.get(item["seg_index"])
+                if seg_hash not in scheduler.tree_cache._entries or key in pending:
+                    _fallback_terminal_segment(
+                        scheduler,
+                        entry,
+                        key,
+                        "scatter data deadline: local recompute",
+                        quarantine=True,
+                    )
+
+        room = getattr(req, "bootstrap_room", None)
+        if room is not None and manager.is_room_aborted(room):
+            from sglang.srt.managers.io_struct import AbortReq
+
+            _abort_parked_entry(
+                scheduler,
+                parked,
+                entry,
+                AbortReq(rid=req.rid, abort_message="PIC combine aborted by decode"),
+            )
+        elif time.monotonic() > entry["deadline"]:
+            from sglang.srt.managers.io_struct import AbortReq
+
+            logger.warning(
+                "scatter_xfer: combine req %s timed out waiting for segments", req.rid
+            )
+            _abort_parked_entry(
+                scheduler,
+                parked,
+                entry,
+                AbortReq(
+                    rid=req.rid,
+                    abort_message="PIC scatter timed out waiting for segments",
+                ),
+            )
+        elif combine_ready(scheduler, req, entry["hashes"]):
+            _release_parked_entry(scheduler, parked, entry)
+
+
+def _release_combines_lockstep(scheduler, rooms):
+    """Apply a shared disposition to rooms already agreed by the drain tick."""
+    import torch
+    import torch.distributed as dist
+
+    if not rooms:
+        return
+    parked = getattr(scheduler, "_pic_combine_parked", None) or []
+    by_room = {entry["req"].bootstrap_room: entry for entry in parked}
+    entries = [by_room[r] for r in rooms]
+    manager = _get_manager(scheduler)
+    terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
+
+    # Local flags in a deterministic per-entry / per-key order. The key width is
+    # taken from the rank-invariant snapshot captured before prealloc (req.pic_combine
+    # is mutated per-rank), so every rank's reduce tensors have identical length.
+    ready = []
+    max_vec = []  # flattened [abort_i, *kfail_i] per entry, MAX-reduced
+    keys_per_entry = []
+    kwidths = []
+    for entry in entries:
+        req = entry["req"]
+        # combine_keys is the rank-invariant snapshot; combine gating always sets
+        # it when attn-TP>1 (the only path that reaches here).
+        keys = entry["combine_keys"]
+        keys_per_entry.append(keys)
+        kwidths.append(len(keys))
+        room = getattr(req, "bootstrap_room", None)
+        ready.append(1 if combine_ready(scheduler, req, entry["hashes"]) else 0)
+        aborted = (room is not None and manager.is_room_aborted(room)) or (
+            time.monotonic() > entry["deadline"]
+        )
+        max_vec.append(1 if aborted else 0)
+        # A missing shard requires the same leg to be recomputed on every rank.
+        missing = set()
+        if time.monotonic() > entry.get("data_deadline", float("inf")):
+            pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+            seg_hashes = getattr(req, "_pic_combine_seg_hashes", {})
+            missing = {
+                k for k in _combine_keys(req)
+                if k in pending or seg_hashes.get(k[1]) not in scheduler.tree_cache._entries
+            }
+        removed = set(keys) - set(_combine_keys(req))
+        recompute = getattr(req, "_pic_recompute_segments", ())
+        max_vec.extend(int(k in terminal_errors or k in missing
+                          or (k in removed and k[1] not in recompute)) for k in keys)
+
+    # MAX(not-ready, abort, failures) combines both votes in one reduction.
+    votes = torch.tensor([1 - value for value in ready] + max_vec,
+                         dtype=torch.int32, device="cpu")
+    dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=scheduler.attn_tp_cpu_group)
+    dist.all_reduce(votes, op=dist.ReduceOp.MAX, group=scheduler.attn_cp_cpu_group)
+    values = votes.tolist()
+    ready = [1 - value for value in values[:len(entries)]]
+    max_vec = values[len(entries):]
+
+    # Unflatten max_vec → abort_any / kfail_any.
+    abort_any, kfail_any, off = [], [], 0
+    for w in kwidths:
+        abort_any.append(max_vec[off])
+        off += 1
+        kfail_any.append(max_vec[off : off + w])
+        off += w
+
+    dispositions = _agree_dispositions(ready, abort_any, kfail_any)
+
+    for entry, keys, disp in zip(entries, keys_per_entry, dispositions):
+        if entry not in parked:
+            continue
+        req = entry["req"]
+        action = disp["action"]
+        if action == "fallback":
+            for idx in disp["fail_idx"]:
+                key = keys[idx]
+                # Local dst cleanup is a no-op on ranks that never allocated this
+                # key. req.pic_combine may end up per-rank here (a rank whose
+                # cleanup raised keeps the leg), but the reduce width is keyed off
+                # the fixed entry["combine_keys"] snapshot, so that divergence can
+                # no longer mismatch the collective — it only affects which seg
+                # each rank recomputes locally (inherently per-rank in PIC).
+                _fallback_terminal_segment(
+                    scheduler, entry, key,
+                    terminal_errors.get(key, "scatter leg unavailable on a rank: local recompute"),
+                )
+                terminal_errors.pop(key, None)
+                scheduler.__dict__.get("_pic_scatter_orphan_deadlines", {}).pop(
+                    key, None
+                )
+        elif action == "abort":
+            from sglang.srt.managers.io_struct import AbortReq
+
+            room = getattr(req, "bootstrap_room", None)
+            msg = (
+                "PIC combine aborted by decode"
+                if room is not None and manager.is_room_aborted(room)
+                else "PIC scatter timed out waiting for segments"
+            )
+            logger.warning(
+                "scatter_xfer: combine req %s terminated (lockstep): %s",
+                req.rid,
+                msg,
+            )
+            _abort_parked_entry(
+                scheduler, parked, entry, AbortReq(rid=req.rid, abort_message=msg)
+            )
+        elif action == "release":
+            _release_parked_entry(scheduler, parked, entry)
+        # "wait": leave parked for the next tick.
+
+
+def drain_transfers(scheduler):
+    """Poll source completions and destination notifications in one TP vote. Inject
+    any segment whose kv+mamba WRITEs have both landed into PICache. token_ids
+    and seg_hash come from the pending stash (combine self-computed them; the
+    worker sends nothing back). Non-blocking: process whatever notifs arrived,
+    leave not-yet-complete segments pending for the next tick. Per-seg failure
+    retries local cleanup; TP cache-commit failures stop divergent execution."""
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+
+    _expire_scatter_state(scheduler)
+    writes = _poll_writes(scheduler)
+    pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+    quarantine = scheduler.__dict__.get("_pic_scatter_quarantine", None)
+    # Poll notifs even with only quarantined slots outstanding: a landed WRITE
+    # lets us reclaim them (bounds VRAM so the mamba pool can't starve).
+    lockstep = (getattr(scheduler, "disaggregation_mode", None) == DisaggregationMode.PREFILL
+                and _attn_tp_gt1(scheduler))
+    if not pending and not quarantine and not writes and not lockstep:
+        if getattr(scheduler, "_pic_combine_parked", None):
+            _try_release_combines(scheduler, periodic=True)
+        return
+    tc = scheduler.tree_cache
+    # Task3 minor #2: agent lookup + notif poll must not bubble into the event
+    # loop (a dead nixl agent would crash the scheduler); warn + retry next tick.
+    seen = scheduler.__dict__.setdefault("_pic_scatter_seen_notifs", set())
+    try:
+        agent = _get_manager(scheduler).agent
+        flags = scheduler.__dict__.setdefault("_pic_scatter_seg_recomputed", {})
+        for _peer, messages in agent.get_new_notifs().items():
+            for m in messages:
+                parts = m.split(b"|")
+                # remote mamba notif carries hit/miss: {room}|{seg}|mamba|r{0,1}
+                # v0.5.14 maybe_send_extra appends a per-component suffix
+                # ("_{i}") to the notif, so parts[3] is "r0_0"/"r1_0" not "r0"/
+                # "r1" — match the r1 prefix, not the whole token. Models with no
+                # mamba state piggyback the same flag on the KV notif instead
+                # ({room}|{seg}|kv|r{0,1}, no "_{i}" suffix since _fire_write
+                # builds it directly) — accept either notif as the flag carrier.
+                if (
+                    len(parts) == 4
+                    and parts[2] in (b"kv", b"mamba")
+                    and parts[3][:1] == b"r"
+                ):
+                    # room is a u64 int on the wire; key as int to match the
+                    # pic_combine / pic_scatter_meta lookups (JSON number → int).
+                    room_i, seg_i = int(parts[0]), int(parts[1])
+                    is_r1 = parts[3][:2] == b"r1"
+                    flags[(room_i, seg_i)] = is_r1
+                    # PIC combine hit-hash fallback: on a confirmed cross-request
+                    # HIT (r0), record the seg_hash so billing can recover it if
+                    # this per-(room,seg) flag is polled AFTER the forward gate
+                    # already unparked (a concurrent same-home same-seg WRITE from
+                    # a different room can inject the seg before our own notif is
+                    # drained). Never record on r1 (real recompute miss).
+                    if not is_r1:
+                        pinfo = pending.get((room_i, seg_i))
+                        if pinfo is not None and pinfo.get("seg_hash") is not None:
+                            tc.__dict__.setdefault(
+                                "_pic_combine_hit_hashes", set()
+                            ).add(pinfo["seg_hash"])
+                    seen.add(b"|".join(parts[:3]))  # base tag for exact match
+                else:
+                    seen.add(m)
+    except Exception as e:
+        logger.warning("scatter_xfer: drain_transfers notif poll failed: %s", e)
+
+    progress = False
+    local_ready = {
+        (0, *key): not info.get("aborted", False)
+        for key, info in pending.items()
+        if info.get("dma_terminal") or (
+            f"{key[0]}|{key[1]}|kv".encode() in seen
+            and (info.get("mamba_slot") is None or f"{key[0]}|{key[1]}|mamba".encode() in seen)
+        )
+    }
+    # Both sets depend on the same notification snapshot; share the TP vote.
+    local_ready.update({
+        (1, *key): True for key, info in (quarantine or {}).items()
+        if (info.get("dma_terminal", False)
+            or (f"{key[0]}|{key[1]}|kv".encode() in seen
+                and (info.get("mamba_slot") is None
+                     or f"{key[0]}|{key[1]}|mamba".encode() in seen)))
+    })
+    local_ready.update({(2, *key): success for key, success in writes.items()})
+    agreed = _completed_on_all_ranks(scheduler, local_ready)
+    inflight = getattr(scheduler, "_pic_write_inflight", None) or []
+    by_key = {(item["room"], item["seg_index"]): item for item in inflight}
+    for key, success in agreed.items():
+        if key[0] != 2:
+            continue
+        item = by_key[key[1:]]
+        _reap_inflight(scheduler, inflight, item)
+        if success:
+            log_pic_perf("write_done", item["room"], seg=item["seg_index"])
+        else:
+            logger.warning(
+                "scatter_xfer: WRITE %s failed after all TP shards became terminal", key[1:]
+            )
+            _queue_terminal_failure(
+                scheduler, item["room"], item["seg_index"],
+                item.get("combine_instance_id"),
+                item.get("submission_error") or "NIXL WRITE reached ERR",
+            )
+    agreed = {key: success for key, success in agreed.items() if key[0] != 2}
+    completed = {key[1:]: value for key, value in agreed.items() if key[0] == 0}
+    reclaimable = {key[1:] for key in agreed if key[0] == 1}
+    for (room, seg_index), success in completed.items():
+        key = (room, seg_index)
+        info = pending[key]
+        if not success:
+            info["dma_terminal"] = True
+            scheduler.__dict__.setdefault("_pic_scatter_terminal_errors", {}).setdefault(
+                key, "scatter transfer failed on a TP shard"
+            )
+        if info.get("dma_terminal"):
+            try:
+                _drop_pending_segment(scheduler, key, info)
+                progress = True
+            except Exception as e:
+                logger.warning(
+                    "scatter_xfer: terminal cleanup retry failed for %s: %s",
+                    key,
+                    e,
+                )
+            continue
+        want_kv = f"{room}|{seg_index}|kv".encode()
+        want_mamba = f"{room}|{seg_index}|mamba".encode()
+        need_mamba = info.get("mamba_slot") is not None
+        if not (want_kv in seen and (not need_mamba or want_mamba in seen)):
+            continue
+        if info.get("aborted"):
+            try:
+                _finish_pending_cleanup(
+                    scheduler,
+                    info,
+                    free_slots=(
+                        not info.get("injected") or info.get("was_present", False)
+                    ),
+                )
+            except Exception as e:
+                logger.warning(
+                    "scatter_xfer: aborted arrival cleanup failed for %s: %s",
+                    key,
+                    e,
+                )
+                continue
+            scheduler.__dict__.get("_pic_scatter_seg_recomputed", {}).pop(
+                key, None
+            )
+            seen.discard(want_kv)
+            seen.discard(want_mamba)
+            pending.pop(key, None)
+            progress = True
+            continue
+        try:
+            if not info.get("injected"):
+                seg_hash = info["seg_hash"]
+                token_ids = torch.tensor(info["token_ids"], dtype=torch.int64)
+                info["was_present"] = seg_hash in tc._entries
+                tc.inject_received_segment(
+                    seg_hash, token_ids, info["kv_slots"], info["mamba_slot"]
+                )
+                info["injected"] = True
+            if not info.get("hold_recorded"):
+                hold_hashes = info.get("combine_hold_hashes")
+                if hold_hashes is not None:
+                    hold_hashes.append(info["seg_hash"])
+                info["hold_recorded"] = True
+            _finish_pending_cleanup(
+                scheduler, info, free_slots=info["was_present"]
+            )
+        except Exception as e:
+            logger.warning(
+                "scatter_xfer: inject failed for %s: %s", (room, seg_index), e
+            )
+            continue
+        logger.info(
+            "PIC inject: room=%s seg=%s hash=%s n_tok=%s dup=%s entries=%s",
+            room,
+            seg_index,
+            info["seg_hash"].hex()[:12],
+            len(info["token_ids"]),
+            info["was_present"],
+            len(tc._entries),
+        )
+        seen.discard(want_kv)
+        seen.discard(want_mamba)
+        pending.pop(key, None)
+        progress = True
+
+    # Reclaim-on-notif: a quarantined leg whose kv+mamba WRITEs BOTH landed is now
+    # safe to free (the WRITE completed into a slot this request still owned). Do
+    # NOT inject — the leg was recomputed locally on combine; injecting would
+    # double-insert.
+    if _reclaim_quarantine(scheduler, lambda key, info: key in reclaimable):
+        progress = True
+    if lockstep and agreed:
+        import torch.distributed as dist
+
+        # The key set is already shared; only the commit-failure bit needs voting.
+        failed = torch.tensor([any(
+            key[1:] in (pending if key[0] == 0 else (quarantine or {}))
+            for key in agreed
+        )], dtype=torch.int32, device="cpu")
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=scheduler.attn_tp_cpu_group)
+        if failed.item():
+            raise RuntimeError("PIC transfer cleanup failed on a TP shard; refusing a divergent forward")
+
+    _try_release_combines(scheduler, periodic=not progress)
+
+
+def _fire_write_host(scheduler, mgr, peer, h, entry, room, seg_index):
+    """Host-tier body of _fire_write: the segment's KV+mamba live in the DRAM host
+    pool (demoted; entry.full_kv_slots is None). Send from the host pool's NIXL-
+    registered DRAM buffers (P1.3 kv_args.host_* ptrs) with src_mem_kind="DRAM";
+    dst descriptors stay VRAM (remote GPU).
+
+    Bypasses send_kvcache/maybe_send_extra — those hardcode the DEVICE kv_args src
+    ptrs — and calls the lower send primitives directly with the HOST src ptrs. The
+    src *indices* come from entry.host_value / entry.mamba_host_value; NO device
+    field (full_kv_slots / mamba_state_slot) is read here (inv-4)."""
+    host_kv = entry.host_value
+    n_tokens = int(host_kv.numel())
+    log_pic_perf("push_start", room, seg=seg_index, ntok=n_tokens)
+    src_kv = np.asarray(
+        host_kv.detach().numpy(), dtype=np.int32
+    )
+    # host_kv_data_ptrs (per-layer host base ptrs, P1.3) != kv_args.kv_data_ptrs,
+    # so _send_kvcache_generic falls through to the non-prepped DRAM-src path.
+    # True hit/miss for this seg normally rides the mamba notif (below) so the
+    # combine side can bill cached_tokens (default miss if retire didn't record
+    # it). pop: single use. Models with no mamba state never send a mamba notif
+    # (nothing to piggyback on) — carry the flag on the KV notif instead so
+    # combine-side billing still sees a real r0/r1 flag rather than defaulting
+    # every scattered segment to "miss".
+    has_mamba = entry.mamba_host_value is not None
+    recomputed = scheduler.__dict__.get("_pic_push_recomputed", {}).pop(
+        (room, seg_index), True
+    )
+    notif_kv = h.notif_kv
+    if not has_mamba:
+        notif_kv = notif_kv + ("|r1" if recomputed else "|r0")
+    mgr._send_kvcache_generic(
+        peer_name=peer,
+        src_data_ptrs=mgr.kv_args.host_kv_data_ptrs,
+        dst_data_ptrs=h.dst_kv_ptrs,
+        item_lens=mgr.kv_args.kv_item_lens,
+        prefill_data_indices=src_kv,
+        dst_data_indices=np.asarray(h.dst_kv_indices, dtype=np.int32),
+        dst_gpu_id=h.dst_gpu_id,
+        notif=notif_kv,
+        src_mem_kind="DRAM",
+        # page_first host slots step item_len*layer_num, not item_len (P1.5).
+        src_slot_stride_mult=mgr.kv_args.host_kv_slot_mult,
+    )
+    if not has_mamba:
+        return
+    mamba_notif = h.notif_mamba + ("|r1" if recomputed else "|r0")
+    # Mirror maybe_send_extra's single-MAMBA-component dispatch, but with the host
+    # DRAM src ptrs (kv_args.host_state_data_ptrs, flat, aligned to the device mamba
+    # component's ptr list — P1.4). decode_tp==attn_tp so this is always the
+    # non-slice _send_mamba_state; comp_notif = f"{mamba_notif}_{i}" exactly as
+    # maybe_send_extra builds it, so the combine side matches the same notif.
+    state_types = getattr(mgr.kv_args, "state_types", []) or []
+    src_state_item_lens = mgr.kv_args.state_item_lens or []
+    for i, st in enumerate(state_types):
+        if st != StateType.MAMBA:
+            continue
+        mgr._send_mamba_state(
+            peer,
+            [int(entry.mamba_host_value)],
+            mgr.kv_args.host_state_data_ptrs,
+            src_state_item_lens[i] if i < len(src_state_item_lens) else [],
+            h.dst_state_data_ptrs,
+            [int(x) for x in h.dst_state_indices],
+            h.dst_gpu_id,
+            f"{mamba_notif}_{i}",
+            src_mem_kind="DRAM",
+            # page_first mamba slots step num_mamba_layers*item_len (P1.5).
+            src_slot_stride_mult=mgr.kv_args.host_state_slot_mult,
+        )
+
+
+def _fire_write(scheduler, h, entry, room, seg_index, handles):
+    """Fire (non-blocking) an RDMA WRITE of one segment's KV+mamba state to the
+    combine dst described by handle `h`, reusing the NixlKVManager send
+    primitives. Capture each handle before submission so the caller can pin
+    the source until drain_transfers observes all posted DMA as terminal."""
+    mgr = _get_manager(scheduler)
+    log_pic_perf("fire_enter", room, seg=seg_index)
+    peer = mgr.agent.add_remote_agent(base64.b64decode(h.agent_meta_b64))
+
+    capture = mgr._worker_handles
+    missing = object()
+    previous = getattr(capture, "value", missing)
+    capture.value = handles
+    try:
+        if _entry_tier(entry) == "host":
+            # Host-tier source: device slots were freed at demote; the segment
+            # lives only in DRAM (entry.host_value / entry.mamba_host_value). Build
+            # the WRITE from the host pool (P1.1/P1.3 DRAM-registered) instead of
+            # the device fields — reading entry.full_kv_slots here would be len(None)
+            # (the §1 crash this fixes). dst is the remote GPU, unchanged.
+            _fire_write_host(scheduler, mgr, peer, h, entry, room, seg_index)
+        else:
+            n_tokens = len(entry.full_kv_slots)
+            log_pic_perf("push_start", room, seg=seg_index, ntok=n_tokens)
+            # Slot vectors are immutable; remapping replaces the tensor.
+            src_kv = getattr(entry.full_kv_slots, "_pic_xfer_indices", None)
+            if src_kv is None:
+                indices_cpu = getattr(entry.full_kv_slots, "_pic_xfer_indices_cpu", None)
+                if indices_cpu is None:
+                    indices_cpu = entry.full_kv_slots.detach().cpu()
+                # Publication follows copy_done; convert only after the host copy.
+                src_kv = np.asarray(indices_cpu.numpy(), dtype=np.int32)
+                entry.full_kv_slots._pic_xfer_indices = src_kv
+                if hasattr(entry.full_kv_slots, "_pic_xfer_indices_cpu"):
+                    del entry.full_kv_slots._pic_xfer_indices_cpu
+            # true hit/miss for this seg normally rides the mamba notif so the combine
+            # side can bill cached_tokens (default miss if retire didn't record it).
+            # pop: single use. Models with no mamba state never send a mamba notif
+            # (nothing to piggyback on) — carry the flag on the KV notif instead so
+            # combine-side billing still sees a real r0/r1 flag rather than defaulting
+            # every scattered segment to "miss".
+            has_mamba = entry.mamba_state_slot is not None
+            recomputed = scheduler.__dict__.get("_pic_push_recomputed", {}).pop(
+                (room, seg_index), True
+            )
+            notif_kv = h.notif_kv
+            if not has_mamba:
+                notif_kv = notif_kv + ("|r1" if recomputed else "|r0")
+            mgr.send_kvcache(
+                peer,
+                src_kv,
+                h.dst_kv_ptrs,
+                np.asarray(h.dst_kv_indices, dtype=np.int32),
+                h.dst_gpu_id,
+                notif_kv,
+            )
+            if has_mamba:
+                mamba_notif = h.notif_mamba + ("|r1" if recomputed else "|r0")
+                # v0.5.14 restructured maybe_send_extra to per-state-component nesting:
+                # every state arg is List[List[int]] indexed by kv_args.state_types, and
+                # maybe_send_extra does prefill_state_indices[i] then len(...). This model
+                # has exactly one state component (StateType.MAMBA), so wrap each flat
+                # handle list in a single-element outer list. Without this the inner value
+                # is an int and len() raises -> the WRITE never fires (combine deadlocks).
+                _dims = h.dst_state_dim_per_tensor
+                mgr.maybe_send_extra(
+                    peer,
+                    [[int(entry.mamba_state_slot)]],
+                    [h.dst_state_data_ptrs],
+                    [[int(x) for x in h.dst_state_indices]],
+                    h.dst_gpu_id,
+                    mamba_notif,
+                    decode_tp_size=mgr.attn_tp_size,
+                    dst_state_item_lens=[h.dst_state_item_lens],
+                    dst_state_dim_per_tensor=[_dims if _dims is not None else []],
+                )
+    finally:
+        if previous is missing:
+            del capture.value
+        else:
+            capture.value = previous
+
+
+def _queue_terminal_failure(
+    scheduler, room, seg_index, combine_instance_id, error
+):
+    """Send one idempotent terminal frame back over the Dynamo RPC bridge."""
+    if combine_instance_id is None:
+        logger.error(
+            "scatter_xfer: cannot route terminal for %s without combine_instance_id",
+            (room, seg_index),
+        )
+        return
+    key = (room, seg_index)
+    now = time.monotonic()
+    sent = scheduler.__dict__.setdefault("_pic_scatter_terminal_sent", {})
+    if sent.get(key, 0.0) > now:
+        return
+    _dispatch_envelope(
+        scheduler,
+        combine_instance_id,
+        [
+            {
+                "room": room,
+                "seg_index": seg_index,
+                "combine_instance_id": combine_instance_id,
+                "terminal_error": str(error)[:512],
+                "home_tp_rank": get_parallel().attn_tp_rank,
+            }
+        ],
+    )
+    sent[key] = now + scheduler.server_args.pic_scatter_timeout_s
+
+
+def _terminal_without_dma(
+    scheduler, room, seg_index, combine_instance_id, error, *, held_hash=None
+):
+    """Tombstone late handles before proving that no DMA can start."""
+    key = (room, seg_index)
+    remember_handle_key(scheduler, key)
+    getattr(scheduler, "_pic_scatter_handles", {}).pop(key, None)
+    scheduler.__dict__.get("_pic_push_recomputed", {}).pop(key, None)
+    if _attn_tp_gt1(scheduler):
+        inflight = scheduler.__dict__.setdefault("_pic_write_inflight", [])
+        if not any((item["room"], item["seg_index"]) == key for item in inflight):
+            inflight.append(dict(room=room, seg_index=seg_index, handles=[],
+                                 seg_hash=held_hash, submission_error=error,
+                                 combine_instance_id=combine_instance_id))
+    elif held_hash is not None:
+        entry = scheduler.tree_cache._entries.get(held_hash)
+        if entry is not None:
+            release_segment_lock(scheduler.tree_cache, entry)
+    _queue_terminal_failure(
+        scheduler, room, seg_index, combine_instance_id, error
+    )
+
+
+def terminalize_pic_scatter_before_dma(scheduler, req, reason):
+    """Terminalize a scatter request at a caller-proven pre-forward exit.
+
+    Callers are limited to scheduler admission/waiting-queue exits, where the
+    request has not entered a forward or started DMA. The request marker makes
+    repeated abort/timeout handling exact-once; the wire-level terminal sender
+    provides a second idempotency guard for the segment key.
+    """
+    emit_pic_compute_done_once(scheduler, req)
+    meta = getattr(req, "pic_scatter_meta", None)
+    if not meta or getattr(req, "_pic_scatter_pre_dma_terminalized", False):
+        return False
+    try:
+        room = meta["scatter_room"]
+        seg_index = meta["seg_index"]
+        combine_instance_id = meta["combine_instance_id"]
+    except (KeyError, TypeError):
+        logger.error(
+            "scatter_xfer: cannot terminalize pre-DMA request %s; "
+            "incomplete scatter metadata",
+            getattr(req, "rid", ""),
+        )
+        return False
+
+    _terminal_without_dma(
+        scheduler,
+        room,
+        seg_index,
+        combine_instance_id,
+        reason,
+    )
+    req._pic_scatter_pre_dma_terminalized = True
+    return True
+
+
+def _start_write(
+    scheduler,
+    h,
+    entry,
+    room,
+    seg_index,
+    seg_hash,
+    combine_instance_id=None,
+):
+    """Pin the source until every submitted NIXL handle is terminal."""
+    expected = getattr(h, "segment_cache_key", None)
+    if expected != seg_hash.hex():
+        _terminal_without_dma(scheduler, room, seg_index, combine_instance_id,
+                              "missing or incompatible segment compilation recipe")
+        return
+    entry.lock_ref += 1
+    # lock_ref pins DEVICE slots from device evict; a host-tier source (device
+    # already freed) lives only in DRAM, so also register a host_xfer sentinel so
+    # host eviction can't reclaim its host slots mid-WRITE (inv-7). None for device.
+    host_xfer_sentinel = None
+    tc = scheduler.tree_cache
+    if _entry_tier(entry) == "host" and hasattr(tc, "pic_mark_host_xfer"):
+        host_xfer_sentinel = tc.pic_mark_host_xfer(entry)
+    handles = []
+    submission_error = None
+    skip = getattr(h, "skip_transfer", False)
+    try:
+        if skip:
+            scheduler.__dict__.get("_pic_push_recomputed", {}).pop((room, seg_index), None)
+        else:
+            _fire_write(scheduler, h, entry, room, seg_index, handles)
+    except Exception as e:
+        submission_error = str(e)
+        logger.exception(
+            "scatter_xfer: WRITE submission failed for %s; tracking %s handles",
+            (room, seg_index),
+            len(handles),
+        )
+    if not handles and not _attn_tp_gt1(scheduler):
+        release_segment_lock(scheduler.tree_cache, entry)
+        if host_xfer_sentinel is not None:
+            tc.pic_clear_host_xfer(host_xfer_sentinel)
+        if not skip:
+            _queue_terminal_failure(
+                scheduler, room, seg_index, combine_instance_id,
+                submission_error or "no NIXL transfer handle was submitted",
+            )
+        return
+    if not handles and not skip and submission_error is None:
+        submission_error = "no NIXL transfer handle was submitted"
+    if not hasattr(scheduler, "_pic_write_inflight"):
+        scheduler._pic_write_inflight = []
+    # ponytail: unbounded in-flight list — bounded by segments-per-worker (small).
+    # Add a cap here if a single request ever fans out to very many segments.
+    scheduler._pic_write_inflight.append(
+        {
+            "handles": handles,
+            "seg_hash": seg_hash,
+            "room": room,
+            "seg_index": seg_index,
+            "submission_error": submission_error,
+            "combine_instance_id": combine_instance_id,
+            # non-None only for a host-src WRITE -> lets _reap_inflight tell a
+            # host_xfer from a device write and clear the right pin on completion.
+            "host_xfer_sentinel": host_xfer_sentinel,
+        }
+    )
+
+
+def _reap_inflight(scheduler, inflight, item):
+    """Release the source entry's in-flight WRITE hold and drop the item."""
+    ent = scheduler.tree_cache._entries.get(item["seg_hash"])
+    if ent is not None and ent.lock_ref > 0:
+        release_segment_lock(scheduler.tree_cache, ent)
+    # host-src WRITE: clear the host_xfer pin so the segment is host-evictable
+    # again (the ack point for a host-tier transfer; device writes have None).
+    sentinel = item.get("host_xfer_sentinel")
+    if sentinel is not None:
+        scheduler.tree_cache.pic_clear_host_xfer(sentinel)
+    inflight.remove(item)
+
+
+def _poll_writes(scheduler):
+    """Collect terminal source WRITEs without releasing their pins."""
+    inflight = getattr(scheduler, "_pic_write_inflight", None) or []
+    completed = {}
+    for item in inflight:
+        try:
+            agent = _get_manager(scheduler).agent
+            states = [agent.check_xfer_state(h) for h in item["handles"]]
+        except Exception as e:
+            logger.warning(
+                "scatter_xfer: check_xfer_state failed for %s: %s",
+                (item["room"], item["seg_index"]), e,
+            )
+            continue
+        if not all(state in ("DONE", "ERR") for state in states):
+            continue
+        failed = item.get("submission_error") is not None or any(
+            state == "ERR" for state in states
+        )
+        completed[(item["room"], item["seg_index"])] = not failed
+    return completed
+
+
+def maybe_push_after_prefill(req, scheduler, *, seg_hash=None):
+    """After a scatter sub-request finishes prefill, push its segment to the
+    combine worker. Non-blocking: if the combine's dst handle has already been
+    POSTed (stashed in scheduler._pic_scatter_handles) WRITE now; otherwise
+    register the segment in scheduler._pic_push_pending for try_push_pending to
+    retry on later ticks (once the handle arrives via recv). We never poll here —
+    the scheduler thread must stay free to recv the handle. On any failure: log +
+    return (never crash the scheduler)."""
+    meta = getattr(req, "pic_scatter_meta", None)
+    if not meta:
+        return
+    room = None
+    seg_index = None
+    combine_instance_id = None
+    write_started = False
+    try:
+        room = meta["scatter_room"]
+        seg_index = meta["seg_index"]
+        combine_instance_id = meta.get("combine_instance_id")
+        if seg_hash is None:
+            seg_hash = scheduler.tree_cache.segment_key(req, (0, len(req.origin_input_ids)))
+        key = (room, seg_index)
+
+        if meta.get("is_local"):
+            ent = scheduler.tree_cache._entries.get(seg_hash)
+            claims = scheduler.__dict__.get("_pic_local_hold_claims", {})
+            claim = claims.get(key)
+            if claim is not None:
+                if claim["held"]:
+                    claims.pop(key, None)
+                elif ent is not None:
+                    ent.lock_ref += 1
+                    claim["held"] = True
+                    claim["hold_hashes"].append(claim["seg_hash"])
+                    claims.pop(key, None)
+            _try_release_combines(scheduler)
+            return
+
+        h = getattr(scheduler, "_pic_scatter_handles", {}).get(key)
+        if h is not None:
+            # handle already here → fire WRITE (non-blocking) + pin source entry
+            # so seg i+1 can compute while this WRITE drains on later ticks.
+            entry = scheduler.tree_cache._entries[seg_hash]
+            scheduler._pic_scatter_handles.pop(key, None)
+            scheduler.__dict__.get("_pic_scatter_orphan_deadlines", {}).pop(
+                key, None
+            )
+            write_started = True
+            _start_write(
+                scheduler,
+                h,
+                entry,
+                room,
+                seg_index,
+                seg_hash,
+                getattr(h, "combine_instance_id", combine_instance_id),
+            )
+            return
+
+        # handle not here yet → register for loop-driven retry. Store only
+        # seg_hash (+ room/seg_index/deadline): try_push_pending re-fetches
+        # full_kv_slots/mamba slot from _entries[seg_hash] rather than pinning
+        # kv_slots here. Take a pending-hold (+1 lock_ref) so the entry can't be
+        # evicted while it sits in _pic_push_pending — released exactly once in
+        # try_push_pending when the WRITE fires or the item is timeout-dropped.
+        ent = scheduler.tree_cache._entries.get(seg_hash)
+        if ent is not None:
+            ent.lock_ref += 1  # pending-hold: protect entry until try_push_pending fires/drops it
+        if not hasattr(scheduler, "_pic_push_pending"):
+            scheduler._pic_push_pending = []
+        scheduler._pic_push_pending.append(
+            {
+                "room": room,
+                "seg_index": seg_index,
+                "seg_hash": seg_hash,
+                "combine_instance_id": combine_instance_id,
+                "deadline": time.monotonic()
+                + scheduler.server_args.pic_scatter_timeout_s,
+                "hold_released": False,
+            }
+        )
+        log_pic_perf("push_pend", room, seg=seg_index)
+    except Exception as e:
+        logger.warning("scatter_xfer: push after prefill failed: %s", e)
+        if room is None or seg_index is None or write_started:
+            return
+        if meta.get("is_local"):
+            handle_scatter_terminal(scheduler, room, seg_index, str(e))
+        else:
+            _terminal_without_dma(
+                scheduler,
+                room,
+                seg_index,
+                combine_instance_id,
+                f"scatter source could not start DMA: {e}",
+            )
+
+
+def pic_scatter_retire(scheduler, req, seg_hash, *, recomputed: bool):
+    """Retire a scatter single-seg sub-request: push its (already-cached)
+    segment state to combine, release the protect/hit lock_ref, optionally free
+    the forward's mamba/req_pool slots, then finish the sub-request (no PD KV
+    transfer to decode). Shared by the miss path (recomputed=True, after a
+    forward) and the hit short-circuit (recomputed=False, no forward).
+
+    Contract: on entry, _entries[seg_hash] holds a +1 protect/hit lock_ref for
+    this request (miss: from cache_unfinished_req; hit: taken at enqueue). This
+    fn releases exactly that +1. Net lock_ref per segment = 0. Must run in
+    event-loop/tick context (uses stream_output)."""
+    from sglang.srt.managers.schedule_batch import FINISH_LENGTH
+    from sglang.srt.mem_cache.common import release_kv_cache
+
+    emit_pic_compute_done_once(scheduler, req)
+
+    # Record ground-truth hit/miss for this segment so the combine engine can
+    # bill cached_tokens correctly (exclude segments this request recomputed).
+    # This is the fallback for a stale router directory: if it said "hit" but the
+    # worker had evicted the seg, we recomputed here → recomputed=True → miss.
+    meta = getattr(req, "pic_scatter_meta", None)
+    if meta:
+        room, seg_index = meta["scatter_room"], meta["seg_index"]
+        if meta.get("is_local"):
+            key = (room, seg_index)
+            claim = scheduler.__dict__.get("_pic_local_hold_claims", {}).get(key)
+            flags = scheduler.__dict__.setdefault(
+                "_pic_scatter_seg_recomputed", {}
+            )
+            if claim is None and key not in flags:
+                scheduler.__dict__.setdefault(
+                    "_pic_scatter_orphan_deadlines", {}
+                )[key] = (
+                    time.monotonic() + scheduler.server_args.pic_scatter_timeout_s
+                )
+            flags.setdefault(key, recomputed)
+            # Keep the seg-hash accounting fallback for old/partial plans that do
+            # not list a local leg. Current Dynamo plans use the request-owned
+            # (room, seg_index) flag above for both local and remote legs.
+            scheduler.__dict__.setdefault("_pic_local_seg_recomputed", {}).setdefault(
+                seg_hash, recomputed
+            )
+        else:
+            # remote segment: stash for _fire_write to append onto the notif.
+            scheduler.__dict__.setdefault("_pic_push_recomputed", {})[
+                (room, seg_index)
+            ] = recomputed
+
+    maybe_push_after_prefill(req, scheduler, seg_hash=seg_hash)
+    if recomputed:
+        # The prefill checkpoint already published the public segment.
+        release_kv_cache(req, scheduler.tree_cache, checkpoint=False)
+    else:
+        # The no-forward shortcut owns an enqueue hold, not an admission hold.
+        ent = scheduler.tree_cache._entries.get(seg_hash)
+        if ent is not None and ent.lock_ref > 0:
+            release_segment_lock(scheduler.tree_cache, ent)
+    req.finished_reason = FINISH_LENGTH(length=0)
+    scheduler.output_streamer.stream_output([req], req.return_logprob)
+
+
+def pic_combine_cached_tokens(scheduler, req):
+    """True combine cache hits: the actually used radix prefix, then only the
+    uncovered portion of segments their source worker did NOT recompute. The
+    combine node sees injected scatter segments as cached, so PIC hits must be
+    rebilled from source recomputed flags. Missing flag → miss (conservative,
+    never inflates). Consume source flags even under the PC prefix.
+
+    Current plans list every local/remote leg in req.pic_combine and key its
+    result by (room, seg_index). The seg-hash pass remains a compatibility
+    fallback for older plans that omitted home-local legs."""
+    flags = scheduler.__dict__.get("_pic_scatter_seg_recomputed", {})
+    local_flags = scheduler.__dict__.get("_pic_local_seg_recomputed", {})
+    # PIC combine hit-hash fallback: confirmed cross-request hits keyed by
+    # seg_hash, co-located on tree_cache so eviction can prune them. Used ONLY
+    # when a per-(room,seg) / local flag is truly absent (flag late vs the
+    # forward gate). A present flag (r0 OR r1) always wins over this fallback.
+    _tc = getattr(scheduler, "tree_cache", None)
+    hit_hashes = (
+        _tc.__dict__.get("_pic_combine_hit_hashes", set())
+        if _tc is not None
+        else set()
+    )
+    segments = getattr(req, "pic_prebase_segments", None)
+    if segments is None:
+        segments = getattr(req, "pic_segments", None) or []
+    # ^ item["seg_index"] uses the frontend's ORIGINAL segment numbering. When a
+    # radix prefix reuse fired (b>0), UniCache.match_prefix folded the k leading
+    # segments into a synthetic seg0 and overwrote req.pic_segments, so the live
+    # list no longer matches those indexes (overrun -> IndexError on multi-turn).
+    # pic_prebase_segments is the un-rebased list; bill against it. Absent (b==0)
+    # -> req.pic_segments IS the original numbering, so no offset needed.
+    cacheable = getattr(req, "pic_prebase_cacheable", None)
+    if cacheable is None:
+        cacheable = req.pic_segment_cacheable
+    origin = getattr(req, "origin_input_ids", None)
+    pc_end = (int(getattr(req, "uni_radix_prefix_len", 0) or 0)
+              if getattr(req, "uni_used_radix", False) else 0)
+    # A released transfer can be evicted and recomputed before admission.
+    local_misses = set(map(tuple, getattr(req, "pic_miss_segments", None) or ()))
+    total = pc_end
+    listed_seg_indexes = set()
+    for item in getattr(req, "pic_combine", None) or []:
+        listed_seg_indexes.add(item["seg_index"])
+        s, t = segments[item["seg_index"]]
+        key = (item["room"], item["seg_index"])
+        if not cacheable[item["seg_index"]] or (s, t) in local_misses:
+            flags.pop(key, None)
+            continue
+        if key in flags:
+            # present flag wins (r0 hit / r1 miss) over the hash fallback.
+            if not flags.pop(key):
+                total += max(0, t - max(s, pc_end))
+        elif (
+            origin is not None
+            and hit_hashes
+            and scheduler.tree_cache.segment_key(req, (s, t), original=True) in hit_hashes
+        ):
+            # PIC combine hit-hash fallback: flag not polled yet but seg_hash is a
+            # confirmed cross-request hit on this home → bill as hit.
+            total += max(0, t - max(s, pc_end))
+        # else: no flag, no confirmed hash → conservative miss (never inflates).
+    # Compatibility for omitted home-local legs. Current plans list them above,
+    # so only unlisted scattered segments reach this hash-keyed fallback.
+    if origin is not None and (local_flags or hit_hashes):
+        for seg_index in range(len(segments)):
+            if not cacheable[seg_index] or seg_index in listed_seg_indexes:
+                continue
+            s, t = segments[seg_index]
+            seg_hash = scheduler.tree_cache.segment_key(req, (s, t), original=True)
+            if (s, t) in local_misses:
+                local_flags.pop(seg_hash, None)
+                continue
+            if seg_hash in local_flags:
+                if not local_flags.pop(seg_hash):  # present flag wins
+                    total += max(0, t - max(s, pc_end))
+            elif seg_hash in hit_hashes:
+                # PIC combine hit-hash fallback: local flag absent but seg_hash
+                # is a confirmed hit on this home → bill as hit.
+                total += max(0, t - max(s, pc_end))
+    return total
+
+
+def try_push_pending(scheduler):
+    """Scheduler-tick hook (worker side): drain _pic_push_pending — for each
+    registered scatter segment whose combine dst handle has now arrived, WRITE
+    it and drop the pending entry. Expired (deadline passed) or evicted
+    (seg_hash gone from _entries) items are dropped with a warning. Per-item
+    try/except so one bad push never strands the rest or crashes the loop."""
+    pending = getattr(scheduler, "_pic_push_pending", None)
+    if not pending:
+        return
+    handles = getattr(scheduler, "_pic_scatter_handles", {})
+    tc = scheduler.tree_cache
+    for item in list(pending):  # copy: we mutate `pending`
+        try:
+            room = item["room"]
+            seg_index = item["seg_index"]
+            key = (room, seg_index)
+            h = handles.get(key)
+            if h is not None:
+                entry = tc._entries.get(item["seg_hash"])
+                if entry is None:
+                    logger.warning(
+                        "scatter_xfer: push-pending %s entry evicted; drop", key
+                    )
+                    handles.pop(key, None)
+                    scheduler.__dict__.get(
+                        "_pic_scatter_orphan_deadlines", {}
+                    ).pop(key, None)
+                    pending.remove(item)
+                    _terminal_without_dma(
+                        scheduler,
+                        room,
+                        seg_index,
+                        item.get("combine_instance_id"),
+                        "scatter source entry disappeared before DMA",
+                    )
+                    continue
+                # Hold the source through the write-pin handoff, including
+                # active-only entries that are freed on their last unlock.
+                item["hold_released"] = True
+                handles.pop(key, None)
+                scheduler.__dict__.get("_pic_scatter_orphan_deadlines", {}).pop(
+                    key, None
+                )
+                pending.remove(item)
+                try:
+                    _start_write(
+                        scheduler,
+                        h,
+                        entry,
+                        room,
+                        seg_index,
+                        item["seg_hash"],
+                        getattr(
+                            h,
+                            "combine_instance_id",
+                            item.get("combine_instance_id"),
+                        ),
+                    )
+                finally:
+                    release_segment_lock(tc, entry)
+            elif time.monotonic() > item["deadline"]:
+                logger.warning(
+                    "scatter_xfer: handle for %s not received within timeout; "
+                    "drop push", key,
+                )
+                item["hold_released"] = True
+                pending.remove(item)
+                _terminal_without_dma(
+                    scheduler,
+                    room,
+                    seg_index,
+                    item.get("combine_instance_id"),
+                    "destination handle was not received before timeout; no DMA started",
+                    held_hash=item["seg_hash"],
+                )
+        except Exception as e:
+            logger.warning("scatter_xfer: try_push_pending item failed: %s", e)
+            if item in pending:
+                held_hash = None
+                if not item.get("hold_released"):
+                    held_hash = item["seg_hash"]
+                    item["hold_released"] = True
+                pending.remove(item)
+                _terminal_without_dma(
+                    scheduler,
+                    item["room"],
+                    item["seg_index"],
+                    item.get("combine_instance_id"),
+                    f"scatter source failed before DMA: {e}",
+                    held_hash=held_hash,
+                )
+
+
+def partition_combine_first(waiting_queue, forward_ct):
+    """Retry blocked combines after scatter has had a chance to run."""
+    waiting_queue.sort(
+        key=lambda req: (
+            getattr(req, "_pic_admission_deferred_at", None) == forward_ct,
+            not getattr(req, "is_pic_combine", False),
+        )
+    )

@@ -1,0 +1,8 @@
+include README_zh.md Cargo.toml Cargo.lock
+include requirements/versions.json requirements/runtime.txt tools/install.py tools/redknot/profile_heads.py
+recursive-include assets *.png
+recursive-include examples *.py *.sh *.md
+recursive-include docs *.md
+include crates/nebula-core/Cargo.toml crates/nebula-dynamo/Cargo.toml
+recursive-include crates/nebula-core/src *.rs
+recursive-include crates/nebula-dynamo/src *.rs

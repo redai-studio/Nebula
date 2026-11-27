@@ -1,0 +1,1208 @@
+from types import SimpleNamespace
+import pytest
+
+import torch
+
+from sglang.srt.mem_cache.base_prefix_cache import (
+    BasePrefixCache,
+    EvictParams,
+    MatchPrefixParams,
+)
+from nebula.integrations.sglang.cache.uni_cache import UniCache
+
+
+class _Req(SimpleNamespace):
+    def __init__(self, **kwargs):
+        kv = kwargs.pop("kv", SimpleNamespace())
+        for name in ("cache_protected_len", "mamba_cow_src_index", "mamba_pool_idx", "mamba_last_track_seqlen", "mamba_ping_pong_track_buffer"):
+            if name in kwargs:
+                setattr(kv, name, kwargs.pop(name))
+        super().__init__(kv=kv, **kwargs)
+
+    def owned_kv_len(self):
+        return len(getattr(self, "origin_input_ids", []))
+
+
+class _RecordingCache(BasePrefixCache):
+    def checkpoint(self, req, *, up_to, **kwargs):
+        self.calls.append("finish")
+
+    def release_req_segment_locks(self, req):
+        self.dec_lock_ref(req)
+        req._pic_locks_released = True
+
+    """Minimal BasePrefixCache double that records delegated calls."""
+
+    def __init__(self, tag):
+        self.tag = tag
+        self.calls = []
+        self.lock_nodes = []  # records the arg passed to inc/dec_lock_ref
+        self.req_to_token_pool = SimpleNamespace(
+            mamba_allocator=object(), free=lambda req: setattr(req.kv, "req_pool_idx", None),
+        )
+        self.token_to_kv_pool_allocator = SimpleNamespace(device="cpu", page_size=1)
+        self.page_size = 1
+        self.disable = False
+        self._evictable = 3 if tag == "pic" else 5
+        self._active_kv_reqs = {}
+
+    def reset(self):
+        self.calls.append("reset")
+
+    def match_prefix(self, params):
+        self.calls.append("match")
+        from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+
+        return MatchResult(
+            0,
+            None,
+            None,
+            None,
+            pic_segment_entries=None,
+        )
+
+    def free_kv_row(self, kv, ranges):
+        self.calls.append("free")
+
+    def on_release(self, req, *, checkpointed):
+        self.calls.append("release")
+
+    def cache_unfinished_req(self, req, **kw):
+        self.calls.append("unfinished")
+
+    def _settle_radix_adopt(self, req):
+        self.calls.append("settle")
+
+    def evict_local(self, params):
+        return self.evict(params)
+
+    def evict_host_budget(self, params):
+        return self.evict_host(params)
+
+    def evict(self, params):
+        from sglang.srt.mem_cache.base_prefix_cache import EvictResult
+
+        self.calls.append("evict")
+        return EvictResult()
+
+    def inc_lock_ref(self, node):
+        from sglang.srt.mem_cache.base_prefix_cache import IncLockRefResult
+
+        self.calls.append("inc")
+        self.lock_nodes.append(node)
+        return IncLockRefResult()
+
+    def dec_lock_ref(self, node, params=None):
+        from sglang.srt.mem_cache.base_prefix_cache import DecLockRefResult
+
+        self.calls.append("dec")
+        self.lock_nodes.append(node)
+        return DecLockRefResult()
+
+    def evictable_size(self):
+        return self._evictable
+
+    def protected_size(self):
+        return self._evictable
+
+    def full_evictable_size(self):
+        return self._evictable
+
+    def full_protected_size(self):
+        return self._evictable
+
+    def mamba_evictable_size(self):
+        return self._evictable
+
+    def mamba_protected_size(self):
+        return self._evictable
+
+    def total_size(self):
+        return self._evictable
+
+    def pretty_print(self):
+        self.calls.append("pretty")
+
+    def supports_mamba(self):
+        return True
+
+
+def test_skeleton_delegates_match_and_writeback_to_pic():
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")
+    comp = UniCache(radix=radix, pic=pic)
+    assert isinstance(comp, BasePrefixCache)
+    assert comp.supports_mamba() is True  # uni is hybrid-capable
+    req = _Req(pic_segments=None)
+    comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    comp.cache_unfinished_req(req)
+    # M1: match + unfinished go to PIC only; radix idle.
+    assert pic.calls == ["match", "unfinished"]
+    assert radix.calls == []
+
+
+def test_skeleton_trait_attrs_present():
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")
+    comp = UniCache(radix=radix, pic=pic)
+    assert comp.req_to_token_pool is pic.req_to_token_pool
+    assert comp.token_to_kv_pool_allocator is pic.token_to_kv_pool_allocator
+    assert comp.page_size == 1 and comp.disable is False
+
+
+def test_noretrack_mamba_component_nulls_branching():
+    from nebula.integrations.sglang.cache.radix import UniCacheMambaComponent
+    from sglang.srt.mem_cache.base_prefix_cache import MatchResult, MatchPrefixParams
+
+    # Fake super().finalize by monkeypatching the base to return a known branching.
+    inst = UniCacheMambaComponent.__new__(UniCacheMambaComponent)
+    base_result = MatchResult(None, None, None, None, mamba_branching_seqlen=64)
+    req = _Req()
+
+    import sglang.srt.mem_cache.unified_cache.components.mamba as mc
+    orig = mc.MambaComponent.finalize_match_result_in_tree_core
+    mc.MambaComponent.finalize_match_result_in_tree_core = (
+        lambda self, r, p, v, b: base_result
+    )
+    try:
+        out = inst.finalize_match_result_in_tree_core(
+            MatchResult(None, None, None, None),
+            MatchPrefixParams(key=None, req=req), [], 0,
+        )
+    finally:
+        mc.MambaComponent.finalize_match_result_in_tree_core = orig
+
+    assert out.mamba_branching_seqlen is None       # retrack disabled for scheduler
+
+
+# --- Task 3: uni match merge ---
+
+from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+from nebula.integrations.sglang.cache.uni_cache import _prefix_boundary
+from nebula.integrations.sglang.cache.picache import SegmentEntry
+
+
+def test_prefix_boundary_p_on_sep_returns_p():
+    # p (all-component consensus match == the mamba node) is a SEP boundary
+    # -> b = p (segments stay whole).
+    assert _prefix_boundary(384, {0, 128, 384, 400}) == 384
+
+
+def test_prefix_boundary_not_on_sep_snaps_to_deepest_below():
+    # R5 (§5①): the deep consensus depth is not a SEP boundary -> snap DOWN to the
+    # deepest boundary below it (128), never the deprecated b=0. Segments stay whole
+    # (b=128 is a boundary) and b>0 for an existing prefix is preserved.
+    assert _prefix_boundary(384, {0, 128, 400}) == 128
+
+
+def test_prefix_boundary_no_match():
+    assert _prefix_boundary(0, {0, 64}) == 0
+
+
+class _FakeRadix(BasePrefixCache):
+    def checkpoint(self, req, *, up_to, **kwargs):
+        pass
+
+    def path_device_indices(self, node):
+        return self.slots
+
+    """Returns a fixed real-pos prefix of length `p` and stashes mamba node.
+
+    Records the cow_mamba flag of every match_prefix call in `cow_flags` so the
+    two-phase probe (cow=False) -> COW (cow=True) sequence can be asserted. On a
+    cow_mamba=True call it stashes req.kv.mamba_cow_src_index as a tensor of node
+    mamba slots (native COW behavior); the phase-1 probe leaves it untouched."""
+
+    def __init__(self, p, mamba_node, slots, hb=999):
+        self.p, self.mamba_node, self.slots = p, mamba_node, slots
+        self.hb = hb  # last COW src slot -> int seg0 mamba slot; None forces fallback
+        self.cow_flags = []
+        self.req_to_token_pool = SimpleNamespace(mamba_allocator=object())
+        self.token_to_kv_pool_allocator = SimpleNamespace(device="cpu")
+        self.page_size = 1
+        self.disable = False
+
+    def match_prefix(self, params):
+        self.cow_flags.append(bool(params.cow_mamba))
+        # Native COW (cow_mamba=True) stashes a tensor of node mamba slots;
+        # hb=None leaves it unset -> exercises the defensive pure-PIC fallback.
+        if params.cow_mamba and self.hb is not None:
+            params.req.kv.mamba_cow_src_index = torch.tensor(
+                [self.hb], dtype=torch.int64
+            )
+        return MatchResult(int(self.slots.numel()), "radixnode", "radixnode", "radixnode")
+
+    def reset(self):
+        pass
+
+    def cache_unfinished_req(self, req, **kw):
+        pass
+
+    def evict(self, params):
+        pass
+
+    def inc_lock_ref(self, node):
+        from sglang.srt.mem_cache.base_prefix_cache import IncLockRefResult
+
+        return IncLockRefResult()
+
+    inc_host_lock_ref = inc_lock_ref
+
+    def dec_lock_ref(self, node, params=None):
+        pass
+
+    dec_host_lock_ref = dec_lock_ref
+
+
+class _FakePic(BasePrefixCache):
+    def checkpoint(self, req, *, up_to, **kwargs):
+        pass
+
+    mamba_allocator = object()
+
+    """Matches extend segments; seg (5,8) is a hit."""
+
+    def __init__(self):
+        self.last_match = None  # records the most recent MatchResult
+        self.req_to_token_pool = SimpleNamespace(mamba_allocator=object())
+        self.token_to_kv_pool_allocator = SimpleNamespace(device="cpu")
+        self.page_size = 1
+        self.disable = False
+
+    def match_prefix(self, params):
+        segs = params.req.pic_segments
+        per = []
+        for (s, e) in segs:
+            if (s, e) == (5, 8):
+                per.append(SegmentEntry(seg_hash=b"h58",
+                    token_ids=torch.tensor([0, 0, 0]),
+                    full_kv_slots=torch.tensor([50, 51, 52]), mamba_state_slot=7))
+            else:
+                per.append(None)
+        dev = (torch.tensor([50, 51, 52]) if any(p for p in per)
+               else torch.empty(0, dtype=torch.int64))
+        params.req._pic_prefix_indices = dev
+        res = MatchResult(int(dev.numel()), None, None, None, pic_segment_entries=per)
+        self.last_match = res
+        return res
+
+    def reset(self):
+        pass
+
+    def cache_unfinished_req(self, req, **kw):
+        pass
+
+    def evict(self, params):
+        pass
+
+    def inc_lock_ref(self, node):
+        pass
+
+    def dec_lock_ref(self, node, params=None):
+        pass
+
+
+def _req(segs, extra_key=None, has_override=False):
+    return _Req(
+        pic_segments=list(segs), origin_input_ids=list(range(12)),
+        extra_key=extra_key,
+        mamba_cow_src_index=None,
+        positional_embed_overrides=(object() if has_override else None),
+    )
+
+
+def test_match_prefix_aligned_prepends_synthetic_seg0():
+    # frontend segs: [0,3),[3,5) inside prefix b=5; [5,8) hit; [8,12) query.
+    radix = _FakeRadix(p=5, mamba_node=5, slots=torch.arange(5))
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 3), (3, 5), (5, 8), (8, 12)])
+    res = comp.match_prefix(MatchPrefixParams(key=None, cow_mamba=True, req=req))
+    # pic_segments rebased: seg0=[0,5) + extend [5,8),[8,12).
+    assert req.pic_segments == [(0, 5), (5, 8), (8, 12)]
+    entries = res.pic_segment_entries
+    # seg0 mamba = radix's OWN COW slot h(b) (spec §230-231: no PIC coupling).
+    # _FakeRadix stashes hb=999 as mamba_cow_src_index[-1].
+    assert entries[0] is not None and entries[0].mamba_state_slot == 999
+    assert entries[0].full_kv_slots.tolist() == [0, 1, 2, 3, 4]
+    assert entries[1] is not None and entries[2] is None
+    # device_indices = radix prefix ++ PIC hit slots.
+    assert req._pic_prefix_indices.tolist() == [0, 1, 2, 3, 4, 50, 51, 52]
+
+
+@pytest.mark.parametrize("next_prefix", [5, 3, 0])
+def test_repeated_match_preserves_original_segments(next_prefix):
+    from nebula.integrations.sglang.transfer.scatter_xfer import pic_combine_cached_tokens
+
+    original = [(0, 3), (3, 5), (5, 8), (8, 12)]
+    radix = _FakeRadix(p=5, mamba_node=5, slots=torch.arange(5))
+    pic = _FakePic()
+    pic.mamba_allocator = None
+    comp = UniCache(radix=radix, pic=pic)
+    req = _req(original)
+    req.pic_segment_cacheable = [True, True, True, False]
+    req.is_pic_combine = True
+    req.pic_combine = [{"room": 1, "seg_index": i} for i in range(3)]
+    params = MatchPrefixParams(key=None, req=req)
+    comp.match_prefix(params)
+    radix.slots = torch.arange(next_prefix)
+    comp.match_prefix(params)
+    assert req.pic_prebase_segments == original
+    expected = ([(0, next_prefix)] + [s for s in original if s[0] >= next_prefix]
+                if next_prefix else original)
+    assert req.pic_segments == expected
+    assert req.pic_segment_cacheable == [True] * (len(expected) - 1) + [False]
+    assert bool(req.uni_used_radix) == bool(next_prefix)
+    sched = SimpleNamespace(_pic_scatter_seg_recomputed={(1, i): False for i in range(3)})
+    assert pic_combine_cached_tokens(sched, req) == 8
+
+
+def test_match_prefix_no_int_mamba_slot_falls_back_to_pure_pic():
+    # Defensive fallback: b>0 triggers the phase-2 COW re-match, but native COW
+    # produces no src (hb=None -> req.kv.mamba_cow_src_index stays None) -> cannot
+    # build seg0, fall back to pure PIC. pic_segments untouched.
+    radix = _FakeRadix(p=5, mamba_node=5, slots=torch.arange(5), hb=None)
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 3), (3, 5), (5, 8), (8, 12)])
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert radix.cow_flags == [False, True]                       # probe + COW
+    assert req.pic_segments == [(0, 3), (3, 5), (5, 8), (8, 12)]  # no rebase
+    assert len(res.pic_segment_entries) == 4                       # no synthetic seg0
+
+
+def test_match_prefix_misaligned_is_pure_pic():
+    radix = _FakeRadix(p=5, mamba_node=6, slots=torch.arange(5))  # 6 not boundary
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 3), (3, 6), (6, 8), (8, 12)])
+    res = comp.match_prefix(MatchPrefixParams(key=None, cow_mamba=True, req=req))
+    assert req.pic_segments == [(0, 3), (3, 6), (6, 8), (8, 12)]  # untouched
+    assert len(res.pic_segment_entries) == 4                      # no synthetic seg0
+
+
+def test_match_prefix_override_disables_pic_and_radix():
+    radix = _FakeRadix(p=5, mamba_node=5, slots=torch.arange(5))
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 5), (5, 8), (8, 12)], has_override=True)
+    res = comp.match_prefix(MatchPrefixParams(key=None, cow_mamba=True, req=req))
+    # override -> no PIC hit, no radix prefix (spec §7 guard).
+    assert all(e is None for e in (res.pic_segment_entries or []))
+    assert res.device_prefix_len == 0
+
+
+def test_match_prefix_extra_key_disables_pic_and_radix():
+    # extra_key mismatch guard (controller ruling #1): PIC ignores extra_key, so
+    # a set extra_key must force miss or same-tokens/diff-extra_key would hit.
+    radix = _FakeRadix(p=5, mamba_node=5, slots=torch.arange(5))
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 5), (5, 8), (8, 12)], extra_key="tenant-A")
+    res = comp.match_prefix(MatchPrefixParams(key=None, cow_mamba=True, req=req))
+    assert all(e is None for e in (res.pic_segment_entries or []))
+    assert res.device_prefix_len == 0
+
+
+# --- Task 1: two-phase COW match + int h(b) seg0 ---
+
+
+def test_b0_stays_pure_pic_no_cow():
+    # b==0 (§11 zero-regression): only the phase-1 probe (cow_mamba=False) runs,
+    # NEVER a second COW match, and no COW artifacts land on req. Result is the
+    # pure-PIC result byte-for-byte.
+    radix = _FakeRadix(p=5, mamba_node=0, slots=torch.arange(5))  # node 0 -> b==0
+    pic = _FakePic()
+    comp = UniCache(radix=radix, pic=pic)
+    req = _req([(0, 10), (10, 20)])
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert radix.cow_flags == [False]                 # phase-1 only, never re-matched
+    assert getattr(req, "mamba_cow_src_index", None) is None
+    assert getattr(req, "uni_used_radix", False) is False
+    assert res.pic_segment_entries == pic.last_match.pic_segment_entries
+
+
+def test_b_gt_0_rematches_with_cow_and_builds_int_seg0():
+    # b>0: phase-1 probe (cow=False) computes b with zero COW side effects, then
+    # a phase-2 COW re-match (cow=True) allocs the dst + stashes the src tensor.
+    # seg0.mamba_state_slot = radix's OWN COW slot h(b) (spec §230-231: radix
+    # owns its own mamba; under no_buffer this slot is populated). _FakeRadix
+    # stashes hb=999.
+    radix = _FakeRadix(p=10, mamba_node=10, slots=torch.arange(10))
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 10), (10, 20)])
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert radix.cow_flags == [False, True]           # phase-1 probe, phase-2 COW
+    assert req.uni_used_radix is True
+    seg0 = res.pic_segment_entries[0]
+    assert seg0.seg_hash == b"__radix_prefix_seg0__"
+    assert seg0.mamba_state_slot == 999               # radix COW -> int slot
+
+
+# --- finish routes by worker role (request-level -> radix, snapshot -> PIC) ---
+
+
+@pytest.mark.parametrize(("role", "checkpoint", "adopts"), [
+    ({}, True, True),
+    ({"pic_scatter_single_seg": True}, True, False),
+    ({"is_pic_combine": True}, True, True),
+    ({"pic_combine": [{}], "is_pic_combine": False}, True, False),
+    ({}, False, False),
+])
+def test_native_release_routes_by_worker_role(role, checkpoint, adopts):
+    from sglang.srt.managers.schedule_batch import ReqKvInfo
+    from sglang.srt.mem_cache.common import release_kv_cache
+    from sglang.test.test_utils import published_topology
+
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")
+    comp = UniCache(radix=radix, pic=pic)
+    req = _Req(
+        pic_segments=[(0, 5)], origin_input_ids=list(range(5)),
+        kv=ReqKvInfo(req_pool_idx=0, kv_committed_len=5, kv_allocated_len=5),
+        finished=lambda: True, refresh_fill_ids=lambda: None, lock=None,
+        skip_radix_cache_insert=False, **role,
+    )
+    with published_topology(device="cpu"):
+        release_kv_cache(req, comp, checkpoint=checkpoint)
+    assert req.kv.is_kv_released
+    assert pic.calls == (["unfinished"] if checkpoint else []) + [
+        "free", "settle" if adopts else "release",
+    ]
+    assert radix.calls == (["finish", "release"] if adopts else [])
+
+
+# --- b==0 match linkage exposure by role ---
+
+
+def test_uni_b0_scatter_worker_no_radix_linkage():
+    # scatter WORKER b==0: pure PIC, NO radix node linkage exposed (finish stays
+    # PIC-only). Exposing linkage would inc_lock_ref a radix node with no matching
+    # dec at the pure-PIC finish -> lock leak.
+    radix = _FakeRadix(p=5, mamba_node=0, slots=torch.arange(5))  # b==0
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 10), (10, 20)])
+    req.pic_scatter_single_seg = True  # scatter worker leg
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert res.last_device_node is None                 # pure PIC linkage, no radix
+    assert req.pic_segments == [(0, 10), (10, 20)]
+
+
+def test_uni_b0_combine_exposes_radix_linkage_and_routes_to_radix():
+    # combine b==0: non-scatter now -> radix node linkage exposed so finish's
+    # radix checkpoint can insert the request-level seq (next turn fires b>0).
+    radix = _FakeRadix(p=5, mamba_node=0, slots=torch.arange(5))  # b==0
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 10), (10, 20)])
+    req.is_pic_combine = True
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert res.last_device_node == "radixnode"          # radix linkage exposed
+    assert req.pic_segments == [(0, 10), (10, 20)]
+
+
+def test_uni_b0_decode_combine_carrier_no_radix_linkage():
+    # decode carrier b==0: pure PIC, no radix linkage (same lock-leak avoidance as
+    # scatter worker).
+    radix = _FakeRadix(p=5, mamba_node=0, slots=torch.arange(5))  # b==0
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 10), (10, 20)])
+    req.pic_combine = object()
+    req.is_pic_combine = False
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert res.last_device_node is None
+    assert req.pic_segments == [(0, 10), (10, 20)]
+
+
+def test_uni_b0_nonscatter_exposes_radix_linkage_and_routes_to_radix():
+    # Default (non-scatter) b==0: extend ran pure PIC (pic_segments untouched, no
+    # prefix reuse) but radix node linkage is exposed so the finish path's
+    # radix checkpoint can insert the request-level seq -> next turn fires b>0.
+    radix = _FakeRadix(p=5, mamba_node=0, slots=torch.arange(5))  # b==0
+    comp = UniCache(radix=radix, pic=_FakePic())
+    req = _req([(0, 10), (10, 20)])
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert res.last_device_node == "radixnode"          # radix linkage exposed
+    assert res.best_match_node == "radixnode"
+    assert getattr(req, "uni_used_radix", False) is False  # no prefix reuse at b==0
+    assert req.pic_segments == [(0, 10), (10, 20)]      # extend untouched
+
+
+
+def test_settle_radix_adopt_balances_lockref_and_inflight():
+    # Flag-ON finish bookkeeping: radix adopts real-pos private/decode; PIC must
+    # undo its OWN cache_unfinished_req side effects (transition lock_ref++ +
+    # residual inflight) and free the query's PIC-exclusive mamba snapshot, WITHOUT
+    # freeing any radix-owned slot and leaving cacheable snapshot entries alive.
+    from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
+
+    pic = PICache.__new__(PICache)  # bypass pool wiring; settle needs only these
+    pic.policy = SimpleNamespace(compose="transition", rope=False)
+    # state at finish entry == state AFTER cache_unfinished_req: alloc added
+    # priv(20+20+10=50)+pub(20+20=40)=90 tok, 3 mamba; unfinished handed the two
+    # cacheable public(40)+mamba(2) to lock_ref -> residual 50 tok / 1 mamba.
+    pic._inflight_full_tokens = 50
+    pic._inflight_mamba_slots = 1
+    pic._inflight_full_tokens += 8  # + a hit seg's private (radix adopts; step 4)
+    freed = []
+    pic.mamba_allocator = SimpleNamespace(free=lambda t: freed.append(int(t[0])))
+
+    e1 = SegmentEntry(seg_hash=b"a", token_ids=torch.tensor([1]),
+                      full_kv_slots=torch.arange(20), mamba_state_slot=10)
+    e2 = SegmentEntry(seg_hash=b"b", token_ids=torch.tensor([2]),
+                      full_kv_slots=torch.arange(20), mamba_state_slot=11)
+    e1.lock_ref = 1  # cache_unfinished_req transition protect
+    e2.lock_ref = 1
+    req = _Req(
+        pic_segments=[(0, 20), (20, 40), (40, 50)],
+        pic_segment_cacheable=[True, True, False],  # last = query
+        pic_segment_entries={b"a": e1, b"b": e2},
+        # the two cacheable segs were registered (handed off) in cache_unfinished_req.
+        pic_settled_miss_segments={(0, 20), (20, 40)},
+        pic_miss_segment_slots={
+            (0, 20): (torch.arange(20), torch.arange(20), 10),
+            (20, 40): (torch.arange(20), torch.arange(20), 11),
+            (40, 50): (torch.arange(10), None, 12),  # query: priv+mamba, no public
+        },
+        # a hit segment: real-pos private (8) adopted by radix -> inflight removed.
+        pic_owned_hit_slots={(50, 58): torch.arange(8)},
+        pic_entry_locks={b"a": (e1, 1), b"b": (e2, 1)},
+        pic_inflight_tokens=58, pic_inflight_mamba=1,
+    )
+    pic._settle_radix_adopt(req)
+
+    assert e1.lock_ref == 0 and e2.lock_ref == 0        # no leaked lock_ref
+    assert pic._inflight_full_tokens == 0               # inflight balanced
+    assert pic._inflight_mamba_slots == 0
+    assert freed == [12]                                # only query mamba freed
+    # public slots NOT freed (shared entry still hittable): full_kv_slots intact.
+    assert e1.full_kv_slots.numel() == 20 and e2.full_kv_slots.numel() == 20
+    # NOTE: two attempted fixes for the priv/hit_private leak were tried here
+    # (2026-09-15) and both reverted: (1) a naive "beyond cache_protected_len"
+    # position check -- unsafe because insert()'s _add_new_node can adopt the
+    # exact same tensor into a live radix leaf; (2) a "free iff not currently
+    # live" check (_free_if_not_live, all_values_flatten-based) -- unsafe
+    # because insert()'s OWN dup_start:consumed_from slice can already have
+    # freed the exact same slots moments earlier in the same call chain, so a
+    # post-hoc liveness check can't tell that apart from "never freed" and
+    # double-frees it (confirmed via a negative pool-usage crash, faster than
+    # the original leak). See Task #20 / PICache._settle_radix_adopt for the
+    # full writeup; the real fix must live inside insert()'s own accounting.
+
+
+def test_settle_radix_adopt_addition_removes_all_inflight():
+    # Addition: cache_unfinished_req did NO lock_ref++/inflight handoff, so settle
+    # removes ALL of this req's inflight (priv+pub) + frees the query mamba.
+    from nebula.integrations.sglang.cache.picache import PICache
+
+    pic = PICache.__new__(PICache)
+    pic.policy = SimpleNamespace(compose="addition", rope=False)
+    pic._inflight_full_tokens = 90   # priv 50 + pub 40, nothing removed yet
+    pic._inflight_mamba_slots = 3
+    freed = []
+    pic.mamba_allocator = SimpleNamespace(free=lambda t: freed.append(int(t[0])))
+    req = _Req(
+        pic_segments=[(0, 20), (20, 40), (40, 50)],
+        pic_segment_cacheable=[True, True, False],
+        pic_segment_entries={}, pic_entry_locks={}, pic_owned_hit_slots={},
+        pic_inflight_tokens=90, pic_inflight_mamba=3,
+        pic_miss_segment_slots={
+            (0, 20): (torch.arange(20), torch.arange(20), 10),
+            (20, 40): (torch.arange(20), torch.arange(20), 11),
+            (40, 50): (torch.arange(10), None, 12),
+        },
+    )
+    pic._settle_radix_adopt(req)
+    assert pic._inflight_full_tokens == 0 and pic._inflight_mamba_slots == 0
+    assert freed == [12]
+
+
+def test_settle_radix_adopt_fully_hit_no_miss_releases_hit_lock_and_inflight():
+    # Finding #1: a fully-hit non-scatter req has pic_miss_segment_slots == {} but
+    # still holds a hit entry lock (+1 at match) and total_hit inflight. steps 1 & 4
+    # must run even with no miss segs, else the lock_ref + inflight leak forever.
+    from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
+
+    pic = PICache.__new__(PICache)
+    pic.policy = SimpleNamespace(compose="transition", rope=False)
+    pic._inflight_full_tokens = 8   # only the hit seg's private
+    pic._inflight_mamba_slots = 0
+    e = SegmentEntry(seg_hash=b"h", token_ids=torch.tensor([1]),
+                     full_kv_slots=torch.arange(8), mamba_state_slot=5)
+    e.lock_ref = 1  # +1 from inc_lock_ref at match
+    req = _Req(
+        pic_segments=[(0, 8)],
+        pic_segment_entries={b"h": e},          # dec_lock_ref iterates this
+        pic_miss_segment_slots={},              # fully hit: no miss
+        pic_owned_hit_slots={(0, 8): torch.arange(8)},
+        pic_entry_locks={b"h": (e, 1)},
+        pic_inflight_tokens=8, pic_inflight_mamba=0,
+    )
+    pic._settle_radix_adopt(req)
+    assert e.lock_ref == 0                       # step 1 ran despite empty miss_slots
+    assert pic._inflight_full_tokens == 0        # step 4 removed hit inflight
+
+
+# --- Task 1 (evict-policy): PIC LRU clock unified to shared logical counter ---
+
+
+def test_pic_last_access_uses_shared_logical_counter():
+    # PIC entry stamps must come from the same counter radix uses, so the two
+    # indices are comparable for global-LRU. A fresh hit must produce a strictly
+    # larger stamp than a radix access taken just before it (and NOT a ~1e9
+    # wall-clock second).
+    from sglang.srt.mem_cache.unified_cache.components import (
+        get_and_increase_time_counter,
+    )
+    from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
+
+    pic = PICache.__new__(PICache)  # bypass pool wiring; host backup is dormant
+    pic._hicache_controller = None
+    tok = torch.tensor([1, 2, 3])
+    entry = SegmentEntry(seg_hash=b"seg-clock", token_ids=tok,
+                         full_kv_slots=torch.arange(3), mamba_state_slot=0)
+    pic._entries = {b"seg-clock": entry}
+    before = get_and_increase_time_counter()
+    hit = pic._match_segment(b"seg-clock", tok)
+    after = get_and_increase_time_counter()
+    assert before < hit.last_access_time < after
+
+
+# --- Task 5: evict fan-out + size/lock_ref merge ---
+
+
+def test_size_accounting_sums_both():
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")  # 5 / 3
+    comp = UniCache(radix=radix, pic=pic)
+    assert comp.evictable_size() == 8
+
+
+def test_size_and_observability_surface_sums_both():
+    # FIX 1: the full BasePrefixCache size/observability surface must delegate
+    # to BOTH sub-caches (missing methods crashed the first idle transition).
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")  # 5 / 3
+    comp = UniCache(radix=radix, pic=pic)
+    assert comp.evictable_size() == 8
+    assert comp.protected_size() == 8
+    assert comp.full_evictable_size() == 8
+    assert comp.full_protected_size() == 8
+    assert comp.mamba_evictable_size() == 8
+    assert comp.mamba_protected_size() == 8
+    assert comp.total_size() == 8
+    comp.pretty_print()  # must not crash; both sub-caches print (OOM path)
+    assert "pretty" in radix.calls and "pretty" in pic.calls
+
+
+def test_evict_fans_out_to_both():
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")
+    comp = UniCache(radix=radix, pic=pic)
+    comp._evict_policy = "prefix_first"
+    comp.evict(EvictParams(num_tokens=4))
+    assert "evict" in radix.calls and "evict" in pic.calls
+
+
+class _FakeEvictCache(BasePrefixCache):
+    def checkpoint(self, req, *, up_to, **kwargs):
+        pass
+
+    """Sub-cache double: entries carry last_access; evict() sheds coldest-first up
+    to the requested token budget and records the shed entry names."""
+
+    def __init__(self, entries):
+        # entries: list of (name, last_access, tokens)
+        self.entries = list(entries)
+        self.evicted = []
+        self.req_to_token_pool = SimpleNamespace(mamba_allocator=object())
+        self.token_to_kv_pool_allocator = SimpleNamespace(device="cpu")
+        self.page_size = 1
+        self.disable = False
+
+    def evict_local(self, params):
+        return self.evict(params)
+
+    def evict_host_budget(self, params):
+        return self.evict_host(params)
+
+    def evict(self, params):
+        from sglang.srt.mem_cache.base_prefix_cache import EvictResult
+
+        freed = 0
+        for e in sorted(self.entries, key=lambda x: x[1]):  # coldest (oldest) first
+            if freed >= params.num_tokens:
+                break
+            self.entries.remove(e)
+            self.evicted.append(e[0])
+            freed += e[2]
+        return EvictResult(num_tokens_evicted=freed)
+
+    def reset(self):
+        pass
+
+    def match_prefix(self, params):
+        from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+
+        return MatchResult(torch.empty(0, dtype=torch.int64), None, None, None)
+
+    def cache_unfinished_req(self, req, **kw):
+        pass
+
+    def inc_lock_ref(self, node):
+        pass
+
+    def dec_lock_ref(self, node, params=None):
+        pass
+
+    def peek_oldest_evictable(self, params):
+        # read-only: oldest (min last_access) remaining entry, or None if empty.
+        return min((e[1] for e in self.entries), default=None)
+
+
+def test_evict_sheds_cold_radix_before_hot_pic():
+    # BUG1: the old full-budget fan-out handed BOTH sub-caches the SAME budget, so
+    # PIC always shed a full budget even when radix already freed enough -> it
+    # evicted the hot prime-registered scatter segment and single-turn hit
+    # collapsed 0.995->0.62. radix-first + PIC-for-remainder sheds the COLD combine
+    # radix entry and LEAVES the hot PIC entry resident.
+    radix = _FakeEvictCache([("cold_radix", 1.0, 10)])
+    pic = _FakeEvictCache([("hot_pic", 100.0, 10)])
+    comp = UniCache(radix=radix, pic=pic)
+    comp._evict_policy = "prefix_first"
+    comp.evict(EvictParams(num_tokens=10))
+    assert radix.evicted == ["cold_radix"]           # cold radix shed
+    assert pic.evicted == []                          # hot PIC entry retained
+    assert [e[0] for e in pic.entries] == ["hot_pic"]
+
+
+def test_evict_spills_remainder_to_pic_when_radix_short():
+    # radix cannot cover the budget -> PIC evicts ONLY the un-freed remainder
+    # (not the full budget): radix frees 10, remainder 5 comes from PIC.
+    radix = _FakeEvictCache([("r", 1.0, 10)])
+    pic = _FakeEvictCache([("p_cold", 2.0, 5), ("p_hot", 100.0, 5)])
+    comp = UniCache(radix=radix, pic=pic)
+    comp._evict_policy = "prefix_first"
+    res = comp.evict(EvictParams(num_tokens=15))
+    assert radix.evicted == ["r"]
+    assert pic.evicted == ["p_cold"]                 # only remainder, hot kept
+    assert res.num_tokens_evicted == 15
+
+
+
+def test_lock_ref_routes_req_to_pic_and_node_to_radix():
+    # FIX 2: scheduler passes the req; radix wants req.last_node, PIC wants req.
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")
+    comp = UniCache(radix=radix, pic=pic)
+    sentinel_node = object()
+    req = _Req(last_node=sentinel_node)
+    comp.inc_lock_ref(req)
+    comp.dec_lock_ref(req)
+    assert radix.calls == ["inc", "dec"] and pic.calls == ["inc", "dec"]
+    assert radix.lock_nodes == [sentinel_node, sentinel_node]  # radix gets node
+    assert pic.lock_nodes == [req, req]                         # PIC gets req
+
+
+def test_lock_ref_gate_config_last_node_none_skips_radix():
+    # §11 gate config b==0 -> req.last_node is None -> radix idle, PIC-only lock.
+    radix, pic = _RecordingCache("radix"), _RecordingCache("pic")
+    comp = UniCache(radix=radix, pic=pic)
+    req = _Req(last_node=None)
+    comp.inc_lock_ref(req)
+    comp.dec_lock_ref(req)
+    assert radix.calls == [] and pic.calls == ["inc", "dec"]
+    assert pic.lock_nodes == [req, req]
+
+
+# --- Task 2: PICache.peek_oldest_evictable -----------------------------------
+
+def _make_empty_picache():
+    from nebula.integrations.sglang.cache.picache import PICache
+    pic = PICache.__new__(PICache)  # bypass pool wiring; peek reads only _entries
+    pic._entries = {}
+    return pic
+
+
+def _insert_one_segment(pic, seg_hash):
+    from nebula.integrations.sglang.cache.picache import SegmentEntry
+    e = SegmentEntry(seg_hash=seg_hash, token_ids=torch.tensor([1]),
+                     full_kv_slots=torch.arange(1), mamba_state_slot=0)
+    pic._entries[seg_hash] = e
+    return e
+
+
+def test_picache_peek_oldest_evictable_returns_min_unlocked():
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+    pic = _make_empty_picache()
+    e1 = _insert_one_segment(pic, seg_hash=b"old")
+    e2 = _insert_one_segment(pic, seg_hash=b"new")
+    e1.last_access_time = 10.0
+    e2.last_access_time = 20.0
+    assert pic.peek_oldest_evictable(EvictParams(num_tokens=1)) == 10.0
+    e1.lock_ref = 1  # locked -> excluded
+    assert pic.peek_oldest_evictable(EvictParams(num_tokens=1)) == 20.0
+    e2.lock_ref = 1
+    assert pic.peek_oldest_evictable(EvictParams(num_tokens=1)) is None
+
+
+def test_picache_peek_empty_returns_none():
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+    pic = _make_empty_picache()
+    assert pic.peek_oldest_evictable(EvictParams(num_tokens=1)) is None
+
+
+# --- Task 3: UniCache.evict policy dispatch ----------------------------------
+
+
+def _make_unicache_over_shared_pool():
+    # Two evict-capable doubles wired into a UniCache; the peek/evict age math is
+    # what the policy dispatch consumes. Empty until _seed_two_indices_with_ages.
+    return UniCache(radix=_FakeEvictCache([]), pic=_FakeEvictCache([]))
+
+
+def _seed_two_indices_with_ages(uni):
+    """Put one evictable radix entry (age 30) and one evictable PIC entry
+    (age 10) into `uni`, both unlocked. Ages are what matter."""
+    uni.radix.entries.append(("radix_e", 30.0, 1))
+    uni.pic.entries.append(("pic_e", 10.0, 1))
+
+
+def test_global_lru_evicts_globally_oldest_first():
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+    uni = _make_unicache_over_shared_pool()
+    _seed_two_indices_with_ages(uni)      # pic age 10, radix age 30
+    uni._evict_policy = "global_lru"
+    uni._evict_chunk = 1
+    # Budget enough for exactly one unit: the PIC entry (age 10) must go first,
+    # the radix entry (age 30) must survive.
+    res = uni.evict(EvictParams(num_tokens=1))
+    assert res.num_tokens_evicted > 0
+    assert uni.pic.peek_oldest_evictable(EvictParams(num_tokens=1)) is None  # pic gone
+    assert uni.radix.peek_oldest_evictable(EvictParams(num_tokens=1)) == 30.0  # radix kept
+
+
+def test_prefix_first_evicts_radix_first():
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+    uni = _make_unicache_over_shared_pool()
+    _seed_two_indices_with_ages(uni)      # pic age 10, radix age 30
+    uni._evict_policy = "prefix_first"
+    uni.evict(EvictParams(num_tokens=1))
+    # radix-first: the radix entry goes even though it is NEWER than the pic entry
+    assert uni.radix.peek_oldest_evictable(EvictParams(num_tokens=1)) is None
+    assert uni.pic.peek_oldest_evictable(EvictParams(num_tokens=1)) == 10.0
+
+
+def test_pic_first_evicts_pic_first():
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+    uni = _make_unicache_over_shared_pool()
+    _seed_two_indices_with_ages(uni)
+    uni._evict_policy = "pic_first"
+    uni.evict(EvictParams(num_tokens=1))
+    assert uni.pic.peek_oldest_evictable(EvictParams(num_tokens=1)) is None
+    assert uni.radix.peek_oldest_evictable(EvictParams(num_tokens=1)) == 30.0
+
+
+def test_dynamic_cache_endpoints_reuse_ordered_eviction_with_common_backup_filters():
+    from dataclasses import astuple
+    from itertools import product
+
+    from sglang.srt.mem_cache.base_prefix_cache import EvictResult
+
+    def run(policy, p, host, preference, pc_backed, empty_pc, budget):
+        uni = _make_unicache_over_shared_pool()
+        uni._evict_policy, uni._dynamic_cache_p = policy, p
+        uni._backed_evict_first = uni._host_device_evict_first = preference
+        calls = []
+
+        def unexpected(*args):
+            raise AssertionError(
+                "dynamic-cache endpoint must not scan occupancy or candidates"
+            )
+
+        uni._dynamic_cache_sizes = unexpected
+        for tag, cache, backed in (
+            ("pc", uni.radix, pc_backed),
+            ("pic", uni.pic, not pc_backed),
+        ):
+            cache.remaining = [0, 0, 0] if tag == "pc" and empty_pc else [8, 8, 4]
+
+            def evict(params, cache=cache, tag=tag, backed=backed):
+                eligible = backed or not (
+                    params.host_backed_only or params.device_backed_only
+                )
+                freed = [
+                    min(max(n, 0), available) if eligible else 0
+                    for n, available in zip(astuple(params)[:3], cache.remaining)
+                ]
+                cache.remaining = [n - f for n, f in zip(cache.remaining, freed)]
+                calls.append((tag, astuple(params), tuple(freed)))
+                return EvictResult(*freed)
+
+            cache.evict = cache.evict_host = evict
+            cache.peek_oldest_evictable = cache.peek_oldest_evictable_host = unexpected
+        result = (uni.evict_host if host else uni.evict)(budget)
+        return result, calls
+
+    budgets = [EvictParams(mamba_num=4), EvictParams(10, 3, 6)]
+    for p, host, preference, pc_backed, empty_pc, budget in product(
+        (0.0, 1.0), (False, True), (False, True), (False, True), (False, True), budgets
+    ):
+        args = (p, host, preference, pc_backed, empty_pc, budget)
+        expected = run("prefix_first" if p == 0 else "pic_first", *args)
+        assert run("dynamic-cache", *args) == expected
+
+
+def test_dynamic_cache_host_backup_pass_uses_host_occupancy():
+    uni = _make_unicache_over_shared_pool()
+    _seed_two_indices_with_ages(uni)
+    uni._evict_policy, uni._dynamic_cache_p = "dynamic-cache", 0.5
+    uni._host_device_evict_first = True
+    tiers = []
+    uni._dynamic_cache_sizes = lambda host: tiers.append(host) or [[1, 0, 0], [1, 0, 0]]
+    for cache in (uni.radix, uni.pic):
+        cache.evict_host = cache.evict
+        cache.peek_oldest_evictable_host = cache.peek_oldest_evictable
+    uni.evict_host(EvictParams(num_tokens=1))
+    assert tiers and all(tiers)
+
+
+def test_dynamic_cache_partition_validation_and_soft_eviction():
+    uni = _make_unicache_over_shared_pool()
+    uni._evict_policy = "dynamic-cache"
+    _seed_two_indices_with_ages(uni)
+    # The shared native loop must prefer the over-share class, even when the
+    # other class is older. Common backup eligibility applies before this choice;
+    # a locked/empty class still falls back.
+    uni._dynamic_cache_sizes = lambda host: [[1, 0, 0], [1, 0, 0]]
+    assert uni.set_cache_partition(0.25, 10)
+    for p, version in [
+        (0.9, 9),
+        (float("nan"), 11),
+        (1.1, 11),
+        (True, 11),
+        (0.5, True),
+        (10**1000, 11),
+    ]:
+        assert not uni.set_cache_partition(p, version)
+    assert uni._dynamic_cache_p == 0.25
+    assert uni.set_cache_partition(0.25, 10)  # retransmission is idempotent
+    assert not uni.set_cache_partition(0.75, 10)
+    uni.evict(EvictParams(num_tokens=1))
+    assert uni.radix.evicted == ["radix_e"] and uni.pic.evicted == []
+    uni.evict(EvictParams(num_tokens=1))
+    assert uni.pic.evicted == ["pic_e"]
+
+    uni = _make_unicache_over_shared_pool()
+    uni._evict_policy = "dynamic-cache"
+    _seed_two_indices_with_ages(uni)
+    uni._dynamic_cache_sizes = lambda host: [[1, 0, 0], [1, 0, 0]]
+    assert uni.set_cache_partition(0.75, 1)
+    # Host arbitration uses the same percentage and native host victim methods.
+    uni.radix.evict_host = uni.radix.evict
+    uni.pic.evict_host = uni.pic.evict
+    uni.radix.peek_oldest_evictable_host = uni.radix.peek_oldest_evictable
+    uni.pic.peek_oldest_evictable_host = uni.pic.peek_oldest_evictable
+    uni.evict_host(EvictParams(num_tokens=1))
+    assert uni.pic.evicted == ["pic_e"] and uni.radix.evicted == []
+
+
+def test_dynamic_cache_ownership_counts_backups_and_preserves_native_dimensions():
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType as CT
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedTreeNode
+
+    uni = _make_unicache_over_shared_pool()
+    uni.radix.tree_core = SimpleNamespace(
+        component_evictable_size=lambda ct: {CT.FULL: 4, CT.MAMBA: 1}.get(ct, 0),
+        component_protected_size=lambda ct: {CT.FULL: 8, CT.MAMBA: 2}.get(ct, 0),
+    )
+    root = UnifiedTreeNode((CT.FULL, CT.MAMBA))
+    node = UnifiedTreeNode((CT.FULL, CT.MAMBA))
+    root.children["child"] = node
+    node.parent = root
+    node.component_data[CT.FULL].host_value = torch.arange(12)
+    node.component_data[CT.MAMBA].host_value = torch.tensor([2])
+    uni.radix.root_node = root
+    pic = _make_empty_picache()
+    entry = _insert_one_segment(pic, b"both")
+    entry.host_value = torch.arange(5)
+    entry.mamba_host_value = 3
+    entry.lock_ref = 1  # protected residency still occupies space
+    uni.pic._entries = pic._entries
+    assert uni._dynamic_cache_sizes(False) == [[12, 0, 3], [1, 0, 1]]
+    assert uni._dynamic_cache_sizes(True) == [[12, 0, 1], [5, 0, 1]]
+
+
+def test_dynamic_cache_mamba_share_tracks_actual_release_and_scheduler_updates():
+    from sglang.srt.managers.io_struct import SetInternalStateReq
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.mem_cache.base_prefix_cache import EvictResult
+
+    uni = _make_unicache_over_shared_pool()
+    uni._evict_policy = "dynamic-cache"
+    scheduler = object.__new__(Scheduler)
+    scheduler.tree_cache = uni
+    req = SetInternalStateReq(
+        server_args={"pic_cache_partition": {"p": 0.5, "version": 2}}
+    )
+    assert scheduler.set_internal_state(req).updated
+    req.server_args["pic_cache_partition"]["version"] = 1
+    assert not scheduler.set_internal_state(req).updated
+    calls = []
+
+    def evict(cache, params):
+        calls.append("pc" if cache is uni.radix else "pic")
+        return EvictResult(num_tokens_evicted=4, mamba_num_evicted=1)
+
+    uni._evict_global_lru(
+        EvictParams(num_tokens=1, mamba_num=3),
+        evict,
+        lambda c, p: 0,
+        sizes=[[12, 0, 3], [400, 0, 1]],
+    )
+    assert calls == ["pc", "pc", "pic"]
+
+
+@pytest.mark.parametrize("phase2_depth, source", [(0, None), (3, 999)])
+def test_phase2_unusable_checkpoint_restores_pic_abort_ownership(
+    monkeypatch, phase2_depth, source,
+):
+    # The first probe can hit h(10), while its segment-aligned truncation at
+    # b=8 only has h(3), or no state. Neither state can represent seg0 [0,8).
+    radix = _FakeRadix(p=10, mamba_node=10, slots=torch.arange(10))
+    native_match = radix.match_prefix
+    req = _req([(0, 3), (3, 8), (8, 12)])
+    req.kv.mamba_pool_idx = torch.tensor(77)
+    req.kv.mamba_needs_clear = True
+    req.uni_used_radix = True
+    req.uni_needs_seg0_loadback = True
+
+    def match(params):
+        if not params.cow_mamba:
+            return native_match(params)
+        radix.cow_flags.append(True)
+        if source is not None:
+            params.req.kv.mamba_cow_src_index = torch.tensor([source])
+            params.req.kv.mamba_needs_clear = False
+        return MatchResult(phase2_depth, "shallow", "shallow", "shallow")
+
+    monkeypatch.setattr(radix, "match_prefix", match)
+    pic = _FakePic()
+    comp = UniCache(radix=radix, pic=pic)
+    res = comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert res is pic.last_match
+    assert res.last_device_node is res.best_match_node is res.last_host_node is None
+    assert req.pic_segments == [(0, 3), (3, 8), (8, 12)]
+    assert req.uni_radix_prefix_len == 0
+    assert req.uni_used_radix is False
+    assert req.uni_needs_seg0_loadback is False
+    assert req.kv.mamba_cow_src_index is None
+    assert req.kv.mamba_needs_clear is True
+    assert req.kv.mamba_pool_idx.item() == 77  # Native owns this request slot.
+
+    # Exercise the actual post-allocation protection used by abort release.
+    import nebula.integrations.sglang.cache.allocation as storage
+    from nebula.integrations.sglang.cache.picache import PICache
+    monkeypatch.setattr(storage, "alloc_for_extend", lambda batch: None)
+    pic._active_kv_reqs = {}
+    PICache.alloc_for_extend(pic, SimpleNamespace(reqs=[req], seq_lens_cpu=torch.tensor([12])))
+    assert req.kv.cache_protected_len == 0
+    assert req.kv.kv_allocated_len == 12
+    assert req.kv.kv_committed_len == 12
+
+
+
+def test_prefix_fold_preserves_query_cacheability_in_match_and_forward():
+    from nebula.integrations.sglang.cache.picache import pic_global_segments
+
+    class FlagAwarePic(_FakePic):
+        def match_prefix(self, params):
+            assert params.req.pic_segments == [(5, 8), (8, 12)]
+            assert params.req.pic_segment_cacheable == [True, False]
+            return super().match_prefix(params)
+
+    req = _req([(0, 3), (3, 5), (5, 8), (8, 12)])
+    req.pic_segment_cacheable = [True, True, True, False]
+    comp = UniCache(_FakeRadix(5, 5, torch.arange(5)), FlagAwarePic())
+    comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert req.pic_segments == [(0, 5), (5, 8), (8, 12)]
+    assert req.pic_segment_cacheable == [True, True, False]
+    assert pic_global_segments(req) == {(8, 12)}
+
+
+
+def test_prefix_fold_keeps_none_flags_unchanged():
+    req = _req([(0, 3), (3, 5), (5, 8), (8, 12)])
+    req.pic_segment_cacheable = None
+    comp = UniCache(_FakeRadix(5, 5, torch.arange(5)), _FakePic())
+    comp.match_prefix(MatchPrefixParams(key=None, req=req))
+    assert req.pic_segment_cacheable is None
+
+
+@pytest.mark.parametrize("case", ["stored", "no_value", "failed", "declined", "no_meta", "wrong_end", "duplicate", "not_ready", "scatter"])
+def test_mamba_checkpoint_store_reports_only_committed_home_identity(monkeypatch, case):
+    from nebula.integrations.sglang.cache.radix import UniCacheMambaComponent
+    from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import ComponentType
+
+    native_calls = []
+    monkeypatch.setattr(MambaComponent, "cleanup_after_caching_req", lambda *args, **kwargs: native_calls.append(True))
+    uni = SimpleNamespace(_pc_checkpoint_stores=[], _pic_residency_deltas={})
+    node = SimpleNamespace(component_data={ComponentType.MAMBA: SimpleNamespace(value=object())})
+    component = UniCacheMambaComponent.__new__(UniCacheMambaComponent)
+    component.cache = SimpleNamespace(_uni_cache=uni, tree_core=SimpleNamespace(node_by_id=lambda node_id: node))
+    req = SimpleNamespace(is_pic_combine=True, _pic_cache_feedback_ready=True,
+        pic_load_meta={"cache_feedback": {"prefixes": [[101, 4], [202, 8]]}})
+    params = SimpleNamespace(key=list(range(8)), mamba_value=object())
+    result = SimpleNamespace(last_device_node=3, rotation_tail_declined=False, mamba_exist=False)
+    if case == "no_value":
+        node.component_data[ComponentType.MAMBA].value = None
+    elif case == "failed":
+        result = None
+    elif case == "declined":
+        result.rotation_tail_declined = True
+    elif case == "no_meta":
+        req.pic_load_meta = None
+    elif case == "wrong_end":
+        params.key = list(range(7))
+    elif case == "duplicate":
+        result.mamba_exist = True
+    elif case == "not_ready":
+        req._pic_cache_feedback_ready = False
+    elif case == "scatter":
+        req.is_pic_combine = False
+    component.cleanup_after_caching_req(req, True, result, params)
+    assert native_calls == [True]
+    # Net PIC store/remove coalescing must not cancel this historical PC fact.
+    uni._pic_residency_deltas.clear()
+    if case == "stored":
+        assert [(e.op, e.seg_token_hash) for e in uni._pc_checkpoint_stores] == [("pc_checkpoint_store", 202)]
+    else:
+        assert uni._pc_checkpoint_stores == []
+
+
+def test_request_end_checkpoint_seeds_native_keep_slot(monkeypatch):
+    from nebula.integrations.sglang.cache.radix import UniCacheMambaComponent
+    from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
+
+    copies = []
+    pool = SimpleNamespace(
+        get_mamba_ping_pong_keep_idx=lambda req: 0,
+        mamba_pool=SimpleNamespace(copy_from=lambda src, dst: copies.append((src.tolist(), dst.tolist()))),
+    )
+    component = UniCacheMambaComponent.__new__(UniCacheMambaComponent)
+    component.cache = SimpleNamespace(enable_mamba_extra_buffer=True, req_to_token_pool=pool)
+    req = SimpleNamespace(kv=SimpleNamespace(
+        mamba_pool_idx=torch.tensor(1), mamba_ping_pong_track_buffer=torch.tensor([5, 6]),
+        mamba_last_track_seqlen=0,
+    ))
+    monkeypatch.setattr(MambaComponent, "prepare_for_caching_req",
+        lambda self, req, params, length, finished: req.kv.mamba_last_track_seqlen)
+    assert component.prepare_for_caching_req(req, SimpleNamespace(), 12, True) == 12
+    assert copies == [([1], [5])]
+
+
+@pytest.mark.parametrize('segments,flags,roles,expected,expected_roles', [
+    ([(0,12)],[False],['query'],[(0,5),(5,12)],['system','query']),
+    ([(0,7),(7,9),(9,12)],[False,True,False],['system','chunk','query'],
+     [(0,5),(5,7),(7,9),(9,12)],['system','global','chunk','query']),
+])
+def test_prefix_cache_can_cut_inside_global_without_discarding_its_suffix(segments,flags,roles,expected,expected_roles):
+    req = _req(segments)
+    req.pic_segment_cacheable = flags
+    req.pic_segment_roles = roles
+    comp = UniCache(_FakeRadix(5,5,torch.arange(5)),_FakePic())
+    comp.match_prefix(MatchPrefixParams(key=None,req=req))
+    assert req.uni_radix_prefix_len == 5
+    assert req.pic_segments == expected
+    assert req.pic_segment_roles == expected_roles
+    assert req.pic_prebase_segments == segments
+    assert req.pic_prebase_cacheable == flags
+    assert req.pic_segment_cacheable[1] is False

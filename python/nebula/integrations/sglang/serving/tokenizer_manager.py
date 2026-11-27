@@ -1,0 +1,130 @@
+"""TokenizerManager hooks for PIC tokenization and scheduler IPC handoff."""
+
+import asyncio
+
+from nebula.integrations.sglang.serving.segments import resolve_segment_roles, split_and_tokenize
+
+from nebula.integrations.sglang.serving.messages import (
+    PicControlBatchOut, PicLoadEventOut, PicResidencyDeltaOut, PicScatterEnvelopeOut,
+)
+
+PIC_LOAD_HANDOFF = object()
+
+
+async def dispatch_generate(manager, request, *, dispatch_only=False):
+    combine = request.pic_load_meta is not None and request.pic_combine is not None
+    if combine:
+        request._pic_load_handoff_requested = True
+    if dispatch_only:
+        async for _ in manager.generate_request(request, None, dispatch_only=True):
+            raise RuntimeError("dispatch-only request produced a response")
+        return None
+    stream = manager.generate_request(request, None)
+    if combine and await anext(stream) is not PIC_LOAD_HANDOFF:
+        raise RuntimeError("PIC combine did not reach scheduler handoff")
+    return stream
+
+
+def tokenize_request(obj, input_text, tokenizer):
+    """Populate tag-defined local/global ranges before scheduler admission."""
+    if isinstance(input_text, list):
+        raise NotImplementedError(
+            "PIC v1 does not support batched text input. "
+            "Submit single-prompt requests when pic_enable=True."
+        )
+    input_ids, pic_segments, cacheable = split_and_tokenize(input_text, tokenizer)
+    obj.input_ids = input_ids
+    obj.pic_segments = pic_segments
+    obj.pic_segment_cacheable = cacheable
+    obj.pic_segment_roles = None
+    obj.pic_segment_roles = resolve_segment_roles(obj)
+    return input_ids
+
+
+def validate_pic_load(obj):
+    from sglang.srt.managers.io_struct import GenerateReqInput
+
+    if isinstance(obj, GenerateReqInput) and obj.pic_load_meta is not None:
+        if not obj.is_single:
+            raise ValueError("pic_load_meta does not support batched requests")
+        if obj.session_params is not None:
+            raise ValueError("pic_load_meta does not support session requests")
+
+
+class PicIPCHandoff:
+    @classmethod
+    def for_request(cls, obj, dispatch_only):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        if dispatch_only and (
+            not obj.is_single or not getattr(obj, "pic_scatter_single_seg", False)
+        ):
+            raise ValueError("dispatch_only requires one PIC scatter segment request")
+        load = (
+            isinstance(obj, GenerateReqInput)
+            and obj.pic_load_meta is not None
+            and obj.pic_combine is not None
+            and getattr(obj, "_pic_load_handoff_requested", False)
+        )
+        if not dispatch_only and not load:
+            return None
+        return cls(dispatch_only)
+
+    def __init__(self, dispatch_only):
+        self.dispatch_only = dispatch_only
+        self.admitted = False
+
+    async def send(self, manager, tokenized_obj):
+        send_future = asyncio.ensure_future(manager._send_one_request(tokenized_obj))
+        while not send_future.done():
+            try:
+                await asyncio.shield(send_future)
+            except asyncio.CancelledError:
+                # IPC ownership must resolve even under repeated cancellation.
+                pass
+        send_future.result()
+        self.admitted = True
+
+    def cancelled(self, manager, request_states):
+        if self.dispatch_only and self.admitted:
+            return True
+        manager._release_req_states_on_failure(request_states)
+        return False
+
+    def failed(self, manager, logger, request_states):
+        if self.dispatch_only and self.admitted:
+            # A no-DMA failure after IPC acceptance would race scheduler-owned DMA.
+            logger.exception(
+                "PIC scatter admission failed after scheduler IPC handoff; "
+                "treating the request as admitted"
+            )
+            return True
+        manager._release_req_states_on_failure(request_states)
+        return False
+
+
+class PicTokenizerMixin:
+    _pic_out_cb = None
+
+    def register_pic_out_callback(self, cb):
+        """Set a nonblocking callback invoked synchronously on the receive loop."""
+        self._pic_out_cb = cb
+
+    def _pic_handle_control(self, recv_obj):
+        if not isinstance(recv_obj, (
+            PicControlBatchOut, PicScatterEnvelopeOut, PicResidencyDeltaOut, PicLoadEventOut,
+        )):
+            return False
+        self._pic_out_cb and self._pic_out_cb(recv_obj)
+        return True
+
+
+class PicTokenizerControlMixin:
+    async def pic_scatter_handle(
+        self, obj
+    ):
+        # The peer ACK follows local IPC acceptance, not a scheduler response.
+        from sglang.srt.managers.io_struct import PicScatterHandleOutput
+        self.auto_create_handle_loop()
+        await self._async_dispatch_to_scheduler(obj)
+        return PicScatterHandleOutput(ok=True)

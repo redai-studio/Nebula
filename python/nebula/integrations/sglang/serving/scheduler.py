@@ -1,0 +1,609 @@
+"""Nebula request admission, per-tick progress and TP-safe control delivery.
+
+The engine Scheduler delegates here. Slot ownership and NIXL completion stay
+in scatter_xfer and the cache; all TP collectives retain their tick ordering.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary, ref
+
+from sglang.srt.runtime_context import get_parallel
+
+from nebula.integrations.sglang.diagnostics import pic_perf
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.io_struct import PicScatterHandleReq
+    from sglang.srt.managers.schedule_batch import Req
+
+logger = logging.getLogger(__name__)
+
+
+class NebulaSchedulerMixin:
+    def _pic_init_dummy_ids(self):
+        from nebula.integrations.sglang.cache.picache import PICache
+        from nebula.integrations.sglang.server_args import resolve_dummy_ids
+
+        cache = getattr(self.tree_cache, "pic", self.tree_cache)
+        if isinstance(cache, PICache):
+            cache.dummy_token_ids = resolve_dummy_ids(
+                cache.algorithm.settings, self.server_args, self.tokenizer
+            )
+
+    def maybe_send_cached_prefix_chunk(self, req):
+        if getattr(req, "pic_owned_hit_slots", None):
+            import torch
+            from sglang.srt.environ import envs
+            from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
+            from sglang.srt.mem_cache.unified_memory_pool import UnifiedMHATokenToKVPool
+            from nebula.integrations.sglang.cache.allocation import copy_kv_slots
+
+            cache = getattr(self.tree_cache, "pic", self.tree_cache)
+            settings = cache.algorithm.settings
+            if (not self.enable_overlap
+                    or not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+                    or settings.recompute_positions
+                    or settings.correction_kind not in (None, "range")
+                    or any(start < req.prefix_len for start, _ in req.pic_miss_segments)):
+                return
+            allocator = self.token_to_kv_pool_allocator
+            raw_pool = allocator.get_kvcache()
+            pool = getattr(raw_pool, "full_kv_pool", None)
+            if settings.position_correction:
+                # Restore raw KV before early transfer; HiCache MHA waits for the batch consumer.
+                if ((type(raw_pool) is MHATokenToKVPool and raw_pool.kv_cache_layout == "nhd"
+                         and not raw_pool.is_quantized_kv_cache)
+                        or (type(raw_pool) is MLATokenToKVPool
+                            and raw_pool.layer_transfer_counter is None and not req.host_hit_length
+                            and getattr(self, "_war_barrier_enabled", False))):
+                    req._pic_early_send = super().maybe_send_cached_prefix_chunk
+                    runner = getattr(getattr(self, "tp_worker", None), "model_runner", None)
+                    if (raw_pool.layer_transfer_counter is None and runner is not None
+                            and getattr(self, "_war_barrier_enabled", False)):
+                        from types import SimpleNamespace
+                        from nebula.integrations.sglang.execution.backend import _restore_early_prefix
+
+                        # The existing WAR wait already guards this schedule stream.
+                        # Native index D2H fences these restores before transfer enqueue.
+                        _restore_early_prefix(runner, SimpleNamespace(reqs=[req]), settings)
+                return
+            if not (type(pool) is MHATokenToKVPool or isinstance(pool, UnifiedMHATokenToKVPool)):
+                return
+            static = type(pool) is MHATokenToKVPool
+            if static and (pool.kv_cache_layout != "nhd" or pool.is_quantized_kv_cache):
+                return
+            cached_end = req.early_send_prefix_end if self.enable_staging else None
+            if cached_end is None:
+                cached_end = req.prefix_len - req.host_hit_length
+            if (req.pending_bootstrap or cached_end <= req.start_send_idx
+                    or cached_end % allocator.page_size):
+                return super().maybe_send_cached_prefix_chunk(req)
+            targets, sources = [], []
+            for start, end, key in req.pic_hit_segments:
+                private = req.pic_owned_hit_slots.get((start, end))
+                begin = max(start, req.start_send_idx) - start
+                stop = min(end, cached_end) - start
+                if private is not None and begin < stop:
+                    targets.append(private[begin:stop])
+                    sources.append(req.pic_segment_entries[key].full_kv_slots[begin:stop])
+            if not targets:
+                return super().maybe_send_cached_prefix_chunk(req)
+            with self.forward_stream_ctx:
+                self.forward_stream.wait_stream(self.schedule_stream)
+                copy_kv_slots(allocator, torch.cat(targets), torch.cat(sources))
+                # NIXL's index D2H must share the copy stream before DMA is queued.
+                return super().maybe_send_cached_prefix_chunk(req)
+        return super().maybe_send_cached_prefix_chunk(req)
+
+    def _pic_drain(self):
+        # PIC Scatter: every-tick hook.
+        #  - try_push_pending: worker side — fire any scatter seg whose combine
+        #    dst handle has now arrived (non-blocking).
+        #  - drain_transfers: agree source-pin release and destination publication
+        #    together, so seg i+1 prefill overlaps seg i WRITE.
+        # TP shards agree even when one shard's local queues are empty.
+        from nebula.integrations.sglang.transfer.scatter_xfer import (
+            drain_transfers,
+            try_push_pending,
+        )
+
+        try_push_pending(self)
+        drain_transfers(self)
+
+        # PIC C2 sender-escape: drain scatter handle-envelopes OUT to the main
+        # process (one drain per tick, non-blocking). send_output with recv_obj
+        # unset just does socket.send_pyobj; no-op on non-rank-zero (socket None).
+        out_q = self.__dict__.get("_pic_out_queue", [])
+        self._pic_out_queue = []  # take ownership now (we consume it below)
+        checkpoints = getattr(self.tree_cache, "_pc_checkpoint_stores", None)
+        if checkpoints:
+            out_q.extend(checkpoints)
+            checkpoints.clear()
+        # PIC C3: fold PICache residency deltas onto the same out-queue so one
+        # drain carries both scatter envelopes and store/remove events. The buffer
+        # is a per-seg_token_hash dict (intra-tick store/remove coalesced in
+        # picache._emit_residency); drain its net values and clear.
+        resid = getattr(self.tree_cache, "_pic_residency_deltas", None)
+        if resid:
+            out_q.extend(resid.values())
+            resid.clear()
+
+        # PIC (a) TP-aware scatter delivery: the escape socket exists only on
+        # attn-TP rank 0, so on attn-TP>1 each rank's own scatter envelopes must
+        # be gathered to rank 0, which escapes the union (each handle carries
+        # home_tp_rank; the holder writes each shard back to its matching home
+        # rank). Residency deltas stay per-worker (rank-0 escape, as before).
+        # Every TP rank votes before skipping an empty gather.
+        import torch.distributed as dist
+
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from nebula.integrations.sglang.serving.messages import (
+            PicControlBatchOut, PicScatterEnvelopeOut,
+        )
+        from nebula.integrations.sglang.transfer.scatter_xfer import _attn_tp_gt1
+
+        # Configuration-derived gating keeps every shard on the same collective path.
+        pic_tp_lockstep = (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and _attn_tp_gt1(self)
+        )
+
+        if pic_tp_lockstep:
+            import torch
+
+            # (a) TP-aware scatter delivery: all-gather each rank's scatter
+            # envelopes; rank 0 escapes the union (handles carry home_tp_rank).
+            mine = [it for it in out_q if isinstance(it, PicScatterEnvelopeOut)]
+            rest = [it for it in out_q if not isinstance(it, PicScatterEnvelopeOut)]
+            local_rooms = {
+                entry["req"].bootstrap_room
+                for entry in (self.__dict__.get("_pic_combine_parked") or [])
+                if entry["req"].bootstrap_room is not None
+            }
+            active = torch.tensor([bool(mine or local_rooms)], dtype=torch.int32, device="cpu")
+            dist.all_reduce(active, op=dist.ReduceOp.MAX, group=self.attn_tp_cpu_group)
+            gathered = [([], set())]
+            if active.item():
+                gathered = [None] * dist.get_world_size(self.attn_tp_cpu_group)
+                dist.all_gather_object(gathered, (mine, local_rooms), group=self.attn_tp_cpu_group)
+            rooms = sorted(set.intersection(*(rank_rooms for _, rank_rooms in gathered)))
+            if get_parallel().attn_tp_rank == 0:
+                out_q = rest + [env for rank_envs, _ in gathered for env in rank_envs]
+            else:
+                # scatter envelopes escape only from rank 0 (union above);
+                # non-rank-0 keeps just its residency deltas (a no-op send anyway).
+                out_q = rest
+
+        if out_q:
+            self.ipc_channels.send_to_tokenizer.send_output(
+                PicControlBatchOut(items=out_q)
+            )
+
+        # Room intersection and handle envelopes share the same unconditional TP vote.
+        if pic_tp_lockstep:
+            from nebula.integrations.sglang.transfer.scatter_xfer import _release_combines_lockstep
+
+            _release_combines_lockstep(self, rooms)
+
+        if self._pic_scatter_coalescing_enabled():
+            self.waiting_queue = [
+                req for req in self.waiting_queue if not self._pic_scatter_hit(req)
+            ]
+
+        hit_retire = getattr(self, "_pic_hit_retire", None)
+        if hit_retire:
+            from nebula.integrations.sglang.transfer.scatter_xfer import pic_scatter_retire
+
+            self._pic_hit_retire = []
+            for req, seg_hash in hit_retire:
+                try:
+                    pic_scatter_retire(self, req, seg_hash, recomputed=False)
+                except Exception as e:
+                    logger.warning("pic hit-retire failed rid=%s: %s", req.rid, e)
+
+        if pic_perf.PIC_PERF_ENABLED:
+            pic_perf.drain_forward_events(self)
+
+    def _pic_scatter_coalescing_enabled(self):
+        from nebula.integrations.sglang.transfer.scatter_xfer import _attn_tp_gt1
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+
+        # ponytail: single-rank PD only; broader loops need active-state and
+        # collective-safe cache-hit agreement before enabling this shortcut.
+        return (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and getattr(self.server_args, "pp_size", 1) == 1
+            and getattr(self.server_args, "attn_cp_size", 1) == 1
+            and not _attn_tp_gt1(self)
+        )
+
+    def _pic_scatter_fresh(self, req: Req):
+        # Req starts with empty fill/prefix state. A previous match or admission
+        # can own resources that recomputed=False retirement does not release.
+        return (
+            getattr(req, "pic_scatter_single_seg", False)
+            and not getattr(req, "is_retracted", False)
+            and getattr(req, "to_finish", None) is None
+            and getattr(req, "finished_reason", None) is None
+            and getattr(req.kv, "req_pool_idx", None) is None
+            and getattr(req.kv, "mamba_pool_idx", None) is None
+            and getattr(req, "last_node", None) is None
+            and getattr(req, "last_host_node", None) is None
+            and getattr(req, "best_match_node", None) is None
+            and not req.prefix_len
+            and not getattr(req, "full_untruncated_fill_ids", ())
+            and not getattr(req, "pic_segment_entries", {})
+            and not getattr(req, "pic_hit_segments", ())
+            and not getattr(req, "output_ids", ())
+            and not getattr(req, "inflight_middle_chunks", 0)
+        )
+
+    def _pic_scatter_hit(self, req: Req):
+        if not self._pic_scatter_fresh(req):
+            return False
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+
+        seg_hash = self.tree_cache.segment_key(req, (0, len(req.origin_input_ids)))
+        # Raw lookup deliberately serves host-only entries in place via
+        # scatter_xfer._fire_write; prefix matching would promote them to device.
+        entry = self.tree_cache._entries.get(seg_hash)
+        if entry is None:
+            return False
+        entry.lock_ref += 1  # hit-hold until tick-driven retire
+        entry.last_access_time = get_and_increase_time_counter()
+        self.tree_cache._pic_inc_hit_count(entry)
+        if not hasattr(self, "_pic_hit_retire"):
+            self._pic_hit_retire = []
+        self._pic_hit_retire.append((req, seg_hash))
+        return True
+
+    def handle_pic_scatter_handle(self, recv_req: PicScatterHandleReq) -> None:
+        # A source rank's terminal ACK fences only its matching destination shard.
+        if (
+            recv_req.home_tp_rank is not None
+            and recv_req.home_tp_rank != get_parallel().attn_tp_rank
+        ):
+            return None
+        if recv_req.terminal_error is not None:
+            from nebula.integrations.sglang.transfer.scatter_xfer import handle_scatter_terminal
+
+            handle_scatter_terminal(
+                self,
+                recv_req.room,
+                recv_req.seg_index,
+                recv_req.terminal_error,
+                dma_terminal=recv_req.home_tp_rank is not None,
+            )
+            return None
+        # PIC (a) TP-aware: home rank i and rank j each pushed their own dst
+        # handle for this (room, seg). This holder rank writes only the shard for
+        # the matching home rank (equal-TP i↔i), so drop the non-matching handle
+        # BEFORE remember_handle_key — otherwise the sibling rank's handle would
+        # be mistaken for a duplicate retry and lost.
+        from nebula.integrations.sglang.transfer.scatter_xfer import remember_handle_key
+
+        key = (recv_req.room, recv_req.seg_index)
+        if not remember_handle_key(self, key):
+            return None
+        # Worker side (scatter opt A): stash the dst handle combine pushed so
+        # maybe_push_after_prefill / try_push_pending can RDMA WRITE directly.
+        # Fire-and-forget: combine's POST does not await a response (see
+        # tokenizer pic_scatter_handle), so return None → no dangling output.
+        if not hasattr(self, "_pic_scatter_handles"):
+            self._pic_scatter_handles = {}
+        self._pic_scatter_handles[key] = recv_req
+        pic_perf.log_pic_perf("handle_recv", recv_req.room, seg=recv_req.seg_index)
+        return None
+
+    def _pic_park_combine_until_ready(self, req):
+        from nebula.integrations.sglang.transfer.scatter_xfer import (
+            combine_gate_hashes,
+            combine_ready,
+            prealloc_and_push_handles,
+        )
+
+        # Snapshot the combine's leg keys from the (broadcast, identical
+        # across ranks) request body BEFORE prealloc — prealloc mutates
+        # req.pic_combine per-rank (local-hit eviction, alloc failure), so
+        # only this pre-prealloc set is rank-invariant. The lockstep releaser
+        # keys its reduce tensor off this fixed width; otherwise attn-TP ranks
+        # would all_reduce different-length tensors and re-wedge.
+        orig_combine_keys = sorted(
+            (it["room"], it["seg_index"])
+            for it in (getattr(req, "pic_combine", None) or [])
+        )
+
+        # Preallocation is transactional. Failed/terminal legs are removed
+        # first and become ordinary local PIC misses.
+        prealloc_and_push_handles(self, req)
+        gated = combine_gate_hashes(req)
+        req._pic_combine_hashes = gated
+        req.is_pic_combine = True
+        logger.info(
+            "PIC combine gating: rid=%s n_seg=%s gated=%s present=%s t=%.1f",
+            req.rid,
+            len(req.pic_segments) if req.pic_segments else 0,
+            [h.hex()[:12] for h in gated],
+            [h in self.tree_cache._entries for h in gated],
+            time.time() * 1000,
+        )
+        # attn-TP>1: always park (skip the ready-at-gate fast path) so the
+        # park decision is lockstep across ranks — release/terminate is then
+        # owned by the every-tick _release_combines_lockstep. TP1 keeps the
+        # fast path. See the tp2-combine-lockstep design spec.
+        from nebula.integrations.sglang.transfer.scatter_xfer import _attn_tp_gt1
+
+        if _attn_tp_gt1(self) or not combine_ready(self, req, gated):
+            if not hasattr(self, "_pic_combine_parked"):
+                self._pic_combine_parked = []
+            now = time.monotonic()
+            self._pic_combine_parked.append(
+                {
+                    "req": req,
+                    "hashes": gated,
+                    # Rank-invariant snapshot for the TP>1 lockstep reduce
+                    # width (see _release_combines_lockstep).
+                    "combine_keys": orig_combine_keys,
+                    # Short per-leg data deadline: a still-missing gated leg
+                    # falls back to LOCAL RECOMPUTE past this (barrier-less
+                    # safety). The longer `deadline` below stays the hard
+                    # whole-request abort.
+                    "data_deadline": now
+                    + self.server_args.pic_scatter_data_deadline_s,
+                    "deadline": now + self.server_args.pic_scatter_timeout_s,
+                }
+            )
+            return True
+        return False
+
+    def redknot_profile_reset(self, **kwargs):
+        """Clear the scheduler-local collector before running calibration texts."""
+        from nebula.integrations.sglang.execution.redknot_profile import reset_profile_collector
+
+        reset_profile_collector(**kwargs)
+
+    def redknot_profile_export(self, **kwargs):
+        """RPC entry point for `tools/redknot/profile_heads.py`: same
+        subprocess-isolation reason as `redknot_profile_reset`. Classifies
+        the collector's fully-accumulated stats (every calibration text run
+        so far) and writes the resulting `HeadClassConfig` straight to a JSON
+        path for the driver to read back — one classification pass total,
+        see `head_profiler.classify_heads`."""
+        from nebula.integrations.sglang.execution.redknot_profile import export_profile_result
+
+        export_profile_result(**kwargs)
+
+    def redknot_profile_set_mode(self, **kwargs):
+        """Switch the scheduler-local collector between baseline and prefixed passes."""
+        from nebula.integrations.sglang.execution.redknot_profile import set_profile_mode
+
+        set_profile_mode(**kwargs)
+
+    def _pic_terminalize_before_forward(self, req, message):
+        from nebula.integrations.sglang.transfer.scatter_xfer import terminalize_pic_before_forward
+
+        return terminalize_pic_before_forward(self, req, message)
+
+    def _pic_abort_chunked_request(self, req):
+        from sglang.srt.disaggregation.utils import DisaggregationMode, prepare_abort
+
+        self._pic_terminalize_before_forward(req, "Aborted")
+        if self.disaggregation_mode != DisaggregationMode.PREFILL or getattr(
+            req, "pic_scatter_single_seg", False
+        ):
+            return False
+        req.disagg_kv_sender.abort()
+        is_transfer_active = getattr(req.disagg_kv_sender, "is_transfer_active", None)
+        if is_transfer_active is None or not is_transfer_active():
+            return False
+        prepare_abort(req, "Aborted")
+        req.time_stats.trace_ctx.abort(abort_info={"reason": "Aborted"})
+        req.to_finish = None
+        if req not in self.disagg_prefill_inflight_queue:
+            self.disagg_prefill_inflight_queue.append(req)
+        self.chunked_req = None
+        self._chunked_req_scheduled_last_iter = False
+        self._pending_chunked_abort_req = None
+        return True
+
+    def _pic_enqueue_request(self, req: Req, is_retracted: bool = False):
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+
+        terminal_reason = getattr(req, "to_finish", None) or getattr(
+            req, "finished_reason", None
+        )
+        if terminal_reason is not None and (
+            getattr(req, "pic_scatter_meta", None)
+            or getattr(req, "pic_combine", None) is not None
+        ):
+            from sglang.srt.managers.io_struct import AbortReq
+
+            abort_info = (
+                terminal_reason.to_json()
+                if hasattr(terminal_reason, "to_json")
+                else {
+                    "type": "abort",
+                    "message": str(terminal_reason),
+                }
+            )
+            self._pic_terminalize_before_forward(
+                req,
+                getattr(
+                    terminal_reason,
+                    "message",
+                    "scatter request rejected before forward",
+                ),
+            )
+            req.time_stats.trace_ctx.abort(abort_info=abort_info)
+            self.ipc_channels.send_to_tokenizer.send_output(
+                AbortReq(finished_reason=abort_info, rid=req.rid), req
+            )
+            return True
+        from nebula.integrations.sglang.cache.picache import PICache
+
+        cache = getattr(self.tree_cache, "pic", self.tree_cache)
+        if isinstance(cache, PICache):
+            cache.__dict__.setdefault("_pic_requests", WeakValueDictionary())[id(req)] = req
+            cache._pic_scheduler = ref(self)
+        # PIC Scatter: 单段子请求做普通本地 prefill，绕过 PD bootstrap（不发真 decode）。
+        # ponytail: scatter 子请求与原生 PD 请求互斥（前者带 single_seg），不影响后者路由。
+        if getattr(req, "pic_scatter_single_seg", False):
+            if not is_retracted and self._pic_scatter_hit(req):
+                return True
+            req.time_stats.set_wait_queue_entry_time()
+            self.waiting_queue.append(req)
+            return True
+        # PIC Scatter: combine 请求门控——等所有 scattered 段到达 PICache 再入原生 PD。
+        # ponytail: 门控键=全 scattered 段在 PICache；Q 段不 gate（combine forward 现 prefill）。
+        # ONLY the prefill (combine) worker gates; the decode worker receives the same
+        # body (with pic_combine) but must run the plain PD-decode role, not gate.
+        if (
+            getattr(req, "pic_combine", None) is not None
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+        ):
+            if self._pic_park_combine_until_ready(req):
+                return True
+            # tp==1 & all present → fall through to normal enqueue (native PD prefill).
+        return False
+
+    def _pic_prioritize_combines(self):
+        # PIC Scatter ②: ready combine = highest priority. Combines only reach
+        # waiting_queue after all their scattered segments landed (parked until
+        # then), so any is_pic_combine req here is ready. Sort them ahead of
+        # scatter segment prefills so they run this batch, drain their dst mamba
+        # slots + hand KV to decode ASAP (fast turnover at the fixed router cap).
+        # Rejected combines yield until a batch runs so scatter can make progress.
+        # Segments backfill with the remaining prefill budget. Env-gated for A/B.
+        if getattr(self, "_pic_combine_priority", None) is None:
+            self._pic_combine_priority = (
+                os.environ.get("PIC_COMBINE_PRIORITY", "1") == "1"
+            )
+        if self._pic_combine_priority and any(
+            getattr(r, "is_pic_combine", False) for r in self.waiting_queue
+        ):
+            from nebula.integrations.sglang.transfer.scatter_xfer import partition_combine_first
+
+            partition_combine_first(self.waiting_queue, self.forward_ct)
+
+    def _pic_finish_disagg_prefill(self, req):
+        # Local scatter retires to the combine worker instead of PD decode.
+        if getattr(req, "pic_scatter_single_seg", False):
+            from nebula.integrations.sglang.transfer.scatter_xfer import pic_scatter_retire
+
+            seg_hash = self.tree_cache.segment_key(req, (0, len(req.origin_input_ids)))
+            pic_scatter_retire(self, req, seg_hash, recomputed=True)
+            return True
+        # The completed combine is the sole owner allowed to release its holds.
+        if getattr(req, "is_pic_combine", False):
+            from nebula.integrations.sglang.transfer.scatter_xfer import (
+                pic_combine_cached_tokens,
+                release_combine_holds,
+            )
+
+            from sglang.srt.managers.schedule_batch import FINISH_ABORT
+            from nebula.integrations.sglang.serving.control_plane import emit_pic_compute_done_once
+
+            req._pic_cache_feedback_ready = (
+                getattr(req, "inflight_middle_chunks", 0) <= 0
+                and not isinstance(getattr(req, "to_finish", None), FINISH_ABORT)
+                and not isinstance(getattr(req, "finished_reason", None), FINISH_ABORT)
+                and getattr(req, "discard_output_reason", None) is None
+            )
+            emit_pic_compute_done_once(self, req)
+            release_combine_holds(self, req)
+            # Rebill recomputed segments before native metadata reaches decode.
+            req.cached_tokens = pic_combine_cached_tokens(self, req)
+        return False
+
+    def _pic_check_scatter_admission(self, req, scatter_hashes):
+        if scatter_hashes is None or not getattr(req, "pic_scatter_single_seg", False):
+            return None, False
+
+        key = self.tree_cache.segment_key(req, (0, len(req.origin_input_ids)))
+        return key, key in scatter_hashes and self._pic_scatter_fresh(req)
+
+    def _pic_update_cache_partition(self, server_args_dict):
+        if set(server_args_dict) != {"pic_cache_partition"}:
+            return None
+        from nebula.integrations.sglang.cache.uni_cache import UniCache
+        from sglang.srt.managers.io_struct import SetInternalStateReqOutput
+
+        update = server_args_dict["pic_cache_partition"]
+        updated = (
+            isinstance(self.tree_cache, UniCache)
+            and isinstance(update, dict)
+            and set(update) == {"p", "version"}
+            and self.tree_cache.set_cache_partition(**update)
+        )
+        return SetInternalStateReqOutput(updated=updated)
+
+    def _pic_active_scatter_hashes(self, adder):
+        scatter_hashes = None
+        if self._pic_scatter_coalescing_enabled():
+
+            # The overlap loop publishes the previous result AFTER admission.
+            # Native queues and accepted chunks are the only live producers.
+            active_reqs = [
+                req
+                for batch, _ in getattr(self, "result_queue", ())
+                for req in batch.reqs
+            ] + adder.can_run_list
+            if self.chunked_req is not None:
+                active_reqs.append(self.chunked_req)
+            scatter_hashes = {
+                self.tree_cache.segment_key(r, (0, len(r.origin_input_ids)))
+                for r in active_reqs
+                if getattr(r, "pic_scatter_single_seg", False)
+            }
+        return scatter_hashes
+
+    def _pic_add_cache_residency(self, ret):
+        # PIC scatter directory: report true residency (evicted segments drop
+        # out) so the router's /pic_scatter/cached_segments rebuild is accurate.
+        resident_fn = getattr(self.tree_cache, "resident_seg_token_hashes", None)
+        if resident_fn is not None:
+            ret["pic_cache_residency"] = {
+                "text_hashes": resident_fn(),
+                "resident_entries": len(getattr(self.tree_cache, "_entries", {})),
+            }
+            seg_fn = getattr(self.tree_cache, "resident_seg_hashes", None)
+            if seg_fn is not None:  # physical-redundancy observability signal
+                ret["pic_cache_residency"]["seg_hashes"] = seg_fn()
+            # Per-holder residency tier ("device"/"host") keyed by directory hash:
+            # ground truth for the router's tier-aware resync (inv-3). Absent on a
+            # device-only deployment's snapshot means "all device" to the router.
+            tiers_fn = getattr(self.tree_cache, "resident_seg_tiers", None)
+            if tiers_fn is not None:
+                ret["pic_cache_residency"]["tiers"] = tiers_fn()
+
+
+class NebulaBatchResultMixin:
+    __slots__ = ()
+
+    def _pic_process_prefill_result(self, req: Req):
+        if getattr(req, "pic_scatter_meta", None):
+            from nebula.integrations.sglang.transfer.scatter_xfer import maybe_push_after_prefill
+
+            maybe_push_after_prefill(req, self.metrics_reporter.scheduler)
+
+        # Goal 2: prefill->decode boundary. The req has read its
+        # hit segs / registered its miss segs; during decode it
+        # uses its own private KV + own mamba, never the entry.
+        # Release the PIC entry locks now so the segments become
+        # evictable under pool pressure (finish skips the double
+        # release via req._pic_locks_released).
+        _pic = getattr(self.tree_cache, "pic", self.tree_cache)
+        if hasattr(_pic, "release_req_segment_locks"):
+            _pic.release_req_segment_locks(req)
+
+    def _pic_chunked_compute_done(self, req: Req):
+        if getattr(req, "_pic_compute_done_deferred", False):
+            from nebula.integrations.sglang.serving.control_plane import emit_deferred_pic_compute_done_once
+
+            emit_deferred_pic_compute_done_once(self.metrics_reporter.scheduler, req)
