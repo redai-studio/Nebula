@@ -1843,7 +1843,6 @@ def test_transfer_rejects_missing_or_incompatible_recipe_before_dma(monkeypatch,
 
 def test_home_takeover_preserves_submitted_segment_and_fuses_queued(monkeypatch):
     """Remote completion transfers queued work, never submitted KV ownership."""
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     queued = types.SimpleNamespace(
         pic_scatter_meta={"scatter_room": 10, "seg_index": 0, "is_local": True, "seg_token_hash":123},
         pic_scatter_single_seg=True,
@@ -1880,7 +1879,6 @@ def test_home_takeover_preserves_submitted_segment_and_fuses_queued(monkeypatch)
 
 
 def test_home_takeover_waits_for_remote_writes(monkeypatch):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     req=types.SimpleNamespace(pic_combine=[dict(room=1,seg_index=0,is_local=True),dict(room=2,seg_index=1,is_local=False)],
         _pic_combine_seg_hashes={0:b"local",1:b"remote"})
     scheduler=types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}),waiting_queue=[],result_queue=[])
@@ -1892,7 +1890,6 @@ def test_home_takeover_waits_for_remote_writes(monkeypatch):
 
 @pytest.mark.parametrize("owned", [False, True])
 def test_home_takeover_matches_prepared_queue_ownership(monkeypatch, owned):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     source = types.SimpleNamespace(
         pic_scatter_single_seg=True,
         pic_scatter_meta={"scatter_room":10,"seg_index":0,"is_local":True,"seg_token_hash":123},
@@ -1915,7 +1912,6 @@ def test_home_takeover_matches_prepared_queue_ownership(monkeypatch, owned):
 
 
 def test_home_takeover_keeps_unknown_late_source_gate(monkeypatch):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER","1")
     req=types.SimpleNamespace(pic_segments=[(0,3)],pic_combine=[dict(room=10,seg_index=0,is_local=True)],
         _pic_combine_seg_hashes={0:b"cold"})
     scheduler=types.SimpleNamespace(tree_cache=types.SimpleNamespace(_entries={}),
@@ -1929,7 +1925,6 @@ def test_home_takeover_keeps_unknown_late_source_gate(monkeypatch):
 @pytest.mark.parametrize("owner_done", [False, True])
 @pytest.mark.parametrize("abort_owner", [False, True])
 def test_home_takeover_fences_unknown_rpc_and_closes_after_owner(monkeypatch, owner_done, abort_owner):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     monkeypatch.setattr(sx.time, "time", lambda: 100)
     item = dict(room=10, seg_index=0, is_local=True,
                 seg_token_hash=123, home_takeover_issued_unix_ms=99000)
@@ -1963,7 +1958,6 @@ def test_home_takeover_fences_unknown_rpc_and_closes_after_owner(monkeypatch, ow
 
 @pytest.mark.parametrize("fence_retained", [False, True])
 def test_home_takeover_expiry_survives_fence_gc(monkeypatch, fence_retained):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     monkeypatch.setattr(sx.time, "time", lambda: 100)
     monkeypatch.setattr(sx.time, "monotonic", lambda: 500)
     monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: False)
@@ -1986,16 +1980,13 @@ def test_home_takeover_expiry_survives_fence_gc(monkeypatch, fence_retained):
     assert len(terminal) == len(scheduler._pic_out_queue) == 1
 
 
-@pytest.mark.parametrize("enabled,issued", [(False, 1), (True, None)])
-def test_home_takeover_ingress_preserves_legacy_and_disabled(monkeypatch, enabled, issued):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1" if enabled else "0")
+def test_home_takeover_ingress_preserves_legacy_requests():
     source = types.SimpleNamespace(pic_scatter_meta=dict(is_local=True,
-        home_takeover_issued_unix_ms=issued))
+        home_takeover_issued_unix_ms=None))
     assert not sx.take_over_late_home_scatter(types.SimpleNamespace(), source)
 
 
 def test_home_takeover_fence_is_exact_and_keeps_live_owner_past_gc(monkeypatch):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     monkeypatch.setattr(sx.time, "time", lambda: 100)
     monkeypatch.setattr(sx.time, "monotonic", lambda: 500)
     monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: False)
@@ -2028,7 +2019,6 @@ def test_home_takeover_time_vote_includes_tp_and_cp(monkeypatch):
 
 
 def test_home_takeover_agrees_when_sibling_rank_rpc_is_already_queued(monkeypatch):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     owner = types.SimpleNamespace(pic_segments=[(0,3)],
         pic_combine=[dict(room=10, seg_index=0, is_local=True,
             seg_token_hash=123, home_takeover_issued_unix_ms=99000)],
@@ -2097,7 +2087,6 @@ def test_native_abort_owner_closes_transferred_work_only_after_safe_result(dma_a
 @pytest.mark.parametrize("late_before_owner", [False, True])
 @pytest.mark.parametrize("abort_owner", [False, True])
 def test_home_takeover_closes_unknown_wire_reservation_at_owner_finish(monkeypatch, late_before_owner, abort_owner):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     monkeypatch.setattr(sx.time, "time", lambda: 100)
     load_meta = dict(router_connection_id=1, generation=2, reservation_id=7, closed_frontier=0)
     item = dict(room=10, seg_index=0, is_local=True, seg_token_hash=123,
@@ -2125,7 +2114,6 @@ def test_home_takeover_closes_unknown_wire_reservation_at_owner_finish(monkeypat
 
 
 def test_home_takeover_wire_meta_does_not_close_active_native_source(monkeypatch):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
     load_meta = dict(router_connection_id=1, generation=2, reservation_id=7, closed_frontier=0)
     item = dict(room=10, seg_index=0, is_local=True, seg_token_hash=123,
         home_takeover_issued_unix_ms=99000, source_load_meta=load_meta)

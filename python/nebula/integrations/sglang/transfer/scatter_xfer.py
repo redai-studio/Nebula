@@ -675,8 +675,6 @@ def _home_takeover_deadline(scheduler, meta):
 
 def take_over_late_home_scatter(scheduler, req):
     """Fence a late RPC before cache matching or execution allocation."""
-    if os.environ.get("NEBULA_HOME_COLD_TAKEOVER", "0") != "1":
-        return False
     meta = getattr(req, "pic_scatter_meta", None) or {}
     deadline = _home_takeover_deadline(scheduler, meta)
     if not meta.get("is_local") or deadline is None:
@@ -706,8 +704,6 @@ def take_over_home_cold(scheduler, parked_entry):
     slot and publish through their native result callback; admission waits for
     that callback, rather than duplicating their compute in the combine.
     """
-    if os.environ.get("NEBULA_HOME_COLD_TAKEOVER", "0") != "1":
-        return
     req = parked_entry["req"]
     local = {(item["room"], item["seg_index"]): item
              for item in req.pic_combine if item.get("is_local", False)}

@@ -879,7 +879,7 @@ class PicPrefillMixin:
         results = None
         if pic_load_meta is None or pic_load_leader:
             try:
-                if pic_load_leader and os.environ.get("NEBULA_HOME_COLD_TAKEOVER", "0") == "1":
+                if pic_load_leader:
                     for item in pic_kwargs.get("pic_combine") or []:
                         source_meta = item.get("source_load_meta")
                         if not item.get("is_local") or not source_meta:

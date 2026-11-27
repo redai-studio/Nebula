@@ -1454,8 +1454,7 @@ def test_pic_unclaimed_home_placeholder_fences_after_parent_terminal(terminal):
 
 
 @pytest.mark.asyncio
-async def test_pic_combine_placeholder_allows_source_early_scatter_before_combine_handoff(monkeypatch):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+async def test_pic_combine_placeholder_allows_source_early_scatter_before_combine_handoff():
     handler = _pic_handler(SimpleNamespace())
     handler._consume_tasks = set()
     handler._consume_pic_results = lambda results: pic_worker.PicPrefillMixin._consume_pic_results(handler, results)
@@ -1499,8 +1498,7 @@ def test_pic_early_work_close_fence_is_not_resurrected_by_combine():
 
 
 @pytest.mark.asyncio
-async def test_pic_early_fenced_source_delivers_terminal_fallback_before_combine(monkeypatch):
-    monkeypatch.setenv("NEBULA_HOME_COLD_TAKEOVER", "1")
+async def test_pic_early_fenced_source_delivers_terminal_fallback_before_combine():
     calls = []
     async def terminal(request):
         calls.append(("terminal", request.room, request.seg_index))
