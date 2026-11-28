@@ -99,6 +99,36 @@ class NebulaSchedulerMixin:
                 return super().maybe_send_cached_prefix_chunk(req)
         return super().maybe_send_cached_prefix_chunk(req)
 
+    def _pic_process_ready_final_result(self, next_batch):
+        # Admission/preparation already chose next_batch; never select it again.
+        parallel = get_parallel()
+        if (not getattr(self.server_args, "pic_algorithm", None) or not self.result_queue
+                or not self.is_generation or not self.spec_algorithm.is_none()
+                or self.enable_lora or self.chunked_req is not None
+                or any(size != 1 for size in (parallel.tp_size, parallel.dp_size,
+                                             parallel.pp_size, parallel.attn_cp_size))):
+            return False
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        old_batch, result = self.result_queue[0]
+        if (old_batch.forward_mode != ForwardMode.EXTEND
+                or next_batch.forward_mode != ForwardMode.EXTEND
+                or not old_batch.reqs or not next_batch.reqs
+                or {id(req) for req in old_batch.reqs} & {id(req) for req in next_batch.reqs}):
+            return False
+        if any(not (getattr(req, "is_pic_combine", False)
+                    or getattr(req, "pic_scatter_single_seg", False))
+               or req.inflight_middle_chunks != 0 or req.grammar is not None
+               or req.extend_end != len(req.origin_input_ids)
+               for req in (*old_batch.reqs, *next_batch.reqs)):
+            return False
+        if (result.delay_sample_func is not None or result.copy_done is None
+                or not result.copy_done.query()):
+            return False
+        self.result_queue.popleft()
+        self.process_batch_result(old_batch, result)
+        return True
+
     def _pic_drain(self):
         # PIC Scatter: every-tick hook.
         #  - try_push_pending: worker side — fire any scatter seg whose combine
