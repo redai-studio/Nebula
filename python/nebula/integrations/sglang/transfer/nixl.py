@@ -7,10 +7,15 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import DisaggregationMode
 
+from nebula.integrations.sglang.server_args import is_pic_enabled
 from nebula.integrations.sglang.transfer.transport import register_host_buffers
 
 
 class NebulaNixlKVManager(NixlKVManager):
+    @property
+    def backend_params_defaults(self):
+        return {"UCX": {"split_batch_size": "1"}} if is_pic_enabled(self.server_args) else {}
+
     def check_status(self, bootstrap_room: int):
         if bootstrap_room in self.aborted_rooms:
             return KVPoll.Failed
