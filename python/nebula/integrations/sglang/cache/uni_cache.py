@@ -267,10 +267,82 @@ class UniCache(BasePrefixCache):
         self.radix.reset()
         self.pic.reset()
 
+    def pin_combine_prefix(self, req):
+        """Pin confirmed device FULL KV before this combine waits on PIC arrivals."""
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.mem_cache.common import _req_radix_key
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+        import torch
+
+        parallel = get_parallel()
+        settings = getattr(getattr(self.pic, "algorithm", None), "settings", None)
+        if (settings is None or settings.correction_kind != "range" or settings.recompute_positions
+                or settings.has_recompute_budget or settings.dummy_tokens
+                or settings.dummy_content is not None
+                or self.disable or self.pic.mamba_allocator is not None
+                or getattr(self.radix, "tree_components", ()) != (ComponentType.FULL,)
+                or any(size != 1 for size in (parallel.tp_size, parallel.pp_size,
+                    parallel.attn_cp_size, parallel.attn_dcp_size,
+                    getattr(parallel, "attn_tp_size", 1), getattr(parallel, "dp_size", 1)))
+                or envs.SGLANG_RADIX_FORCE_MISS.get()
+                or getattr(req, "is_retracted", False) or getattr(req, "output_ids", ())
+                or getattr(req, "session", None) is not None or getattr(req, "lock", None) is not None
+                or getattr(req, "positional_embed_overrides", None) is not None
+                or getattr(req, "extra_key", None) is not None
+                or getattr(req, "_pic_recompute_segments", None)
+                or getattr(req, "pic_prebase_segments", None) is not None
+                or hasattr(req, "_pic_combine_hold_hashes")
+                or getattr(req, "_pic_early_pc_lock", None) is not None):
+            return False
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        if (type(pool) is not MHATokenToKVPool or pool.kv_cache_layout != "nhd"
+                or pool.is_quantized_kv_cache or getattr(pool, "layer_transfer_counter", None) is not None
+                or pool.dtype not in (torch.float16, torch.bfloat16)):
+            return False
+        from nebula.integrations.sglang.cache.prefix_keys import scope_request_tokens
+
+        flags = getattr(req, "pic_segment_cacheable", None)
+        if flags is not None:
+            scope_request_tokens(req, self.pic.algorithm, dummy_ids=self.pic.dummy_token_ids)
+        key = _req_radix_key(self.radix, req, req.origin_input_ids,
+                            req._compute_max_prefix_len(len(req.origin_input_ids)))
+        # This native probe never splits nodes or touches access/LRU state.
+        matched, node, _ = self.radix.tree_core.match_full_device_prefix(key)
+        b = _prefix_boundary(matched, {0, *(end for _, end in req.pic_segments)})
+        if flags is not None and any(
+            start < matched < end and not flags[i]
+            for i, (start, end) in enumerate(req.pic_segments)
+        ):
+            b = matched
+        if b <= 0:
+            return False
+        keys = {(item["room"], item["seg_index"])
+                for item in (getattr(req, "pic_combine", None) or ())
+                if not item.get("is_local", False) and not item.get("inline_local", False)
+                and req.pic_segments[item["seg_index"]][1] <= b}
+        if not keys:
+            return False
+        lock = self.radix.lock(node)
+        if lock is None:
+            return False
+        req._pic_early_pc_lock = lock
+        req._pic_early_pc_keys = keys
+        return True
+
+    def release_combine_prefix(self, req):
+        lock = req.__dict__.pop("_pic_early_pc_lock", None)
+        req.__dict__.pop("_pic_early_pc_keys", None)
+        self.radix.unlock(lock)
+
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         req = params.req
         if req is None or getattr(req, "pic_segments", None) is None:
             return self.pic.match_prefix(params)
+
+        if getattr(req, "_pic_recompute_segments", None):
+            # Original forced-miss matching below now owns cold recomputation.
+            self.release_combine_prefix(req)
 
         # Admission may retry after eviction; always re-match the original layout.
         if getattr(req, "pic_prebase_segments", None) is not None:
@@ -539,16 +611,23 @@ class UniCache(BasePrefixCache):
         return self.pic.prefix_device_indices(req)
 
     def lock_request(self, req):
-        return self.lock(req)
+        lock = self.lock(req)
+        # Native admission now owns the PC path, or owns cold-miss execution.
+        self.release_combine_prefix(req)
+        return lock
 
     def temporary_match_lock(self, req):
         lock = self.pic.temporary_match_lock(req)
         try:
             if req.last_node is not None:
                 lock.radix_lock = self.radix.lock(req.last_node)
+                if lock.radix_lock is not None:
+                    # The exact native match now protects the prefix while
+                    # admission checks its budget; leave the suffix evictable.
+                    self.release_combine_prefix(req)
             return lock
         except BaseException:
-            self.pic.unlock(lock)
+            self.unlock(lock)
             raise
 
     def lock(self, node):

@@ -2127,3 +2127,25 @@ def test_home_takeover_wire_meta_does_not_close_active_native_source(monkeypatch
     assert not scheduler.__dict__.get("_pic_home_takeover_fences")
     assert not scheduler.__dict__.get("_pic_out_queue")
     assert not getattr(source, "_pic_compute_done_emitted", False)
+
+
+def test_pc_covered_remote_uses_skip_protocol_without_changing_fixed_leg(monkeypatch, scheduler_rank):
+    scheduler = types.SimpleNamespace(
+        server_args=types.SimpleNamespace(pic_scatter_timeout_s=30.0),
+        tree_cache=_tree_cache(_entries={}), _pic_skip_transfer=True)
+    item = dict(room=42,seg_index=0,worker_instance_id=8,combine_instance_id=9,is_local=False)
+    req = types.SimpleNamespace(pic_combine=[item],pic_segments=[(0,2),(2,3)],
+        pic_segment_cacheable=[True,False],origin_input_ids=[1,2,3],
+        _pic_early_pc_keys={(42,0)})
+    monkeypatch.setattr(sx,'_alloc_dst',lambda *args:pytest.fail('PC-covered leg allocated DMA target'))
+    monkeypatch.setattr(sx,'_get_manager',lambda *args:pytest.fail('PC-covered leg requested NIXL buffers'))
+    sx.prealloc_and_push_handles(scheduler,req)
+    assert req.pic_combine == [item]
+    (envelope,) = scheduler._pic_out_queue
+    assert envelope.target_instance_id == 8
+    assert envelope.handles[0]['skip_transfer']
+    assert envelope.handles[0]['segment_cache_key'] == scheduler.tree_cache.segment_key(req,(0,2)).hex()
+    assert sx.combine_gate_hashes(req) == []
+    assert sx.combine_ready(scheduler,req,[])
+    sx.release_combine_holds(scheduler,req)
+    assert req._pic_early_pc_keys == {(42,0)}

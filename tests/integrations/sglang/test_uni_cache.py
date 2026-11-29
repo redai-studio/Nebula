@@ -1206,3 +1206,356 @@ def test_prefix_cache_can_cut_inside_global_without_discarding_its_suffix(segmen
     assert req.pic_prebase_segments == segments
     assert req.pic_prebase_cacheable == flags
     assert req.pic_segment_cacheable[1] is False
+
+
+def _early_pc_fixture(monkeypatch):
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, UnquantizedKVCacheMethod
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType
+    monkeypatch.setattr('sglang.srt.runtime_context.get_parallel', lambda: SimpleNamespace(
+        tp_size=1, pp_size=1, attn_cp_size=1, attn_dcp_size=1))
+    monkeypatch.delenv('SGLANG_RADIX_FORCE_MISS', raising=False)
+    radix, pic = _RecordingCache('radix'), _RecordingCache('pic')
+    pic.mamba_allocator = None
+    pic.algorithm = SimpleNamespace(name='epic', settings=SimpleNamespace(
+        correction_kind='range', recompute_positions=False, has_recompute_budget=False,
+        dummy_tokens=0, dummy_content=None))
+    pic.dummy_token_ids = ()
+    pic.req_to_token_pool.mamba_allocator = None
+    radix.tree_components = (ComponentType.FULL,)
+    radix.tree_core = SimpleNamespace(match_full_device_prefix=lambda key:(min(len(key),4),'pc',4))
+    from sglang.srt.mem_cache.base_prefix_cache import IncLockRefResult
+    radix.inc_host_lock_ref = lambda node: IncLockRefResult()
+    radix.dec_host_lock_ref = lambda *args: None
+    pool = object.__new__(MHATokenToKVPool)
+    pool.kv_cache_layout = 'nhd'
+    pool.quant_method = UnquantizedKVCacheMethod()
+    pool.dtype = torch.bfloat16
+    pic.token_to_kv_pool_allocator.get_kvcache = lambda: pool
+    cache = UniCache(radix, pic)
+    radix.match_prefix = lambda params: MatchResult(
+        0 if len(params.key) == 0 else 4, 'pc', 'pc', 'pc')
+    req = _Req(rid="early-pc-fixture", origin_input_ids=[1,2,3,4,5], output_ids=[], extra_key=None,
+        cache_salt=None, pic_segments=[(0,2),(2,4),(4,5)],
+        pic_segment_cacheable=[True,True,False], pic_segment_roles=None,
+        pic_combine=[dict(room=7,seg_index=0),dict(room=7,seg_index=1)],
+        positional_embed_overrides=None, is_retracted=False, lock=None,
+        _compute_max_prefix_len=lambda n:n-1)
+    return cache, req
+
+
+def test_early_pc_no_token_releases_pin_and_admission_relocks(monkeypatch):
+    from nebula.integrations.sglang.transfer.scatter_xfer import release_combine_holds
+    cache,req = _early_pc_fixture(monkeypatch)
+    assert hasattr(cache, 'pin_combine_prefix')
+    assert cache.pin_combine_prefix(req)
+    assert req._pic_early_pc_keys == {(7,0),(7,1)}
+    assert cache.radix.calls == ['inc']
+    cache.pic._entries = {}
+    from nebula.integrations.sglang.serving.admission import NebulaPrefillAdder
+    scheduler = SimpleNamespace(tree_cache=cache, waiting_queue=[req], forward_ct=1)
+    cache._pic_scheduler = lambda: scheduler
+    req.is_pic_combine = True
+    adder = object.__new__(NebulaPrefillAdder)
+    adder.tree_cache, adder.can_run_list = cache, []
+    adder._release_waiting_combine_holds(req)
+    assert cache.radix.calls == ['inc','dec']
+    assert not getattr(req,'_pic_early_pc_lock',None)
+    req.last_node = 'pc'
+    lock = cache.lock_request(req)
+    assert cache.radix.calls == ['inc','dec','inc']
+    assert not getattr(req,'_pic_early_pc_lock',None)
+    cache.unlock(lock)
+    assert cache.radix.calls == ['inc','dec','inc','dec']
+
+
+def test_early_pc_force_miss_becomes_actual_cold_segments(monkeypatch):
+    from nebula.integrations.sglang.serving.request import apply_cache_match
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    cache,req = _early_pc_fixture(monkeypatch)
+    assert hasattr(cache, 'pin_combine_prefix')
+    assert cache.pin_combine_prefix(req)
+    cache.pic.match_prefix = _FakePic().match_prefix
+    req.is_pic_combine = True
+    req._pic_recompute_segments = {1}
+    result = cache.match_prefix(MatchPrefixParams(key=RadixKey(req.origin_input_ids),req=req))
+    apply_cache_match(req,result)
+    assert req.uni_radix_prefix_len == 0
+    assert req.pic_miss_segments == [(0,2),(2,4),(4,5)]
+    assert req.pic_miss_token_positions.tolist() == [0,1,2,3,4]
+    assert not getattr(req,'_pic_early_pc_lock',None)
+    assert cache.radix.calls.count('inc') == cache.radix.calls.count('dec') == 2
+
+
+def test_early_pc_abort_releases_pin_once_without_prealloc(monkeypatch):
+    from nebula.integrations.sglang.transfer.scatter_xfer import cleanup_aborted_combine
+    cache,req = _early_pc_fixture(monkeypatch)
+    assert hasattr(cache, 'pin_combine_prefix')
+    assert cache.pin_combine_prefix(req)
+    scheduler = SimpleNamespace(tree_cache=cache)
+    cleanup_aborted_combine(scheduler,req)
+    cleanup_aborted_combine(scheduler,req)
+    assert cache.radix.calls == ['inc','dec']
+
+
+@pytest.mark.parametrize('case',['host','hybrid','retract','force','tp','dummy'])
+def test_early_pc_unsupported_paths_keep_original_behavior(monkeypatch,case):
+    cache,req = _early_pc_fixture(monkeypatch)
+    if case == 'host':
+        cache.radix.tree_core.match_full_device_prefix = lambda key:(0,'pc',0)
+    elif case == 'hybrid':
+        cache.pic.mamba_allocator = object()
+    elif case == 'retract':
+        req.is_retracted = True
+    elif case == 'force':
+        monkeypatch.setenv('SGLANG_RADIX_FORCE_MISS','1')
+    elif case == 'tp':
+        monkeypatch.setattr('sglang.srt.runtime_context.get_parallel',lambda:SimpleNamespace(
+            tp_size=2,pp_size=1,attn_cp_size=1,attn_dcp_size=1))
+    else:
+        cache.pic.algorithm.settings.dummy_tokens = 4
+    before = list(req.pic_segments), list(req.pic_combine)
+    assert not cache.pin_combine_prefix(req)
+    assert (req.pic_segments,req.pic_combine) == before
+    assert cache.radix.calls == []
+
+
+def test_early_pc_prealloc_exception_releases_pin(monkeypatch):
+    from nebula.integrations.sglang.serving.scheduler import NebulaSchedulerMixin
+    from nebula.integrations.sglang.transfer import scatter_xfer as sx
+    cache,req = _early_pc_fixture(monkeypatch)
+    monkeypatch.setattr(sx,'_attn_tp_gt1',lambda scheduler:False)
+    def fail(*args):
+        raise RuntimeError('prealloc failed')
+    monkeypatch.setattr(sx,'prealloc_and_push_handles',fail)
+    scheduler = object.__new__(NebulaSchedulerMixin)
+    scheduler.tree_cache = cache
+    with pytest.raises(RuntimeError,match='prealloc failed'):
+        scheduler._pic_park_combine_until_ready(req)
+    assert cache.radix.calls == ['inc','dec']
+    assert not getattr(req,'_pic_early_pc_lock',None)
+
+
+def test_early_pc_park_timeout_releases_pin_and_replies_once(monkeypatch):
+    from nebula.integrations.sglang.transfer import scatter_xfer as sx
+    cache,req = _early_pc_fixture(monkeypatch)
+    assert cache.pin_combine_prefix(req)
+    replies = []
+    scheduler = SimpleNamespace(tree_cache=cache, ipc_channels=SimpleNamespace(
+        send_to_tokenizer=SimpleNamespace(send_output=lambda *args:replies.append(args))))
+    entry = {'req':req}
+    parked = [entry]
+    abort = SimpleNamespace(abort_message='timeout')
+    sx._abort_parked_entry(scheduler,parked,entry,abort)
+    sx._abort_parked_entry(scheduler,parked,entry,abort)
+    assert parked == [] and len(replies) == 1
+    assert cache.radix.calls == ['inc','dec']
+
+
+def test_early_pc_probe_never_calls_normal_radix_match(monkeypatch):
+    cache,req = _early_pc_fixture(monkeypatch)
+    monkeypatch.setattr(cache.radix,'match_prefix',lambda *args:pytest.fail('normal match touched PC policy'))
+    assert cache.pin_combine_prefix(req)
+    cache.release_combine_prefix(req)
+    assert cache.radix.calls == ['inc','dec']
+
+
+@pytest.mark.parametrize('flags_none',[False,True])
+def test_early_pc_native_probe_keeps_tree_topology_and_recency(monkeypatch,flags_none):
+    from array import array
+    from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType
+    cache,req = _early_pc_fixture(monkeypatch)
+    monkeypatch.setenv('SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND','python')
+    radix = UnifiedRadixCache(CacheInitParams(
+        req_to_token_pool=cache.req_to_token_pool,
+        token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+        page_size=1,disable=False,tree_components=(ComponentType.FULL,)))
+    cache.radix = radix
+    from nebula.integrations.sglang.cache.prefix_keys import scope_request_tokens,ScopedTokens
+    if flags_none:
+        req.origin_input_ids = array("q",req.origin_input_ids)
+        req.pic_segment_cacheable = None
+        req._compute_max_prefix_len = lambda n:3
+    else:
+        scope_request_tokens(req,cache.pic.algorithm,dummy_ids=())
+    # Reuse the CPU fixture's slots with a real native tree, including a longer edge.
+    key = RadixKey(ScopedTokens(req.origin_input_ids).cache_concat([6,7]))
+    radix.insert(InsertParams(key=key,value=torch.arange(7)))
+    core=radix.tree_core
+    def snapshot():
+        return [(n.id,n.parent.id if n.parent else None,tuple(n.children),len(n.key),n.last_access_time)
+                for n in core._node_arena.values()]
+    before=snapshot()
+    lru={kind:tuple(lst.cache) for kind,lst in core.lru_lists.items()}
+    monkeypatch.setattr(radix,'match_prefix',lambda *args:pytest.fail('normal match touched PC policy'))
+    assert cache.pin_combine_prefix(req)
+    assert req._pic_early_pc_keys == ({(7,0)} if flags_none else {(7,0),(7,1)})
+    cache.release_combine_prefix(req)
+    assert snapshot() == before
+    assert {kind:tuple(lst.cache) for kind,lst in core.lru_lists.items()} == lru
+
+
+@pytest.mark.parametrize('waiting_count', [1, 2])
+def test_early_pc_partial_edge_hands_lock_to_exact_match_before_budget(monkeypatch, waiting_count):
+    from copy import copy
+    from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType
+    from nebula.integrations.sglang.cache.picache import PICache
+    from nebula.integrations.sglang.cache.prefix_keys import scope_request_tokens, ScopedTokens
+
+    cache, req = _early_pc_fixture(monkeypatch)
+    monkeypatch.setenv('SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND', 'python')
+    freed = []
+    allocator = cache.token_to_kv_pool_allocator
+    allocator.free = lambda slots: freed.extend(slots.tolist())
+    allocator.free_segment = lambda slots, start_pos: allocator.free(slots[start_pos:])
+    allocator.available_size = lambda: len(freed)
+    radix = UnifiedRadixCache(CacheInitParams(
+        req_to_token_pool=cache.req_to_token_pool,
+        token_to_kv_pool_allocator=allocator, page_size=1, disable=False,
+        tree_components=(ComponentType.FULL,)))
+    cache.radix = radix
+    cache.pic.temporary_match_lock = lambda r: PICache.temporary_match_lock(cache.pic, r)
+    cache.pic.unlock = lambda lock: PICache.unlock(cache.pic, lock)
+    scope_request_tokens(req, cache.pic.algorithm, dummy_ids=())
+    key = RadixKey(ScopedTokens(req.origin_input_ids).cache_concat([6, 7, 8, 9]))
+    radix.insert(InsertParams(key=key, value=torch.arange(9)))
+    matched, _, pinned = radix.tree_core.match_full_device_prefix(key[:4])
+    assert (matched, pinned) == (4, 9)
+    other = copy(req)
+    other.rid = 'second-waiting-combine'
+    other.pic_combine = [dict(room=8, seg_index=0), dict(room=8, seg_index=1)]
+    other.last_node = None
+    assert cache.pin_combine_prefix(req)
+    if waiting_count == 2:
+        assert cache.pin_combine_prefix(other)
+    assert radix.evictable_size() == 0
+    result = radix.match_prefix(MatchPrefixParams(key=key[:4]))
+    assert result.device_prefix_len == 4
+    req.last_node = result.last_device_node
+
+    temporary = cache.temporary_match_lock(req)
+    if waiting_count == 2:
+        # A later FIFO request has not matched yet and still pins the deep
+        # child. The existing NO_TOKEN cleanup must release all waiting holds.
+        assert allocator.available_size() + radix.evictable_size() == 0
+        cache.unlock(temporary)
+        cache.pic._entries = {}
+        req.is_pic_combine = other.is_pic_combine = True
+        scheduler = SimpleNamespace(tree_cache=cache, waiting_queue=[req, other], forward_ct=1)
+        cache._pic_scheduler = lambda: scheduler
+        from nebula.integrations.sglang.serving.admission import NebulaPrefillAdder
+        adder = object.__new__(NebulaPrefillAdder)
+        adder.tree_cache, adder.can_run_list = cache, []
+        adder._release_waiting_combine_holds(req)
+        assert other.last_node is None  # It never needed its own admission turn.
+        temporary = cache.temporary_match_lock(req)
+    try:
+        # The 4-token match stays pinned; its unused 5-token suffix must fund
+        # the existing admission budget (free=0, need=2) in this same attempt.
+        assert allocator.available_size() == 0
+        assert allocator.available_size() + radix.evictable_size() >= 2
+        radix.evict(EvictParams(num_tokens=2))
+        assert freed == [4, 5, 6, 7, 8]
+        assert allocator.available_size() >= 2
+        assert radix.path_device_indices(req.last_node).tolist() == [0, 1, 2, 3]
+    finally:
+        cache.unlock(temporary)
+    cache.release_combine_prefix(req)
+    assert radix.evictable_size() == 4
+
+
+@pytest.mark.parametrize('failure', ['acquire', 'handoff'])
+def test_early_pc_temporary_lock_failure_balances_both_receipts(monkeypatch, failure):
+    from nebula.integrations.sglang.cache.picache import PICache
+    cache, req = _early_pc_fixture(monkeypatch)
+    assert cache.pin_combine_prefix(req)
+    req.last_node = 'pc'
+    cache.pic.temporary_match_lock = lambda r: PICache.temporary_match_lock(cache.pic, r)
+    cache.pic.unlock = lambda lock: PICache.unlock(cache.pic, lock)
+    release = cache.release_combine_prefix
+    def fail(*args):
+        if failure == 'handoff':
+            release(req)
+        raise RuntimeError('lock transition failed')
+    if failure == 'acquire':
+        monkeypatch.setattr(cache.radix, 'lock', fail)
+    else:
+        monkeypatch.setattr(cache, 'release_combine_prefix', fail)
+    with pytest.raises(RuntimeError, match='lock transition failed'):
+        cache.temporary_match_lock(req)
+    if failure == 'acquire':
+        assert cache.radix.calls == ['inc']
+        release(req)
+        assert cache.radix.calls == ['inc', 'dec']
+    else:
+        assert cache.radix.calls == ['inc', 'inc', 'dec', 'dec']
+        release(req)  # Both receipt releases remain idempotent.
+        assert cache.radix.calls == ['inc', 'inc', 'dec', 'dec']
+
+
+def test_early_pc_parked_pin_falls_back_without_touching_other_remote_buffer(monkeypatch):
+    from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType
+    from nebula.integrations.sglang.cache.prefix_keys import scope_request_tokens, ScopedTokens
+    from nebula.integrations.sglang.serving.admission import NebulaPrefillAdder
+    from nebula.integrations.sglang.transfer.scatter_xfer import combine_gate_hashes
+
+    cache, req = _early_pc_fixture(monkeypatch)
+    monkeypatch.setenv('SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND', 'python')
+    req.origin_input_ids = [1, 2, 3, 4, 5, 6, 7]
+    req._compute_max_prefix_len = lambda n: 4
+    req.pic_segments = [(0, 2), (2, 4), (4, 6), (6, 7)]
+    req.pic_segment_cacheable = [True, True, True, False]
+    remote_leg = dict(room=7, seg_index=2)
+    req.pic_combine.append(remote_leg)
+    req._pic_combine_seg_hashes = {0: b'pc0', 1: b'pc1', 2: b'remote'}
+    # Capacity12: native PC owns9, a real destination reservation owns2,
+    # leaving one free slot for a waiting cold source that needs two.
+    free = [11]
+    allocator = cache.token_to_kv_pool_allocator
+    allocator.free = lambda slots: free.extend(slots.tolist())
+    allocator.free_segment = lambda slots, start_pos: allocator.free(slots[start_pos:])
+    allocator.available_size = lambda: len(free)
+    radix = UnifiedRadixCache(CacheInitParams(
+        req_to_token_pool=cache.req_to_token_pool,
+        token_to_kv_pool_allocator=allocator, page_size=1, disable=False,
+        tree_components=(ComponentType.FULL,)))
+    cache.radix = radix
+    scope_request_tokens(req, cache.pic.algorithm, dummy_ids=())
+    key = RadixKey(ScopedTokens(req.origin_input_ids).cache_concat([8, 9]))
+    radix.insert(InsertParams(key=key, value=torch.arange(9)))
+    assert radix.tree_core.match_full_device_prefix(key[:4])[::2] == (4, 9)
+    assert cache.pin_combine_prefix(req)
+    assert req._pic_early_pc_keys == {(7, 0), (7, 1)}
+    entry = dict(req=req, hashes=combine_gate_hashes(req))
+    assert entry['hashes'] == [b'remote']
+    remote_info = dict(kv_slots=torch.tensor([9, 10]), dma_terminal=False)
+    waiting_source = SimpleNamespace(is_pic_combine=False)
+    scheduler = SimpleNamespace(tree_cache=cache, waiting_queue=[waiting_source],
+        _pic_combine_parked=[entry], _pic_scatter_pending={(7, 2): remote_info})
+    cache._pic_scheduler = lambda: scheduler
+    adder = object.__new__(NebulaPrefillAdder)
+    adder.tree_cache, adder.can_run_list = cache, []
+    assert allocator.available_size() + radix.evictable_size() == 1
+    adder._release_waiting_combine_holds(waiting_source)
+    assert allocator.available_size() + radix.evictable_size() >= 2
+    assert req._pic_recompute_segments == {0, 1}
+    assert req.pic_combine == [remote_leg] and entry['hashes'] == [b'remote']
+    assert scheduler._pic_scatter_pending[(7, 2)] is remote_info
+    assert not remote_info.get('aborted', False)
+    assert remote_info['kv_slots'].tolist() == [9, 10]
+    assert not getattr(req, '_pic_early_pc_lock', None)
+    adder._release_waiting_combine_holds(waiting_source)  # Repeated NO_TOKEN is harmless.
+    radix.evict(EvictParams(num_tokens=2))
+    assert allocator.available_size() >= 2 and not ({9, 10} & set(free))
+    assert remote_info['kv_slots'].tolist() == [9, 10]

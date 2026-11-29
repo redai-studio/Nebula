@@ -103,7 +103,9 @@ class NebulaPrefillAdder(PrefillAdder):
         return result
 
     def _release_waiting_combine_holds(self, blocked_req):
-        from nebula.integrations.sglang.transfer.scatter_xfer import release_combine_holds
+        from nebula.integrations.sglang.transfer.scatter_xfer import (
+            release_combine_holds, _fallback_terminal_segment,
+        )
 
         scheduler_ref = getattr(self.tree_cache, "_pic_scheduler", None)
         scheduler = scheduler_ref() if scheduler_ref is not None else None
@@ -116,3 +118,12 @@ class NebulaPrefillAdder(PrefillAdder):
         for req in scheduler.waiting_queue:
             if getattr(req, "is_pic_combine", False) and req not in self.can_run_list:
                 release_combine_holds(scheduler, req)
+        for entry in getattr(scheduler, "_pic_combine_parked", ()):
+            req = entry["req"]
+            keys = getattr(req, "_pic_early_pc_keys", ())
+            if getattr(req, "_pic_early_pc_lock", None) is not None and keys:
+                for key in tuple(keys):
+                    _fallback_terminal_segment(
+                        scheduler, entry, key, "PC prefix pin released for source admission"
+                    )
+                self.tree_cache.release_combine_prefix(req)

@@ -242,6 +242,15 @@ def prealloc_and_push_handles(scheduler, req):
                     "remote pic_combine item requires worker_instance_id and "
                     "combine_instance_id"
                 )
+            if key in getattr(req, "_pic_early_pc_keys", ()):
+                # The fixed source leg still retires through the existing no-DMA protocol.
+                handles_by_worker.setdefault(target_instance_id, []).append({
+                    "room": room, "seg_index": seg_index,
+                    "combine_instance_id": combine_instance_id, "skip_transfer": True,
+                    "segment_cache_key": seg_hash.hex(),
+                })
+                log_pic_perf("handle_skip", room, seg=seg_index)
+                continue
             if scheduler._pic_skip_transfer and entry is not None:
                 entry.lock_ref += 1
                 hold_hashes.append(seg_hash)
@@ -390,7 +399,8 @@ def combine_gate_hashes(req):
     seg_hashes = getattr(req, "_pic_combine_seg_hashes", {})
     dependencies = getattr(req, "_pic_home_native_dependencies", {})
     return [seg_hashes[item["seg_index"]] for item in req.pic_combine
-            if (item["room"], item["seg_index"]) not in dependencies]
+            if (item["room"], item["seg_index"]) not in dependencies
+            and (item["room"], item["seg_index"]) not in getattr(req, "_pic_early_pc_keys", ())]
 
 
 def remember_handle_key(scheduler, key):
@@ -467,6 +477,9 @@ def _reclaim_quarantine(scheduler, ready):
 
 def release_combine_holds(scheduler, req):
     """Release cache holds, including admission retries that still own work."""
+    release_pc = getattr(scheduler.tree_cache, "release_combine_prefix", None)
+    if release_pc is not None:
+        release_pc(req)
     entries = scheduler.tree_cache._entries
     hold_hashes = getattr(req, "_pic_combine_hold_hashes", [])
     for seg_hash in hold_hashes:
@@ -491,6 +504,9 @@ def _combine_keys(req):
 
 def cleanup_aborted_combine(scheduler, req):
     """Idempotently release PIC state on a pre-forward terminal path."""
+    release_pc = getattr(scheduler.tree_cache, "release_combine_prefix", None)
+    if release_pc is not None:
+        release_pc(req)
     if not hasattr(req, "_pic_combine_hold_hashes"):
         return 0
     keys = _combine_keys(req)
@@ -588,7 +604,7 @@ def combine_ready(scheduler, req, hashes, *, ignore_keys=()):
         return False
     keys = _combine_keys(req) - set(ignore_keys) - set(
         getattr(req, "_pic_home_native_dependencies", {})
-    )
+    ) - set(getattr(req, "_pic_early_pc_keys", ()))
     pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
     if any(key in pending for key in keys):
         return False
@@ -713,7 +729,8 @@ def take_over_home_cold(scheduler, parked_entry):
     keys = parked_entry.get("combine_keys", sorted(_combine_keys(req)))
     hashes = getattr(req, "_pic_combine_seg_hashes", {})
     remote_hashes = [hashes[item["seg_index"]] for item in req.pic_combine
-                     if not item.get("is_local", False)]
+                     if not item.get("is_local", False)
+                     and (item["room"], item["seg_index"]) not in getattr(req, "_pic_early_pc_keys", ())]
     remote_ready = combine_ready(scheduler, req, remote_hashes, ignore_keys=local)
     queued = {}
     present = set()
