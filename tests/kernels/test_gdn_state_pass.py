@@ -364,3 +364,125 @@ def test_native_gdn_default_padding_and_sparse_indices_stay_zero(monkeypatch):
                         lambda *_: pytest.fail("Caller-provided chunk indices must bypass GPU metadata preparation"))
     actual = chunk_fwd_o(k, k, v, h, g, cu_seqlens=cu, chunk_indices=provided)
     assert torch.equal(actual, output)
+
+
+@pytest.mark.parametrize("case", ["eligible", "batch", "cold", "seam", "dummy", "prefix", "public", "naive", "long", "not_terminal", "initial"])
+def test_short_global_structural_guard_is_cpu_only(case):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+    path = Path(__file__).resolve().parents[2] / "python/nebula/integrations/sglang/attention/gdn.py"
+    tree = ast.parse(path.read_text())
+    node = next((n for n in tree.body if getattr(n, "name", None) == "_short_global_plan"), None)
+    if node is None:
+        actual = None
+    else:
+        ns = {}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), ns)
+        actual = ns["_short_global_plan"]
+    system = NS(request=0, role="system", local=False, kind="link", row_start=0,
+                real_row_start=0, row_end=14, span=(0,14), real_positions=tuple(range(14)), cache_only=False)
+    query = NS(request=0, role="query", local=False, kind="link", row_start=14,
+               real_row_start=14, row_end=23, span=(30,39), real_positions=tuple(range(30,39)), cache_only=False)
+    req = NS(origin_input_ids=[0]*39, uni_used_radix=False, pic_hit_seam_positions={},
+             pic_miss_segments=[(0,14),(30,39)], pic_hit_segments=[(14,30,b"doc")],
+             pic_miss_segment_slots={(0,14):(None,None,None),(30,39):(None,None,None)})
+    settings = NS(compose="transition", position_correction=False, recompute_positions=False,
+                  has_recompute_budget=False, dummy_tokens=0, dummy_content=None)
+    fb = NS(batch_size=1, pic_reqs=[req], pic_algorithm=NS(settings=settings),
+            pic_segment_forward=NS(works=[system,query], input_ids=NS(numel=lambda:23)))
+    orders = [[(1,0,0),(0,1,None),(1,1,1)]]
+    if case == "batch": fb.batch_size=2
+    elif case == "cold": system.kind="compile"
+    elif case == "seam": req.pic_hit_seam_positions={(14,30):[14]}
+    elif case == "dummy": settings.dummy_tokens=1
+    elif case == "prefix": req.uni_used_radix=True
+    elif case == "public": req.pic_miss_segment_slots[(0,14)]=(None,object(),None)
+    elif case == "naive": settings.compose="addition"
+    elif case == "long": query.row_end=79
+    elif case == "not_terminal": req.origin_input_ids.append(0)
+    elif case == "initial": orders[0].insert(0,(0,2,None))
+    got = None if actual is None else actual(fb, orders)
+    assert got == ((14, [[(0,1,None)]]) if case == "eligible" else None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("docs,query_len", [(4,9), (8,64)])
+def test_short_global_native_recurrence_keeps_layer_state_and_tails(monkeypatch, docs, query_len):
+    from types import SimpleNamespace as NS
+    from nebula.algorithms.hypic import HYPICAlgorithm, HYPICSetting
+    from nebula.integrations.sglang.attention import gdn
+    from nebula.integrations.sglang.execution.segment_forward import SegmentForward, SegmentWork
+
+    torch.manual_seed(842)
+    system_len, channels, tokens = 14, 8192, 14 + query_len
+    algorithm = HYPICAlgorithm(HYPICSetting(position_correction=False, recompute_tokens=0))
+    query_start, logical_end = 14 + 16 * docs, 14 + 16 * docs + query_len
+    spans = [(14+16*i,30+16*i) for i in range(docs)]
+    entries = {str(i).encode(): NS(mamba_state_slot=i+1) for i in range(docs)}
+    req = NS(origin_input_ids=[0]*logical_end, uni_used_radix=False,
+        pic_hit_seam_positions={}, pic_hit_segments=[(*span,key) for span,key in zip(spans,entries)],
+        pic_segment_entries=entries, pic_miss_segments=[(0,14),(query_start,logical_end)],
+        pic_miss_segment_slots={(0,14):(None,None,None),(query_start,logical_end):(None,None,None)})
+    works = [SegmentWork(0,(0,14),"system",False,"link",0,0,14,tuple(range(14))),
+             SegmentWork(0,(query_start,logical_end),"query",False,"link",14,14,tokens,
+                         tuple(range(query_start,logical_end)))]
+    plan = SegmentForward(torch.zeros(tokens,device="cuda",dtype=torch.long),
+        torch.arange(tokens,device="cuda"), torch.arange(tokens,device="cuda"), [tokens], works)
+    fb = NS(batch_size=1, pic_algorithm=algorithm, pic_segment_forward=plan, pic_reqs=[req])
+    qkv = torch.randn(tokens,channels,device="cuda",dtype=torch.bfloat16)
+    a = torch.randn(tokens,32,device="cuda",dtype=torch.bfloat16)*.25-2
+    b = torch.randn_like(a)
+    layer = NS(layer_id=0, activation="silu", A_log=torch.full((32,),-2.,device="cuda"),
+        dt_bias=torch.zeros(32,device="cuda"), q_dim=2048,k_dim=2048,v_dim=4096,
+        num_q_heads=16,num_k_heads=16,num_v_heads=32,
+        head_q_dim=128,head_k_dim=128,head_v_dim=128,
+        conv_weights=torch.randn(channels,4,device="cuda",dtype=torch.bfloat16)*.05,bias=None)
+    temporal = torch.randn(docs+2,32,128,128,device="cuda")*.1
+    transition = torch.randn_like(temporal)*.002 + torch.eye(128,device="cuda")*.98
+    conv = torch.randn(docs+2,channels,3,device="cuda",dtype=torch.bfloat16)*.1
+    tails = torch.randn_like(conv)*.1
+    saved_input, saved_locations = qkv.clone(), plan.out_cache_loc.clone()
+    native_recurrent, native_h = gdn._fla_recurrent, gdn._fla_fwd_h
+    recurrent_calls, h_calls = [], []
+    def recurrent(*args, **kw):
+        recurrent_calls.append(args[0].shape[1])
+        return native_recurrent(*args, **kw)
+    def fwd_h(*args, **kw):
+        h_calls.append(1)
+        return native_h(*args, **kw)
+    monkeypatch.setattr(gdn, "_fla_recurrent", recurrent)
+    monkeypatch.setattr(gdn, "_fla_fwd_h", fwd_h)
+
+    def run(reference):
+        cache = NS(temporal=temporal.clone(), transition=transition.clone(),
+                   conv=[conv.clone()], conv_tails=[tails.clone()])
+        backend = gdn.GDNPICMixin()
+        backend.req_to_token_pool = NS(mamba2_layer_cache=lambda _:cache)
+        backend.forward_metadata = NS(mamba_cache_indices=torch.tensor([0],device="cuda"))
+        backend.init_pic_metadata(fb)
+        assert backend._pic_short_global is not None
+        if reference: backend._pic_short_global=None
+        output = torch.full((1,tokens+1,32,128), 13.,device="cuda",dtype=torch.bfloat16)
+        recurrent_calls.clear(); h_calls.clear()
+        actual = backend._forward_extend_composed(layer,fb,qkv,a,b,linear_attn_output=output[:,:tokens])
+        assert actual.data_ptr()==output.data_ptr()
+        assert recurrent_calls == ([] if reference else [14,query_len])
+        assert len(h_calls)==(2 if reference else 0)  # No successful fallback can pass.
+        assert torch.equal(output[:,tokens:], torch.full_like(output[:,tokens:],13.))
+        return actual.clone(),cache
+
+    expected, expected_cache = run(True)
+    actual, actual_cache = run(False)
+    # Same upstream native-GDN comparison standard as the TEMP prototype, not byte equality.
+    out_error=(actual.float()-expected.float()).abs()
+    state_error=(actual_cache.temporal[0]-expected_cache.temporal[0]).abs()
+    assert out_error.max().item()<2e-3 and out_error.mean().item()<6e-5
+    assert state_error.max().item()<2e-2 and state_error.mean().item()<6e-4
+    assert torch.equal(actual_cache.temporal[1:],temporal[1:])
+    assert torch.equal(actual_cache.transition,transition)
+    assert torch.equal(actual_cache.conv[0],expected_cache.conv[0])
+    assert torch.equal(actual_cache.conv[0][1:],conv[1:])
+    assert torch.equal(actual_cache.conv_tails[0],expected_cache.conv_tails[0])
+    assert torch.equal(actual_cache.conv_tails[0],tails)
+    assert torch.equal(qkv,saved_input) and torch.equal(plan.out_cache_loc,saved_locations)

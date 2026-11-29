@@ -12,6 +12,7 @@ from sglang.srt.utils import is_cpu, is_npu
 if not is_cpu():
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import fused_qkv_split_gdn_prefill
     from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h as _fla_fwd_h
+    from sglang.kernels.ops.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule as _fla_recurrent
     from sglang.kernels.ops.attention.fla.chunk_fwd import chunk_gated_delta_rule_fwd_intra as _fla_fwd_intra
     from sglang.kernels.ops.attention.fla.chunk_o import chunk_fwd_o as _fla_fwd_o
     from sglang.kernels.ops.attention.fla.cumsum import chunk_local_cumsum as _fla_cumsum
@@ -25,6 +26,41 @@ elif is_cpu():
     from sgl_kernel.mamba import causal_conv1d_fn_cpu as causal_conv1d_fn
 
     fused_gdn_gating = torch.ops.sgl_kernel.fused_gdn_gating_cpu
+
+
+def _short_global_plan(batch, orders):
+    """A zero-seeded system, immutable cached documents, then terminal query."""
+    settings = batch.pic_algorithm.settings
+    works = batch.pic_segment_forward.works
+    if (batch.batch_size != 1 or len(batch.pic_reqs) != 1 or len(works) != 2
+            or settings.compose != "transition" or settings.position_correction
+            or settings.recompute_positions or settings.has_recompute_budget
+            or settings.dummy_tokens or settings.dummy_content is not None):
+        return None
+    req = batch.pic_reqs[0]
+    system, query = works
+    if (req.uni_used_radix or req.pic_hit_seam_positions or not req.pic_hit_segments
+            or system.role != "system" or query.role != "query"
+            or system.span[0] != 0 or query.span[1] != len(req.origin_input_ids)
+            or system.row_start != 0 or query.row_start != system.row_end
+            or query.row_end != batch.pic_segment_forward.input_ids.numel()
+            or set(req.pic_miss_segments) != {system.span, query.span}):
+        return None
+    for work in works:
+        if (work.request != 0 or work.kind != "link" or work.local or work.cache_only
+                or work.row_start != work.real_row_start
+                or not 1 <= work.row_end - work.row_start <= 64
+                or work.real_positions != tuple(range(*work.span))):
+            return None
+        _, public, state = req.pic_miss_segment_slots[work.span]
+        if public is not None or state is not None:
+            return None
+    if (len(orders) != 1 or len(orders[0]) != len(req.pic_hit_segments) + 2
+            or orders[0][0] != (1, 0, 0) or orders[0][-1] != (1, 1, 1)
+            or any(source != 0 or type(row) is not int or row < 0 or seed is not None
+                   for source, row, seed in orders[0][1:-1])):
+        return None
+    return system.row_end, [orders[0][1:-1]]
 
 
 def _reuse_workspace(buffer, shape, dtype, device):
@@ -137,6 +173,7 @@ class GDNPICMixin:
 
         works = forward_batch.pic_segment_forward.works
         count = forward_batch.batch_size
+        self._pic_short_global = _short_global_plan(forward_batch, self._pic_compose_plan)
         self._pic_isolated_compile = (
             count > 0 and len(works) == self._pic_compute_seg_indices.numel()
             == self._pic_compute_persist_src.numel() == count
@@ -387,6 +424,37 @@ class GDNPICMixin:
         g_contig = g.contiguous()
         beta_contig = beta.contiguous()
         scale = layer.head_k_dim ** -0.5
+
+        short = self._pic_short_global
+        if (short is not None and q_normed.is_cuda and torch.version.hip is None
+                and q_normed.dtype == k_normed.dtype == v_contig.dtype == torch.bfloat16
+                and q_normed.shape[2:] == k_normed.shape[2:] == (16, 128)
+                and v_contig.shape[2:] == (32, 128)
+                and ssm_states.dtype == torch.float32 and transition_pool is not None
+                and transition_pool.dtype == torch.float32
+                and ssm_states.shape[1:] == transition_pool.shape[1:] == (32, 128, 128)
+                and seq_len == forward_batch.pic_segment_forward.input_ids.numel()):
+            boundary, docs_orders = short
+            sys_output, sys_state = _fla_recurrent(
+                q_normed[:, :boundary], k_normed[:, :boundary], v_contig[:, :boundary],
+                g_contig[:, :boundary], beta_contig[:, :boundary], scale=scale,
+                initial_state=None, output_final_state=True, use_qk_l2norm_in_kernel=False)
+            accumulated = self._pic_h_accum_buf[:1]
+            accumulated.copy_(sys_state)
+            forward_batch.pic_algorithm.compose_recurrent_states(
+                docs_orders, ((ssm_states, transition_pool),
+                              (self._pic_recompute_temp_states, self._pic_recompute_temp_transitions)),
+                self._pic_recompute_kernel_h0, accumulated)
+            query_output, final_state = _fla_recurrent(
+                q_normed[:, boundary:], k_normed[:, boundary:], v_contig[:, boundary:],
+                g_contig[:, boundary:], beta_contig[:, boundary:], scale=scale,
+                initial_state=accumulated, output_final_state=True, use_qk_l2norm_in_kernel=False)
+            ssm_states[self._pic_req_dst_indices_long] = final_state.to(ssm_states.dtype)
+            output = torch.cat((sys_output, query_output), dim=1, out=linear_attn_output)
+            if _diag_dump.gdn_enabled(layer.layer_id):
+                _diag_dump.dump_o(layer.layer_id, "pic", output)
+                _diag_dump.dump_ssm_finals(layer.layer_id, final_state, forward_batch.batch_size)
+            return output
 
         # cumsum + fwd_intra reset at compute-row boundaries (each row is a
         # contiguous span in mixed_qkv; per-row g_cumsum stays self-contained).
