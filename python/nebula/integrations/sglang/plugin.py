@@ -175,8 +175,14 @@ def register():
     from sglang.srt.utils import is_cuda
     from sglang.srt.mem_cache.registry import register_radix_cache_backend
     from nebula.integrations.sglang.cache.factory import build_cache
+    from nebula.integrations.sglang.serving.scheduler import run_batch
 
     register_radix_cache_backend("nebula", build_cache)
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.run_batch",
+        run_batch,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.mem_cache.registry.create_tree_cache",
         _create_tree_cache,

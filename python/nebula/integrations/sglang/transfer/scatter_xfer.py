@@ -1997,7 +1997,7 @@ def pic_combine_cached_tokens(scheduler, req):
     return total
 
 
-def try_push_pending(scheduler):
+def try_push_pending(scheduler, *, ready_only=False):
     """Scheduler-tick hook (worker side): drain _pic_push_pending — for each
     registered scatter segment whose combine dst handle has now arrived, WRITE
     it and drop the pending entry. Expired (deadline passed) or evicted
@@ -2016,6 +2016,16 @@ def try_push_pending(scheduler):
             h = handles.get(key)
             if h is not None:
                 entry = tc._entries.get(item["seg_hash"])
+                if ready_only and (entry is None or entry.full_kv_slots is None
+                        or getattr(entry, "transient", False) or entry.lock_ref < 1
+                        or item.get("hold_released")
+                        or any(record[0] is entry for record in tc._pic_pending.values())
+                        or (entry.mamba_state_slot is not None
+                            and not isinstance(entry.mamba_state_slot, (int, np.integer)))
+                        or (getattr(entry.full_kv_slots, "_pic_xfer_indices", None) is None
+                            and getattr(getattr(entry.full_kv_slots, "_pic_xfer_indices_cpu", None),
+                                        "device", None) != torch.device("cpu"))):
+                    continue  # Normal drain owns first D2H, loading and cleanup.
                 if entry is None:
                     logger.warning(
                         "scatter_xfer: push-pending %s entry evicted; drop", key

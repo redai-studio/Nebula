@@ -75,7 +75,7 @@ def test_cache_plugin_registration():
         forward_token_selection_logits,
         HookType.AROUND,
     )
-    assert registration.call_count == 19
+    assert registration.call_count == 20
     registration.assert_any_call(
         "sglang.srt.utils.hf_transformers.config.get_config",
         adapt_ring_config,
@@ -250,7 +250,7 @@ from nebula.integrations.sglang.plugin import register
 from sglang.srt.plugins.hook_registry import HookRegistry
 register()
 HookRegistry.apply_hooks()
-assert len(HookRegistry._patched) == 11, HookRegistry._patched
+assert len(HookRegistry._patched) == 12, HookRegistry._patched
 assert 'sglang.srt.disaggregation.nixl.conn' not in sys.modules
 from sglang.srt.configs import model_config
 from sglang.srt.utils.hf_transformers.config import get_config

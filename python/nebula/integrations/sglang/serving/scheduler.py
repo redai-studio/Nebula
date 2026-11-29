@@ -23,7 +23,87 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def run_batch(original, self, batch, *args, **kwargs):
+    self._pic_prefill_control_intake(batch)
+    return original(self, batch, *args, **kwargs)
+
+
 class NebulaSchedulerMixin:
+    def _pic_prefill_control_intake(self, batch):
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        parallel = get_parallel()
+        if (self.disaggregation_mode != DisaggregationMode.PREFILL
+                or not getattr(self.server_args, "pic_algorithm", None)
+                or self.device != "cuda" or batch.forward_mode != ForwardMode.EXTEND
+                or not batch.reqs
+                or any(size != 1 for size in (parallel.tp_size, parallel.dp_size,
+                                             parallel.pp_size, parallel.attn_cp_size))):
+            return
+        receiver = self.request_receiver
+        cache = self.tree_cache
+        pic = getattr(cache, "pic", None)
+        if (pic is None or getattr(pic, "_hicache_controller", True) is not None
+                or getattr(cache, "_fixed_partition", True)
+                or getattr(self, "enable_hierarchical_cache", True)
+                or getattr(self, "enable_lmcache", True)
+                or getattr(self, "enable_unified_cache_external_linker", True)
+                or receiver.input_blocker is not None or receiver.recv_skipper is not None
+                or receiver.mm_receiver is not None
+                or receiver.scripted_scheduler_hook is not None):
+            return
+        from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+        from sglang.srt.managers.io_struct import (
+            TokenizedGenerateReqInput, TokenizedEmbeddingReqInput,
+            BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput,
+            PicScatterHandleReq,
+        )
+
+        ordinary = (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput,
+                    BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        if any(not isinstance(req, ordinary) for req in self._deferred_input_requests):
+            return
+        parked = {id(item["req"]) for item in getattr(self, "_pic_combine_parked", ())}
+        for req in batch.reqs:
+            if (not getattr(req, "is_pic_combine", False)
+                    or getattr(req, "pic_scatter_single_seg", False) or id(req) in parked
+                    or getattr(getattr(req, "lock", None), "node", None) is not req):
+                return
+            for key, entry in req.pic_segment_entries.items():
+                if key == RADIX_PREFIX_SEG0_HASH:
+                    # Synthetic seg0 borrows native radix slots, not a PIC entry.
+                    if (not getattr(req, "uni_used_radix", False) or req.last_node is None
+                            or getattr(req, "_pic_radix_lock", None) is None):
+                        return
+                    continue
+                held = req.pic_entry_locks.get(key)
+                if (held is None or held[0] is not entry or held[1] <= 0
+                        or entry.lock_ref < held[1] or cache._entries.get(key) is not entry):
+                    return
+        import torch
+        if torch.cuda.is_current_stream_capturing():
+            return
+
+        def receive_handle(handle):
+            self.handle_pic_scatter_handle(handle)
+            return True
+
+        receiver.progress_raw_request(receive_handle)
+        # A deferred admin/terminal frame must first pass normal dispatch.
+        if any(not isinstance(req, (*ordinary, PicScatterHandleReq))
+               or (isinstance(req, PicScatterHandleReq) and req.terminal_error is not None)
+               for req in receiver.raw_staging):
+            return
+        from nebula.integrations.sglang.transfer.scatter_xfer import (
+            drain_transfers, try_push_pending,
+        )
+
+        # No new request is admitted here. A cached entry alone does not prove
+        # DONE/r0 publication; only original retired-source pending holds can WRITE.
+        try_push_pending(self, ready_only=True)
+        drain_transfers(self)
+
     def _pic_init_dummy_ids(self):
         from nebula.integrations.sglang.cache.picache import PICache
         from nebula.integrations.sglang.server_args import resolve_dummy_ids
