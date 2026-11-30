@@ -63,6 +63,20 @@ def _short_global_plan(batch, orders):
     return system.row_end, [orders[0][1:-1]]
 
 
+def _direct_cold_targets(batch):
+    """Use only the still-unpublished public slots allocated for these misses."""
+    targets = []
+    for work in batch.pic_segment_forward.works:
+        req = batch.pic_reqs[work.request]
+        if work.span in req.pic_settled_miss_segments:
+            return None
+        _, public, slot = req.pic_miss_segment_slots[work.span]
+        if public is None or type(slot) is not int or slot < 0:
+            return None
+        targets.append(slot)
+    return tuple(targets) if len(set(targets)) == len(targets) else None
+
+
 def _reuse_workspace(buffer, shape, dtype, device):
     if (buffer is None or buffer.shape != shape
             or buffer.dtype != dtype or buffer.device != device):
@@ -195,6 +209,11 @@ class GDNPICMixin:
                         and getattr(req, "pending_bootstrap", True) is False
                         for req in forward_batch.pic_reqs)
             )
+
+        self._pic_direct_cold_targets = (
+            _direct_cold_targets(forward_batch)
+            if self._pic_isolated_compile and self._pic_terminal_scatter
+            and forward_batch.pic_algorithm.settings.compose == "transition" else None)
 
         _, heads, _, key_dim = cache.temporal.shape
         input_ids = forward_batch.pic_segment_forward.input_ids
@@ -473,6 +492,20 @@ class GDNPICMixin:
         temp_transitions = self._pic_recompute_temp_transitions
         compute_transitions = transition_pool is not None or self._pic_requires_fresh_transition
         isolated = self._pic_isolated_compile
+        targets = self._pic_direct_cold_targets
+        inner = (layer.head_v_dim * layer.head_k_dim,
+                 layer.head_k_dim, 1)
+        direct = (targets is not None and q_normed.is_cuda and torch.version.hip is None
+                  and ssm_states.dtype == torch.float32 and transition_pool is not None
+                  and transition_pool.dtype == torch.float32
+                  and ssm_states.device == transition_pool.device == device
+                  and ssm_states.shape == transition_pool.shape
+                  and ssm_states.shape[1:] == (layer.num_v_heads, layer.head_v_dim, layer.head_k_dim)
+                  and ssm_states.stride()[1:] == transition_pool.stride()[1:] == inner
+                  and ssm_states.stride(0) >= layer.num_v_heads * inner[0]
+                  and transition_pool.stride(0) >= layer.num_v_heads * inner[0]
+                  and max(targets) < ssm_states.shape[0]
+                  and ssm_states.untyped_storage().data_ptr() != transition_pool.untyped_storage().data_ptr())
 
         if C > 0:
             # bf16 w (NOT w.float()) — triton 3.6.0 fp32 tl.dot is broken.
@@ -487,7 +520,7 @@ class GDNPICMixin:
                 )
 
         # Independent compile has no incoming state; the output pass also produces S.
-        kernel_h0_buf = temp_states if isolated else _compose_pic_states(
+        kernel_h0_buf = (ssm_states if direct else temp_states) if isolated else _compose_pic_states(
             self, forward_batch, ssm_states, transition_pool, temp_states,
             temp_transitions if compute_transitions else None,
         )
@@ -497,9 +530,10 @@ class GDNPICMixin:
             _h_p3, v_new_p3 = _fla_fwd_h(
                 k=k_normed, w=w, u=u, g=g_cumsum,
                 initial_state=kernel_h0_buf, zero_initial_state=isolated,
-                initial_state_indices=compute_indices,
+                initial_state_indices=self._pic_compute_persist_dst if direct else compute_indices,
                 cu_seqlens=compute_cu, chunk_indices=chunk_indices, chunk_offsets=chunk_offsets,
-                transition_state=temp_transitions if isolated and compute_transitions else None,
+                transition_state=(transition_pool if direct else temp_transitions)
+                    if isolated and compute_transitions else None,
             )
             core_attn_out = _fla_fwd_o(
                 q=q_normed, k=k_normed, v=v_new_p3, h=_h_p3, g=g_cumsum,
@@ -515,9 +549,10 @@ class GDNPICMixin:
 
         if isolated:
             dst = self._pic_compute_persist_dst
-            ssm_states[dst] = kernel_h0_buf.to(ssm_states.dtype)
-            if transition_pool is not None:
-                transition_pool[dst] = temp_transitions.to(transition_pool.dtype)
+            if not direct:
+                ssm_states[dst] = kernel_h0_buf.to(ssm_states.dtype)
+                if transition_pool is not None:
+                    transition_pool[dst] = temp_transitions.to(transition_pool.dtype)
             if not getattr(self, "_pic_terminal_scatter", False):
                 ssm_states[self._pic_req_dst_indices_long] = kernel_h0_buf.to(ssm_states.dtype)
         else:
@@ -526,6 +561,7 @@ class GDNPICMixin:
         if _diag_dump.gdn_enabled(layer.layer_id):
             _diag_dump.dump_o(layer.layer_id, "pic", core_attn_out)
             _diag_dump.dump_ssm_finals(layer.layer_id,
-                kernel_h0_buf if isolated else self._pic_h_accum_buf, forward_batch.batch_size)
+                (ssm_states[self._pic_compute_persist_dst] if direct else kernel_h0_buf)
+                if isolated else self._pic_h_accum_buf, forward_batch.batch_size)
 
         return core_attn_out

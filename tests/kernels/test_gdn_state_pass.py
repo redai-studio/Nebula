@@ -486,3 +486,145 @@ def test_short_global_native_recurrence_keeps_layer_state_and_tails(monkeypatch,
     assert torch.equal(actual_cache.conv_tails[0],expected_cache.conv_tails[0])
     assert torch.equal(actual_cache.conv_tails[0],tails)
     assert torch.equal(qkv,saved_input) and torch.equal(plan.out_cache_loc,saved_locations)
+
+
+@pytest.mark.parametrize("case", ["eligible", "duplicate", "settled", "no_public", "no_slot", "nonint", "negative"])
+def test_direct_cold_targets_require_fresh_allocation_receipts(case):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+    path=Path(__file__).resolve().parents[2]/"python/nebula/integrations/sglang/attention/gdn.py"
+    tree=ast.parse(path.read_text())
+    node=next((n for n in tree.body if getattr(n,"name",None)=="_direct_cold_targets"),None)
+    reqs=[NS(pic_miss_segment_slots={(0,9):(None,object(),slot)},pic_settled_miss_segments=set())
+          for slot in (5,8)]
+    works=[NS(request=i,span=(0,9)) for i in range(2)]
+    batch=NS(pic_reqs=reqs,pic_segment_forward=NS(works=works))
+    if case=="duplicate": reqs[1].pic_miss_segment_slots[(0,9)]=(None,object(),5)
+    elif case=="settled": reqs[0].pic_settled_miss_segments.add((0,9))
+    elif case=="no_public": reqs[0].pic_miss_segment_slots[(0,9)]=(None,None,5)
+    elif case=="no_slot": reqs[0].pic_miss_segment_slots[(0,9)]=(None,object(),None)
+    elif case=="nonint": reqs[0].pic_miss_segment_slots[(0,9)]=(None,object(),object())
+    elif case=="negative": reqs[0].pic_miss_segment_slots[(0,9)]=(None,object(),-1)
+    got=None
+    if node is not None:
+        ns={};exec(compile(ast.Module(body=[node],type_ignores=[]),str(path),"exec"),ns)
+        got=ns["_direct_cold_targets"](batch)
+    assert got==((5,8) if case=="eligible" else None)
+
+
+def _make_direct_cold_case(lengths, strided):
+    """Existing GDN layer helpers, with fresh nonconsecutive public state slots."""
+    from types import SimpleNamespace as NS
+    from nebula.algorithms.hypic import HYPICAlgorithm,HYPICSetting
+    from nebula.integrations.sglang.attention import gdn
+    from nebula.integrations.sglang.execution.segment_forward import SegmentForward,SegmentWork
+    count,heads,width,channels=len(lengths),32,128,8192
+    tokens=sum(lengths);pool_slots=3*count+3
+    targets=[2*count+1,count+2,3*count+1][:count]
+    assert len(set(targets))==count and min(targets)>=count
+    algorithm=HYPICAlgorithm(HYPICSetting(position_correction=False,recompute_tokens=0))
+    works=[];reqs=[];cursor=0
+    for i,(length,slot) in enumerate(zip(lengths,targets)):
+        span=(0,length)
+        works.append(SegmentWork(i,span,"chunk",True,"compile",cursor,cursor,cursor+length,tuple(range(length))))
+        reqs.append(NS(origin_input_ids=[0]*length,pic_scatter_single_seg=True,
+            extend_end=length,inflight_middle_chunks=0,pending_bootstrap=False,
+            pic_hit_segments=[],pic_segment_entries={},pic_miss_segments=[span],
+            pic_miss_segment_slots={span:(None,torch.arange(length,device="cuda"),slot)},
+            pic_settled_miss_segments=set(),uni_used_radix=False))
+        cursor+=length
+    plan=SegmentForward(torch.zeros(tokens,device="cuda",dtype=torch.long),torch.arange(tokens,device="cuda"),
+                        torch.arange(tokens,device="cuda"),list(lengths),works)
+    batch=NS(batch_size=count,pic_algorithm=algorithm,pic_segment_forward=plan,pic_reqs=reqs)
+    qkv=torch.randn(tokens,channels,device="cuda",dtype=torch.bfloat16)
+    a=torch.randn(tokens,heads,device="cuda",dtype=torch.bfloat16);b=torch.randn_like(a)
+    layer=NS(layer_id=0,activation="silu",A_log=torch.zeros(heads,device="cuda"),
+        dt_bias=torch.zeros(heads,device="cuda"),q_dim=2048,k_dim=2048,v_dim=4096,
+        num_q_heads=16,num_k_heads=16,num_v_heads=heads,head_q_dim=width,head_k_dim=width,head_v_dim=width,
+        conv_weights=torch.randn(channels,4,device="cuda",dtype=torch.bfloat16)*.05,bias=None)
+    inner=heads*width*width
+    s_storage=torch.randn(pool_slots,inner+(64 if strided else 0),device="cuda")
+    t_storage=torch.randn(pool_slots,inner+(128 if strided else 0),device="cuda")
+    s_storage[targets,:inner]=float("nan");t_storage[targets,:inner]=float("nan")
+    conv=torch.randn(pool_slots,channels,3,device="cuda",dtype=torch.bfloat16)
+    tails=torch.randn_like(conv)
+    caches=[];backends=[];stores=[]
+    for reference in (True,False):
+        s,t=s_storage.clone(),t_storage.clone()
+        cache=NS(temporal=s[:,:inner].view(pool_slots,heads,width,width),
+            transition=t[:,:inner].view(pool_slots,heads,width,width),
+            conv=[conv.clone()],conv_tails=[tails.clone()])
+        backend=gdn.GDNPICMixin()
+        backend.req_to_token_pool=NS(mamba2_layer_cache=lambda _,c=cache:c)
+        backend.forward_metadata=NS(mamba_cache_indices=torch.arange(count,device="cuda"))
+        backend._model_runner=NS(server_args=NS(disaggregation_mode="prefill"))
+        backend.init_pic_metadata(batch)
+        assert backend._pic_isolated_compile and backend._pic_terminal_scatter
+        assert backend._pic_direct_cold_targets==tuple(targets)
+        if reference:backend._pic_direct_cold_targets=None
+        caches.append(cache);backends.append(backend);stores.append((s,t))
+    def run(reference):
+        backend=backends[0 if reference else 1]
+        return backend._forward_extend_composed(layer,batch,qkv,a,b)
+    return NS(run=run,gdn=gdn,targets=targets,caches=caches,backends=backends,stores=stores,
+              saved=(s_storage,t_storage,conv,tails),inner=inner,count=count,batch=batch)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),reason="CUDA required")
+@pytest.mark.parametrize("lengths,strided", [((5,64,79),True),((239,240,238),True),((16,),False)])
+def test_direct_cold_state_matches_original_pool_copies_bitwise(monkeypatch,lengths,strided):
+    torch.manual_seed(351)
+    case=_make_direct_cold_case(lengths,strided)
+    native=case.gdn._fla_fwd_h
+    captured=[];destinations=[]
+    def fwd_h(*args,**kw):
+        destinations.append((kw["initial_state"],kw.get("transition_state"),kw["initial_state_indices"]))
+        h,v=native(*args,**kw)
+        captured.append((h.clone(),v.clone()))
+        return h,v
+    monkeypatch.setattr(case.gdn,"_fla_fwd_h",fwd_h)
+    expected=case.run(True).clone();actual=case.run(False).clone()
+    def byteeq(a,b):return torch.equal(a.contiguous().view(torch.uint8),b.contiguous().view(torch.uint8))
+    assert len(captured)==2  # H1 remains skipped; no successful fallback can pass.
+    assert destinations[0][0] is case.backends[0]._pic_recompute_temp_states
+    assert destinations[1][0] is case.caches[1].temporal
+    assert destinations[1][1] is case.caches[1].transition
+    assert destinations[1][2] is case.backends[1]._pic_compute_persist_dst
+    assert byteeq(expected,actual)
+    for left,right in zip(captured[0],captured[1]):assert byteeq(left,right)
+    for name in ("temporal","transition"):
+        assert byteeq(getattr(case.caches[0],name),getattr(case.caches[1],name))
+    for name in ("conv","conv_tails"):
+        assert byteeq(getattr(case.caches[0],name)[0],getattr(case.caches[1],name)[0])
+    untouched=[i for i in range(case.stores[0][0].shape[0]) if i not in case.targets]
+    for s,t in case.stores:
+        assert byteeq(s[untouched],case.saved[0][untouched])
+        assert byteeq(t[untouched],case.saved[1][untouched])
+        assert byteeq(s[:,case.inner:],case.saved[0][:,case.inner:])
+        assert byteeq(t[:,case.inner:],case.saved[1][:,case.inner:])
+    assert byteeq(case.caches[1].conv[0],case.saved[2])
+    assert byteeq(case.caches[1].conv_tails[0][untouched],case.saved[3][untouched])
+
+
+@pytest.mark.parametrize("case", ["strided", "alias", "dtype", "inner_stride", "bounds"])
+def test_direct_cold_pool_guard_accepts_only_native_slot_layout(case):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+    path=Path(__file__).resolve().parents[2]/"python/nebula/integrations/sglang/attention/gdn.py"
+    tree=ast.parse(path.read_text())
+    node=next(n for n in ast.walk(tree) if isinstance(n,ast.Assign)
+              and any(isinstance(t,ast.Name) and t.id=="direct" for t in n.targets))
+    states=torch.empty_strided((12,2,128,128),(32832,16384,128,1))
+    transitions=torch.empty_strided((12,2,128,128),(32960,16384,128,1))
+    targets=(7,5,10)
+    if case=="alias":transitions=states
+    elif case=="dtype":transitions=transitions.bfloat16()
+    elif case=="inner_stride":transitions=transitions.transpose(-1,-2)
+    elif case=="bounds":targets=(12,)
+    ns=dict(targets=targets,q_normed=NS(is_cuda=True),torch=torch,ssm_states=states,
+        transition_pool=transitions,device=states.device,
+        layer=NS(num_v_heads=2,head_v_dim=128,head_k_dim=128),inner=(16384,128,1))
+    exec(compile(ast.Module(body=[node],type_ignores=[]),str(path),"exec"),ns)
+    assert ns["direct"]==(case=="strided")
