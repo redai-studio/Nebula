@@ -24,7 +24,7 @@
     "upstream": "v0.5.22",
     "base_commit": "baa9befa381511cd4d56f83980951e5a45fffc6d",
     "branch": "pic/nebula-sglang-v0.5.22",
-    "commit": "fb2824f167716c146760789903c35d54d0edfb78"
+    "commit": "d4f774602a12e64d72ac9110b93b6e0064fef8ca"
   },
   "dynamo": {
     "repository": "https://github.com/redai-studio/dynamo.git",

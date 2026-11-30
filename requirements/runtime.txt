@@ -1,7 +1,7 @@
 # Locked for Ubuntu 24.04 x86_64 / Python 3.12 / CUDA 13.0.3.
 # Includes runtime and native-build dependencies from the paired forks.
 # The three engine distributions are built from source by tools/install.py.
-# sglang: fb2824f167716c146760789903c35d54d0edfb78
+# sglang: d4f774602a12e64d72ac9110b93b6e0064fef8ca
 # dynamo: c9e7120edf106e53f118cdb517fc24361bad4d70
 --index-url https://pypi.org/simple
 --extra-index-url https://pypi.nvidia.com

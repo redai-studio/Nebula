@@ -179,10 +179,10 @@ class NebulaSchedulerMixin:
                 return super().maybe_send_cached_prefix_chunk(req)
         return super().maybe_send_cached_prefix_chunk(req)
 
-    def _pic_process_ready_final_result(self, next_batch):
-        # Admission/preparation already chose next_batch; never select it again.
+    def _pic_process_ready_final_result(self, next_batch=None):
+        # With a younger result, its delayed sampling still owns the loop locals.
         parallel = get_parallel()
-        if (not getattr(self.server_args, "pic_algorithm", None) or not self.result_queue
+        if (not getattr(self.server_args, "pic_algorithm", None) or len(self.result_queue) != 1
                 or not self.is_generation or not self.spec_algorithm.is_none()
                 or self.enable_lora or self.chunked_req is not None
                 or any(size != 1 for size in (parallel.tp_size, parallel.dp_size,
@@ -191,16 +191,19 @@ class NebulaSchedulerMixin:
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
         old_batch, result = self.result_queue[0]
-        if (old_batch.forward_mode != ForwardMode.EXTEND
-                or next_batch.forward_mode != ForwardMode.EXTEND
-                or not old_batch.reqs or not next_batch.reqs
-                or {id(req) for req in old_batch.reqs} & {id(req) for req in next_batch.reqs}):
+        if old_batch.forward_mode != ForwardMode.EXTEND or not old_batch.reqs:
             return False
+        reqs = old_batch.reqs
+        if next_batch is not None:
+            if (next_batch.forward_mode != ForwardMode.EXTEND or not next_batch.reqs
+                    or {id(req) for req in old_batch.reqs} & {id(req) for req in next_batch.reqs}):
+                return False
+            reqs = (*reqs, *next_batch.reqs)
         if any(not (getattr(req, "is_pic_combine", False)
                     or getattr(req, "pic_scatter_single_seg", False))
                or req.inflight_middle_chunks != 0 or req.grammar is not None
                or req.extend_end != len(req.origin_input_ids)
-               for req in (*old_batch.reqs, *next_batch.reqs)):
+               for req in reqs):
             return False
         if (result.delay_sample_func is not None or result.copy_done is None
                 or not result.copy_done.query()):
@@ -208,6 +211,18 @@ class NebulaSchedulerMixin:
         self.result_queue.popleft()
         self.process_batch_result(old_batch, result)
         return True
+
+    def _pic_retire_cached_hits(self):
+        hit_retire = getattr(self, "_pic_hit_retire", None)
+        if hit_retire:
+            from nebula.integrations.sglang.transfer.scatter_xfer import pic_scatter_retire
+
+            self._pic_hit_retire = []
+            for req, seg_hash in hit_retire:
+                try:
+                    pic_scatter_retire(self, req, seg_hash, recomputed=False)
+                except Exception as e:
+                    logger.warning("pic hit-retire failed rid=%s: %s", req.rid, e)
 
     def _pic_drain(self):
         # PIC Scatter: every-tick hook.
@@ -221,8 +236,17 @@ class NebulaSchedulerMixin:
             try_push_pending,
         )
 
+        coalescing = self._pic_scatter_coalescing_enabled()
+        if coalescing:
+            self._pic_retire_cached_hits()
         try_push_pending(self)
         drain_transfers(self)
+        if coalescing:
+            self.waiting_queue = [
+                req for req in self.waiting_queue if not self._pic_scatter_hit(req)
+            ]
+            # A notification can make another waiting source a cache hit.
+            self._pic_retire_cached_hits()
 
         # PIC C2 sender-escape: drain scatter handle-envelopes OUT to the main
         # process (one drain per tick, non-blocking). send_output with recv_obj
@@ -299,21 +323,8 @@ class NebulaSchedulerMixin:
 
             _release_combines_lockstep(self, rooms)
 
-        if self._pic_scatter_coalescing_enabled():
-            self.waiting_queue = [
-                req for req in self.waiting_queue if not self._pic_scatter_hit(req)
-            ]
-
-        hit_retire = getattr(self, "_pic_hit_retire", None)
-        if hit_retire:
-            from nebula.integrations.sglang.transfer.scatter_xfer import pic_scatter_retire
-
-            self._pic_hit_retire = []
-            for req, seg_hash in hit_retire:
-                try:
-                    pic_scatter_retire(self, req, seg_hash, recomputed=False)
-                except Exception as e:
-                    logger.warning("pic hit-retire failed rid=%s: %s", req.rid, e)
+        if not coalescing:
+            self._pic_retire_cached_hits()
 
         if pic_perf.PIC_PERF_ENABLED:
             pic_perf.drain_forward_events(self)
