@@ -93,7 +93,8 @@ impl History {
 pub struct DynamicCachePolicy {
     pc: History,
     pic: History,
-    // H_PC, H_PIC, G_PC, G_PIC, measured in nonoverlapping token positions.
+    // H_PC, H_PIC, G_PC, G_PIC in tokens. PIC excludes actual PC hits;
+    // G_PC may overlap either H_PIC or G_PIC.
     counts: [u64; 4],
     requests: usize,
     update_requests: usize,
@@ -166,37 +167,31 @@ impl DynamicCachePolicy {
         }
         self.counts[0] += resident_end as u64;
         self.counts[2] += (prefix_end - resident_end) as u64;
-        for &(hash, end) in prefixes {
-            if end > resident_end && end <= prefix_end {
-                self.pc.ghost.remove(hash);
-            }
-        }
-        self.observe_pic_and_update(prefix_end, segments, segment_hashes, segment_resident)
+        self.observe_pic_and_update(resident_end, segments, segment_hashes, segment_resident)
     }
 
     fn observe_pic_and_update(
         &mut self,
-        prefix_end: usize,
+        resident_end: usize,
         segments: &[(usize, usize)],
         segment_hashes: &[u64],
         segment_resident: &[bool],
     ) -> Option<f64> {
         debug_assert_eq!(segments.len(), segment_hashes.len());
         debug_assert_eq!(segments.len(), segment_resident.len());
-        // Reconcile before consuming, so repeated content at distinct positions
-        // contributes its coverage while still consuming only one ghost identity.
+        // Reconcile before counting so repeated content at distinct positions
+        // contributes its coverage; reads retain ghost history until real recovery.
         let ghosts: Vec<_> = segment_hashes
             .iter()
             .zip(segment_resident)
             .map(|(&hash, &resident)| self.pic.observe(hash, resident))
             .collect();
         for (i, &(start, end)) in segments.iter().enumerate() {
-            let tokens = end.saturating_sub(start.max(prefix_end));
+            let tokens = end.saturating_sub(start.max(resident_end));
             if segment_resident[i] {
                 self.counts[1] += tokens as u64;
             } else if ghosts[i] && tokens > 0 {
                 self.counts[3] += tokens as u64;
-                self.pic.ghost.remove(segment_hashes[i]);
             }
         }
         self.requests += 1;
@@ -232,7 +227,125 @@ mod tests {
     use super::{DynamicCachePolicy, cache_shares};
 
     #[test]
-    fn prefix_residency_and_ghost_precede_pic_without_double_counting() {
+    fn pic_counts_exclude_actual_pc_only_for_all_history_combinations() {
+        for pc_history in [false, true] {
+            for pic_history in [false, true] {
+                for pic_hit in [false, true] {
+                    let mut policy = DynamicCachePolicy::new(8, 16, None, 0.5);
+                    if pc_history {
+                        policy.remember_prefix(&[11]);
+                    }
+                    if pic_history {
+                        policy.remember_pic(&[21]);
+                    }
+                    policy.observe_checkpoints(&[(11, 8)], 0, &[(0, 8)], &[21], &[pic_hit]);
+                    assert_eq!(
+                        policy.counts,
+                        [
+                            0,
+                            if pic_hit { 8 } else { 0 },
+                            if pc_history { 8 } else { 0 },
+                            if pic_history && !pic_hit { 8 } else { 0 }
+                        ],
+                        "PC history={pc_history}, PIC history={pic_history}, PIC hit={pic_hit}"
+                    );
+                }
+            }
+        }
+        for pic_hit in [false, true] {
+            let mut policy = DynamicCachePolicy::new(8, 16, None, 0.5);
+            policy.remember_pic(&[21]);
+            policy.observe_checkpoints(&[(11, 8)], 8, &[(0, 8)], &[21], &[pic_hit]);
+            assert_eq!(policy.counts, [8, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn partial_actual_pc_preserves_overlapping_ghost_tokens_on_revisits() {
+        let mut policy = DynamicCachePolicy::new(8, 16, None, 0.5);
+        policy.remember_prefix(&[12]);
+        policy.remember_pic(&[21]);
+        for visit in 1..=2 {
+            policy.observe_checkpoints(
+                &[(11, 3), (12, 8)],
+                3,
+                &[(0, 5), (5, 8)],
+                &[21, 21],
+                &[false, false],
+            );
+            // Repeated content counts at its distinct positions; [0,3) is excluded.
+            assert_eq!(policy.counts, [3 * visit, 0, 5 * visit, 5 * visit]);
+        }
+        policy.observe_checkpoints(
+            &[(11, 3), (12, 8)],
+            8,
+            &[(0, 5), (5, 8)],
+            &[21, 21],
+            &[true, true],
+        );
+        assert!(policy.pc.ghost.positions.is_empty());
+        assert!(policy.pic.ghost.positions.is_empty());
+    }
+
+    #[test]
+    fn pc_ghost_revisits_count_until_restore() {
+        let mut policy = DynamicCachePolicy::new(2, 128, None, 0.5);
+        policy.remember_prefix(&[11]);
+        policy.observe_checkpoints(&[(11, 4)], 0, &[], &[], &[]);
+        assert_eq!(policy.counts, [0, 0, 4, 0]);
+        let generation = policy.pc.ghost.positions.get(&11).copied();
+        policy.observe_checkpoints(&[(11, 4)], 0, &[], &[], &[]);
+        assert_eq!(policy.counts, [0, 0, 8, 0]);
+        assert!(generation.is_some());
+        assert_eq!(policy.pc.ghost.positions.get(&11).copied(), generation);
+        policy.remember_prefix(&[11]);
+        assert!(!policy.pc.ghost.positions.contains_key(&11));
+        policy.observe_checkpoints(&[(11, 4)], 4, &[], &[], &[]);
+        assert_eq!(policy.counts, [4, 0, 8, 0]);
+    }
+
+    #[test]
+    fn pic_ghost_revisits_count_until_restore() {
+        let mut policy = DynamicCachePolicy::new(2, 128, None, 0.5);
+        policy.remember_pic(&[21]);
+        policy.observe_checkpoints(&[], 0, &[(0, 4)], &[21], &[false]);
+        assert_eq!(policy.counts, [0, 0, 0, 4]);
+        let generation = policy.pic.ghost.positions.get(&21).copied();
+        policy.observe_checkpoints(&[], 0, &[(0, 4)], &[21], &[false]);
+        assert_eq!(policy.counts, [0, 0, 0, 8]);
+        assert!(generation.is_some());
+        assert_eq!(policy.pic.ghost.positions.get(&21).copied(), generation);
+        policy.observe_checkpoints(&[], 0, &[(0, 4)], &[21], &[true]);
+        assert!(!policy.pic.ghost.positions.contains_key(&21));
+        assert_eq!(policy.counts, [0, 4, 0, 8]);
+    }
+
+    #[test]
+    fn ghost_revisits_do_not_refresh_bounded_history() {
+        for pc in [true, false] {
+            let mut policy = DynamicCachePolicy::new(2, 128, None, 0.5);
+            for hash in [11, 12, 11, 13] {
+                if pc {
+                    if hash != 11 || !policy.knows_checkpoint(hash) {
+                        policy.remember_prefix(&[hash]);
+                    }
+                    policy.observe_checkpoints(&[(hash, 4)], 0, &[], &[], &[]);
+                } else {
+                    if hash != 11 || !policy.knows_pic(hash) {
+                        policy.remember_pic(&[hash]);
+                    }
+                    policy.observe_checkpoints(&[], 0, &[(0, 4)], &[hash], &[false]);
+                }
+            }
+            let history = if pc { &policy.pc } else { &policy.pic };
+            assert!(!history.ghost.positions.contains_key(&11));
+            assert!(history.ghost.positions.contains_key(&12));
+            assert!(history.ghost.positions.contains_key(&13));
+        }
+    }
+
+    #[test]
+    fn actual_prefix_excludes_pic_but_prefix_ghost_can_overlap_hits() {
         let mut policy = DynamicCachePolicy::new(8, 128, None, 0.5);
         let segments = [(0, 4), (4, 8)];
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 8, &segments, &[21, 22], &[true, true]);
@@ -240,18 +353,18 @@ mod tests {
 
         // A visible prefix loss is one ghost reuse, even with a PIC fallback.
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 4, &segments, &[21, 22], &[true, true]);
-        assert_eq!(policy.counts, [12, 0, 4, 0]);
+        assert_eq!(policy.counts, [12, 4, 4, 0]);
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 4, &segments, &[21, 22], &[true, true]);
-        assert_eq!(policy.counts, [16, 4, 4, 0]);
+        assert_eq!(policy.counts, [16, 8, 8, 0]);
 
         // A known checkpoint store supplies history before its next miss.
         policy.remember_prefix(&[11, 12]);
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 0, &segments, &[21, 22], &[true, true]);
-        assert_eq!(policy.counts, [16, 4, 12, 0]);
+        assert_eq!(policy.counts, [16, 16, 16, 0]);
     }
 
     #[test]
-    fn pic_ghost_is_consumed_once_and_partial_prefix_excludes_only_covered_tokens() {
+    fn pic_ghost_revisits_keep_partial_prefix_exclusion() {
         let mut policy = DynamicCachePolicy::new(8, 128, None, 0.5);
         let segments = [(0, 6), (6, 10)];
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 4, &segments, &[21, 22], &[true, true]);
@@ -259,10 +372,10 @@ mod tests {
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 4, &segments, &[21, 22], &[false, true]);
         assert_eq!(policy.counts, [8, 10, 0, 2]);
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 4, &segments, &[21, 22], &[false, true]);
-        assert_eq!(policy.counts, [12, 14, 0, 2]);
+        assert_eq!(policy.counts, [12, 14, 0, 4]);
         policy.remember_pic(&[21]);
         policy.observe_checkpoints(&[(11, 4), (12, 8)], 4, &segments, &[21, 22], &[false, true]);
-        assert_eq!(policy.counts, [16, 18, 0, 4]);
+        assert_eq!(policy.counts, [16, 18, 0, 6]);
     }
 
     #[test]
@@ -398,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_ghost_coverage_is_weighted_nonoverlapping_and_consumed_once() {
+    fn checkpoint_ghost_coverage_overlaps_pic_hits_on_revisits() {
         let mut policy = DynamicCachePolicy::new(8, 128, None, 0.5);
         policy.observe_checkpoints(&[(11, 3)], 3, &[], &[], &[]);
         policy.observe_checkpoints(&[(12, 8)], 8, &[], &[], &[]);
@@ -409,12 +522,13 @@ mod tests {
         let hashes = [24, 25, 26, 21, 22];
         let resident = [true, true, true, false, true];
         policy.observe_checkpoints(&prefixes, 3, &segments, &hashes, &resident);
-        // [0,3) PC hit; [3,11) PC ghost; [11,15) PIC ghost; [15,19) PIC hit.
-        assert_eq!(policy.counts, [25, 4, 8, 4]);
+        // [0,3) PC hit; [3,11) PC ghost and PIC hit; [11,15) PIC ghost; [15,19) PIC hit.
+        assert_eq!(policy.counts, [25, 12, 8, 4]);
         policy.observe_checkpoints(&prefixes, 3, &segments, &hashes, &resident);
-        assert_eq!(policy.counts, [28, 16, 8, 4]);
-        assert!(policy.pc.ghost.positions.is_empty());
-        assert!(policy.pic.ghost.positions.is_empty());
+        assert_eq!(policy.counts, [28, 24, 16, 8]);
+        assert!(policy.pc.ghost.positions.contains_key(&12));
+        assert!(policy.pc.ghost.positions.contains_key(&13));
+        assert!(policy.pic.ghost.positions.contains_key(&21));
     }
 
     #[test]
