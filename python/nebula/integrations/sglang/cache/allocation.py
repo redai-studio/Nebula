@@ -287,7 +287,7 @@ def pic_alloc_for_extend(batch, requirements):
     return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu
 
 
-def _alloc_one_mamba(mamba_pool, tree_cache) -> int:
+def _alloc_one_mamba(mamba_pool, tree_cache, *, required=True) -> int | None:
     """Allocate one segment state, evicting unlocked state from the shared cache."""
     slot = mamba_pool.alloc(1)
     if slot is None and tree_cache is not None:
@@ -299,6 +299,8 @@ def _alloc_one_mamba(mamba_pool, tree_cache) -> int:
                 break
             slot = mamba_pool.alloc(1)
     if slot is None:
+        if not required:
+            return None
         raise RuntimeError(
             f"mamba_pool exhausted and cache cannot evict "
             f"(available={mamba_pool.available_size()}, pool_size={mamba_pool.size}, need=1)"

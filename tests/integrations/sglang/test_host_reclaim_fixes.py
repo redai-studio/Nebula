@@ -12,12 +12,16 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import _MambaStrategy
 from nebula.integrations.sglang.cache.radix import NebulaRadixCache
 from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
-from nebula.integrations.sglang.serving.segments import segment_hash
+from nebula.algorithms.hypic import HYPICAlgorithm, HYPICSetting
 
 
 class Request(SimpleNamespace):
     def __init__(self, **kwargs):
-        super().__init__(kv=SimpleNamespace(req_pool_idx=None), prefix_len=0, **kwargs)
+        super().__init__(
+            kv=SimpleNamespace(req_pool_idx=None), prefix_len=0,
+            pic_segments=[(0, len(kwargs["origin_input_ids"]))],
+            pic_segment_cacheable=[True], pic_segment_roles=["chunk"], **kwargs,
+        )
 
 
 def _mamba_evict_callback(cache):
@@ -114,7 +118,21 @@ def test_mamba_host_allocator_uses_native_component_api_without_owner():
 
 def test_scatter_hit_runs_selective_backup_without_load_back():
     token_ids = [11, 12, 13]
-    seg_hash = segment_hash(token_ids)
+    req = Request(
+        rid="scatter-hit",
+        origin_input_ids=token_ids,
+        pic_dummy_prefix_len=0,
+        pic_scatter_single_seg=True,
+        pic_scatter_meta=None,
+        pic_combine=None,
+        to_finish=None,
+        finished_reason=None,
+    )
+    pic = object.__new__(PICache)
+    pic.algorithm = HYPICAlgorithm(HYPICSetting(recompute_tokens=0, position_correction=False))
+    pic.mamba_pool = object()
+    pic.dummy_token_ids = ()
+    seg_hash = pic.segment_key(req, (0, len(token_ids)))
     entry = SegmentEntry(
         seg_hash=seg_hash,
         full_kv_slots=torch.arange(3, dtype=torch.int64),
@@ -123,7 +141,6 @@ def test_scatter_hit_runs_selective_backup_without_load_back():
         hit_count=1,
         is_replica=False,
     )
-    pic = object.__new__(PICache)
     pic._entries = {seg_hash: entry}
     pic._hicache_controller = SimpleNamespace(write_policy="write_through_selective")
     writes = []
@@ -136,16 +153,6 @@ def test_scatter_hit_runs_selective_backup_without_load_back():
     scheduler._set_or_validate_priority = lambda _req: True
     scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.waiting_queue = []
-    req = Request(
-        rid="scatter-hit",
-        origin_input_ids=token_ids,
-        pic_dummy_prefix_len=0,
-        pic_scatter_single_seg=True,
-        pic_scatter_meta=None,
-        pic_combine=None,
-        to_finish=None,
-        finished_reason=None,
-    )
 
     scheduler._add_request_to_queue(req)
 
@@ -158,24 +165,6 @@ def test_scatter_hit_runs_selective_backup_without_load_back():
 
 def test_nonhierarchical_scatter_hit_keeps_raw_counter_behavior():
     token_ids = [21, 22]
-    seg_hash = segment_hash(token_ids)
-    entry = SegmentEntry(
-        seg_hash=seg_hash,
-        full_kv_slots=torch.arange(2, dtype=torch.int64),
-        mamba_state_slot=0,
-        token_ids=torch.tensor(token_ids, dtype=torch.int64),
-        hit_count=4,
-    )
-    pic = object.__new__(PICache)
-    pic._entries = {seg_hash: entry}
-    pic._hicache_controller = None
-    pic._should_back_to_host = Mock()
-    pic._pic_host_write = Mock()
-    scheduler = Scheduler.__new__(Scheduler)
-    scheduler.tree_cache = pic
-    scheduler._set_or_validate_priority = lambda _req: True
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
-    scheduler.waiting_queue = []
     req = Request(
         rid="scatter-hit-off",
         origin_input_ids=token_ids,
@@ -186,6 +175,27 @@ def test_nonhierarchical_scatter_hit_keeps_raw_counter_behavior():
         to_finish=None,
         finished_reason=None,
     )
+    pic = object.__new__(PICache)
+    pic.algorithm = HYPICAlgorithm(HYPICSetting(recompute_tokens=0, position_correction=False))
+    pic.mamba_pool = object()
+    pic.dummy_token_ids = ()
+    seg_hash = pic.segment_key(req, (0, len(token_ids)))
+    entry = SegmentEntry(
+        seg_hash=seg_hash,
+        full_kv_slots=torch.arange(2, dtype=torch.int64),
+        mamba_state_slot=0,
+        token_ids=torch.tensor(token_ids, dtype=torch.int64),
+        hit_count=4,
+    )
+    pic._entries = {seg_hash: entry}
+    pic._hicache_controller = None
+    pic._should_back_to_host = Mock()
+    pic._pic_host_write = Mock()
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.tree_cache = pic
+    scheduler._set_or_validate_priority = lambda _req: True
+    scheduler.disaggregation_mode = DisaggregationMode.NULL
+    scheduler.waiting_queue = []
 
     scheduler._add_request_to_queue(req)
 

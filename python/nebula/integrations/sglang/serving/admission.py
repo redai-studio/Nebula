@@ -1,5 +1,7 @@
 """Reserve PIC KV copies and snapshots alongside native prefill admission."""
 
+from weakref import ref
+
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 
 from nebula.integrations.sglang.execution.segment_plan import (
@@ -11,6 +13,12 @@ from sglang.srt.runtime_context import get_server_args
 
 
 class NebulaPrefillAdder(PrefillAdder):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        pic = getattr(self.tree_cache, "pic", self.tree_cache)
+        if getattr(pic, "_hicache_controller", None) is not None:
+            pic._pic_prefill_adder = ref(self)
+
     def _pic_extra_forward_tokens(self, req):
         pic = getattr(self.tree_cache, "pic", self.tree_cache)
         settings = pic.algorithm.settings
@@ -55,7 +63,8 @@ class NebulaPrefillAdder(PrefillAdder):
         physical = sum((miss.end - miss.start) * (miss.private + miss.public) + miss.temporary_tokens for miss in storage.misses)
         physical += sum(hit.end - hit.start for hit in storage.hits if hit.private)
         if extend_input_len is None:
-            extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+            extend_input_len = (len(req.full_untruncated_fill_ids) - req.prefix_len
+                                - max(req.host_hit_length - req.host_loaded_length, 0))
         # The native check and commit both charge the extension already. Add
         # only the physical KV beyond it; seam recompute tokens are included in
         # that extension, while even a truncated forward allocates all PIC KV.
@@ -63,6 +72,28 @@ class NebulaPrefillAdder(PrefillAdder):
 
     def _pic_mamba_slots(self, req):
         return sum(miss.state for miss in self._pic_storage(req).misses)
+
+    def _pic_request_mamba_slots(self, req):
+        pool = self.tree_cache.req_to_token_pool
+        return (int(not req.kv.holds_mamba)
+                + (pool.mamba_initial_tracking_slots
+                   if req.kv.mamba_ping_pong_track_buffer is None else 0)
+                + self._pic_mamba_slots(req))
+
+    def _can_load_pic_host(self, num_tokens, has_state):
+        # Matching a later candidate cannot spend slots promised to this batch.
+        if not self.can_run_list:
+            return True
+        if num_tokens + has_state * self._mamba_slot_cost > self.memory_budget.remaining_current:
+            return False
+        if has_state:
+            allocator = self.tree_cache.req_to_token_pool.mamba_allocator
+            allocator.alloc_group_end()
+            reserved = sum(self._pic_request_mamba_slots(req) for req in self.can_run_list)
+            available = allocator.schedulable_available_size() + self.tree_cache.mamba_evictable_size()
+            if reserved + 1 > available:
+                return False
+        return True
 
     def _mamba_gap_budget_for_req(self, req, *, include_host_hit=False):
         reserve = super()._mamba_gap_budget_for_req(req, include_host_hit=include_host_hit)
@@ -77,10 +108,7 @@ class NebulaPrefillAdder(PrefillAdder):
             # Unused bulk COW reservations return before this batch allocates PIC snapshots.
             allocator.alloc_group_end()
             needed = sum(
-                int(not r.kv.holds_mamba)
-                + (pool.mamba_initial_tracking_slots
-                   if r.kv.mamba_ping_pong_track_buffer is None else 0)
-                + self._pic_mamba_slots(r)
+                self._pic_request_mamba_slots(r)
                 for r in [*self.can_run_list, req]
             ) + getattr(req, "mamba_host_hit_length", 0)
             with self._lock_node(req.last_node, req=req):
@@ -115,9 +143,11 @@ class NebulaPrefillAdder(PrefillAdder):
             blocked_req._pic_admission_deferred_at = scheduler.forward_ct
         # Ready transfers must not pin the space their queued private copies need.
         # Native admission re-matches on retry; admitted requests keep their holds.
-        for req in scheduler.waiting_queue:
-            if getattr(req, "is_pic_combine", False) and req not in self.can_run_list:
-                release_combine_holds(scheduler, req)
+        bootstrap = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+        for queue in (scheduler.waiting_queue, getattr(bootstrap, "queue", ())):
+            for req in queue:
+                if getattr(req, "is_pic_combine", False) and req not in self.can_run_list:
+                    release_combine_holds(scheduler, req)
         for entry in getattr(scheduler, "_pic_combine_parked", ()):
             req = entry["req"]
             keys = getattr(req, "_pic_early_pc_keys", ())

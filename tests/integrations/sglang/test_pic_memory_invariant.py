@@ -121,7 +121,8 @@ def test_no_tolerance_for_missing_or_multiply_owned_slots(corruption):
     elif corruption == "duplicate_free":
         checker.token_to_kv_pool_allocator.free_pages = torch.tensor([9, 9, 10])
     else:
-        _enqueue(scheduler, req_pool_idx=2, kv_allocated_len=2)
+        # The production registry intentionally owns only weak references.
+        _alias_owner = _enqueue(scheduler, req_pool_idx=2, kv_allocated_len=2)
     assert checker._check_pic_memory()[0] is True
     with pytest.raises(AssertionError, match="PIC Pool Mem Leak"):
         checker.self_check_during_busy()

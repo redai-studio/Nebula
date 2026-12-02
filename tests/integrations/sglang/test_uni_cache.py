@@ -806,8 +806,9 @@ def test_lock_ref_gate_config_last_node_none_skips_radix():
 
 def _make_empty_picache():
     from nebula.integrations.sglang.cache.picache import PICache
-    pic = PICache.__new__(PICache)  # bypass pool wiring; peek reads only _entries
+    pic = PICache.__new__(PICache)  # bypass pool wiring
     pic._entries = {}
+    pic._pic_pending = {}
     return pic
 
 

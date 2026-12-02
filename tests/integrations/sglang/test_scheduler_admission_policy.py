@@ -59,8 +59,8 @@ def test_prefill_admission_reserves_pic_snapshots_and_releases_unused_group(monk
 
     def request():
         return SimpleNamespace(
-            last_node=None, pic_segments=[(0, 2), (2, 4)],
-            pic_miss_segments=[(0, 2), (2, 4)], pic_segment_cacheable=[True, False],
+            last_node=None, pic_segments=[(0, 2), (2, 4), (4, 5)],
+            pic_miss_segments=[(0, 2), (2, 4), (4, 5)], pic_segment_cacheable=[True, True, False],
             kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
         )
 
@@ -124,7 +124,7 @@ def test_forward_marker_queue_keeps_original_cuda_events():
 
 @pytest.mark.parametrize("unified", [False, True])
 def test_temporary_node_locks_preserve_request_segment_locks(unified):
-    from unittest.mock import Mock
+    from unittest.mock import Mock, call
 
     from nebula.integrations.sglang.cache.picache import PICache
     from nebula.integrations.sglang.cache.uni_cache import UniCache
@@ -161,7 +161,8 @@ def test_temporary_node_locks_preserve_request_segment_locks(unified):
     assert entry.lock_ref == 0
     if unified:
         assert native_locks == [node]
-        cache.radix.unlock.assert_called_once()
+        # Releasing an absent early prefix is a no-op; only handle 1 owns a lock.
+        assert cache.radix.unlock.call_args_list == [call(None), call(None), call(1)]
         cache.radix.inc_lock_ref.assert_called_once_with(node)
         cache.radix.dec_lock_ref.assert_called_once()
 
@@ -212,9 +213,10 @@ def pic_kv_admission(monkeypatch):
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.test.test_utils import published_topology
 
-    def make(*, capacity, rope=False, public=30, hit=30, query=0, scatter=False):
+    def make(*, capacity, rope=False, public=30, hit=30, query=0, scatter=False, hierarchical=False):
         allocator = TokenToKVPoolAllocator(capacity, torch.float32, "cpu", None, False)
         cache = SimpleNamespace(
+            _hicache_controller=object() if hierarchical else None,
             dummy_token_ids=(),
             algorithm=SimpleNamespace(settings=SimpleNamespace(
                 position_correction=rope,recompute_positions=False,dummy_tokens=0,correction_kind=None)), req_to_token_pool=SimpleNamespace(),
@@ -275,7 +277,8 @@ def test_pic_kv_admission_reserves_prior_batch_copies(pic_kv_admission):
     assert allocator.available_size() == 150  # admission allocates nothing
 
 
-def test_waiting_combines_release_transfer_pins_when_copies_cannot_fit(pic_kv_admission):
+@pytest.mark.parametrize("bootstrap", [False, True])
+def test_waiting_combines_release_transfer_pins_when_copies_cannot_fit(pic_kv_admission, bootstrap):
     from sglang.srt.managers.schedule_policy import AddReqResult
 
     adder, first, allocator = pic_kv_admission(capacity=200, public=0, hit=80)
@@ -289,9 +292,12 @@ def test_waiting_combines_release_transfer_pins_when_copies_cannot_fit(pic_kv_ad
     cache.evictable_size = lambda: sum(
         entry.full_kv_slots.numel() for entry in cache._entries.values() if entry.lock_ref == 0
     )
-    scheduler = SimpleNamespace(tree_cache=cache, waiting_queue=[first, second], forward_ct=0)
+    scheduler = SimpleNamespace(
+        tree_cache=cache, waiting_queue=[first] if bootstrap else [first, second], forward_ct=0,
+        disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[second] if bootstrap else []),
+    )
     cache._pic_scheduler = lambda: scheduler
-    for req, key in zip(scheduler.waiting_queue, cache._entries):
+    for req, key in zip((first, second), cache._entries):
         req.is_pic_combine = True
         req.pic_combine = []
         req._pic_combine_hold_hashes = [key]
@@ -305,6 +311,51 @@ def test_waiting_combines_release_transfer_pins_when_copies_cannot_fit(pic_kv_ad
     assert adder.add_one_req(first, False, None) == AddReqResult.CONTINUE
     assert adder.can_run_list == [first]
     assert allocator.available_size() == 40  # no allocation or speculative freeing
+
+
+def test_bootstrap_hold_release_preserves_dma_and_admitted_requests(pic_kv_admission):
+    from unittest.mock import Mock
+    from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+
+    adder, ready, _ = pic_kv_admission(capacity=200)
+    cache = adder.tree_cache
+    ready.is_pic_combine = True
+    ready.pic_combine = []
+    ready._pic_combine_hold_hashes = [b"shared"]
+    admitted = SimpleNamespace(is_pic_combine=True, pic_combine=[], _pic_combine_hold_hashes=[b"admitted"])
+    cache._entries = {
+        b"shared": SimpleNamespace(lock_ref=2, transient=False),  # combine + source DMA
+        b"admitted": SimpleNamespace(lock_ref=1, transient=False),
+    }
+    slots = object()
+    pending = {(7, 0): {"slots": slots}}
+    scheduler = SimpleNamespace(
+        tree_cache=cache, waiting_queue=[], forward_ct=0, _pic_scatter_pending=pending,
+        disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[ready, admitted]),
+    )
+    cache._pic_scheduler = lambda: scheduler
+    adder.can_run_list = [admitted]
+    adder._release_waiting_combine_holds(ready)
+    adder._release_waiting_combine_holds(ready)
+    assert cache._entries[b"shared"].lock_ref == 1
+    assert cache._entries[b"admitted"].lock_ref == 1
+    assert ready._pic_combine_hold_hashes == []
+    assert admitted._pic_combine_hold_hashes == [b"admitted"]
+    assert scheduler._pic_scatter_pending is pending
+    assert pending == {(7, 0): {"slots": slots}}
+    # Native retry must replace old hit metadata if the released entry is gone.
+    cache.swa_reprefill_tail_tokens = lambda: 0
+    cache.match_prefix = Mock(return_value=MatchResult(
+        device_prefix_len=0, last_device_node=None, last_host_node=None, best_match_node=None,
+        pic_segment_entries=[None] * len(ready.pic_segments),
+    ))
+    ready.init_next_round_input(cache)
+    cache.match_prefix.assert_called_once()
+    assert cache.match_prefix.call_args.args[0].req is ready
+    assert ready.prefix_len == 0
+    assert ready.pic_segment_entries == {}
+    assert ready.pic_hit_segments == []
+    assert ready.pic_miss_segments == ready.pic_segments
 
 
 
@@ -383,6 +434,41 @@ def test_pic_kv_reserve_excludes_radix_prefix_and_submin_public(pic_kv_admission
     assert adder._request_slot_reserve_for_req(req) == 30  # rope caches submin
 
 
+@pytest.mark.parametrize("host_hit,host_loaded", [(0, 0), (10, 0), (10, 10)])
+def test_pic_kv_reserve_does_not_discount_copies_by_pending_host_prefix(
+    pic_kv_admission, host_hit, host_loaded,
+):
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+
+    adder, req, _ = pic_kv_admission(capacity=150)
+    req.pic_hit_segments = [(0, 30, RADIX_PREFIX_SEG0_HASH)]
+    req.pic_segment_entries[RADIX_PREFIX_SEG0_HASH] = req.pic_segment_entries[b"hit"]
+    req.host_hit_length, req.host_loaded_length = host_hit, host_loaded
+    req.prefix_len = 30 - (host_hit - host_loaded)
+
+    # Physical PIC storage is 60; only the 30-token extension offsets its charge.
+    assert adder._request_slot_reserve_for_req(req) == 30
+    assert adder._request_slot_reserve_for_req(req, extend_input_len=30) == 30
+    assert adder._request_slot_reserve_for_req(req, extend_input_len=10) == 50
+
+
+def test_pic_kv_admission_reserves_host_prefix_and_pic_copies(pic_kv_admission):
+    from unittest.mock import Mock
+    from sglang.srt.managers.schedule_policy import AddReqResult
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+
+    adder, req, allocator = pic_kv_admission(capacity=65)
+    req.pic_hit_segments = [(0, 30, RADIX_PREFIX_SEG0_HASH)]
+    req.pic_segment_entries[RADIX_PREFIX_SEG0_HASH] = req.pic_segment_entries[b"hit"]
+    req.prefix_len, req.host_hit_length = 20, 10
+    adder.tree_cache.init_load_back = Mock(side_effect=AssertionError("rejected request queued H2D"))
+
+    # H2D consumes 10 slots and PIC consumes 60; the native check must reject 65.
+    assert adder.add_one_req(req, False, None) == AddReqResult.NO_TOKEN
+    adder.tree_cache.init_load_back.assert_not_called()
+    assert not adder.can_run_list and allocator.available_size() == 65
+
+
 def test_pic_kv_reserve_does_not_charge_recomputed_seams_twice(pic_kv_admission):
     adder, req, _ = pic_kv_admission(capacity=150, rope=True)
     # Five hit seam positions are already billed as native forward tokens.
@@ -402,6 +488,85 @@ def test_pic_kv_admission_fitting_request_can_allocate_and_free(pic_kv_admission
     assert slots is not None and len(slots) == 90
     allocator.free(slots)
     assert allocator.available_size() == 93
+
+
+def test_later_host_match_preserves_admitted_pic_slots(pic_kv_admission):
+    import torch
+    from unittest.mock import Mock
+    from sglang.srt.managers.schedule_policy import AddReqResult
+    from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+    from nebula.algorithms.hypic import HYPICAlgorithm, HYPICSetting
+    from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
+    from nebula.integrations.sglang.serving.request import apply_cache_match
+
+    adder, first, allocator = pic_kv_admission(capacity=100, hit=0, hierarchical=True)
+    assert adder.add_one_req(first, False, None) == AddReqResult.CONTINUE
+    _, later, _ = pic_kv_admission(capacity=100, hit=0, public=50, query=1)
+    pic = object.__new__(PICache)
+    pic.disable, pic.mamba_pool, pic.mamba_allocator = False, None, None
+    pic.algorithm = HYPICAlgorithm(HYPICSetting(position_correction=False, recompute_tokens=0))
+    pic.dummy_token_ids = ()
+    pic.token_to_kv_pool_allocator = allocator
+    pic._pic_pending, pic._pic_sentinel = {}, -1000
+    pic._pic_prefill_adder = adder.tree_cache._pic_prefill_adder
+    pic._hicache_controller = SimpleNamespace(
+        write_policy="write_through_selective",
+        load=Mock(side_effect=lambda host_indices, **_: allocator.alloc(len(host_indices))),
+    )
+    key = pic.segment_key(later, (0, 50))
+    entry = SegmentEntry(seg_hash=key, token_ids=torch.ones(50, dtype=torch.int64),
+                         full_kv_slots=None, host_value=torch.arange(50))
+    pic._entries = {key: entry}
+
+    apply_cache_match(later, pic.match_prefix(MatchPrefixParams(key=None, req=later)))
+    assert entry.lock_ref == 0 and entry.full_kv_slots is None
+    pic._hicache_controller.load.assert_not_called()
+    assert adder.add_one_req(later, False, None) == AddReqResult.NO_TOKEN
+    assert adder.can_run_list == [first] and allocator.available_size() == 100
+    slots = allocator.alloc(60)  # The first request still owns its approved budget.
+    assert slots is not None and len(slots) == 60
+    allocator.free(slots)
+
+    adder_ref = pic._pic_prefill_adder
+    del adder
+    assert adder_ref() is None  # Scope ends immediately, without gc.collect().
+    assert pic._pic_host_load_back(entry) is True
+    assert allocator.available_size() == 50
+
+
+@pytest.mark.parametrize("tracking", [0, 1])
+def test_host_match_preserves_admitted_mamba_snapshots_and_tracking(pic_kv_admission, tracking):
+    from sglang.srt.managers.schedule_policy import AddReqResult
+    from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+
+    adder, req, _ = pic_kv_admission(capacity=100, hit=0, hierarchical=True)
+    pool = adder.tree_cache.req_to_token_pool
+    pool.mamba_allocator = MambaSlotAllocator(2 + tracking, "cpu")
+    pool.mamba_initial_tracking_slots = tracking
+    adder.tree_cache.mamba_evictable_size = lambda: 0
+    assert adder.add_one_req(req, False, None) == AddReqResult.CONTINUE
+    assert adder._pic_request_mamba_slots(req) == 2 + tracking
+    assert adder._can_load_pic_host(1, has_state=False) is True
+    assert adder._can_load_pic_host(1, has_state=True) is False
+    assert pool.mamba_allocator.available_size() == 2 + tracking
+
+
+def test_first_host_match_keeps_native_group_reservation(pic_kv_admission):
+    from unittest.mock import Mock
+    from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+
+    adder, _, _ = pic_kv_admission(capacity=100, hierarchical=True)
+    allocator = MambaSlotAllocator(3, "cpu")
+    adder.tree_cache.req_to_token_pool.mamba_allocator = allocator
+    allocator.alloc_group_begin(3)
+    allocator.alloc_group_end = Mock(wraps=allocator.alloc_group_end)
+    adder.memory_budget.current_offset = 100
+    assert not adder.can_run_list and adder.memory_budget.remaining_current == 0
+    assert allocator.available_size() == 0 and allocator._alloc_iter is not None
+
+    assert adder._can_load_pic_host(1, has_state=True) is True
+    allocator.alloc_group_end.assert_not_called()
+    assert allocator._alloc_iter is not None
 
 
 def test_pic_kv_reserve_preserves_native_request_workspace(pic_kv_admission, monkeypatch):

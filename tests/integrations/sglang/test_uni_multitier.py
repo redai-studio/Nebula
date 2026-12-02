@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
+    EvictParams,
     MatchPrefixParams,
     MatchResult,
 )
@@ -834,6 +835,29 @@ def test_load_back_device_full_frees_mamba_no_rebind():
     assert pic.mamba_allocator.freed[0].tolist() == [900]
 
 
+def test_load_back_mamba_full_keeps_host_entry_and_does_not_submit():
+    ctrl = _StubLoadController()
+    pic = _mk_loadback_picache(ctrl)
+    pic.mamba_allocator.alloc = lambda _: None
+    pic.mamba_allocator.available_size = lambda: 0
+    pic.mamba_allocator.size = 0
+    pic._uni_cache = SimpleNamespace(
+        evict=Mock(return_value=SimpleNamespace(mamba_num_evicted=0))
+    )
+    entry = _mk_host_only_entry()
+    host_value = entry.host_value
+    assert pic._pic_host_load_back(entry) is False
+    assert entry.full_kv_slots is None
+    assert entry.mamba_state_slot == -1
+    assert entry.host_value is host_value
+    assert entry.mamba_host_value == 2000
+    assert pic._pic_pending == {}
+    assert pic._pic_sentinel == -1000
+    assert ctrl.load_calls == []
+    assert pic.mamba_allocator.freed == []
+    pic._uni_cache.evict.assert_called_once()
+
+
 # --- Task B5: device->host demote + PIC host-LRU ------------------------------
 #
 # UniCache.evict stays layer-aware: dormant (controller None) -> current
@@ -923,6 +947,50 @@ def _mk_device_entry(seg_hash=b"d", host_value=None, mamba_host_value=None):
         full_kv_slots=torch.tensor([10, 11, 12, 13], dtype=torch.int64),
         mamba_state_slot=7, host_value=host_value, mamba_host_value=mamba_host_value,
     )
+
+
+@pytest.mark.parametrize("kind", ["wt_backup", "load", "write"])
+def test_pending_device_slots_are_not_admission_capacity(kind):
+    pic = _mk_demote_picache(_StubDemoteController())
+    pic._inflight_full_tokens, pic._inflight_mamba_slots = 7, 2
+    entry = _mk_device_entry(host_value=torch.arange(4), mamba_host_value=20)
+    pic._entries[entry.seg_hash] = entry
+    sentinel = pic._next_sentinel()
+    pinned = (entry.full_kv_slots, entry.mamba_state_slot) if kind == "write" else None
+    pic._pic_pending[sentinel] = (entry, kind, pinned)
+    params = EvictParams(num_tokens=4, mamba_num=1)
+
+    assert pic.evictable_size() == pic.full_evictable_size() == 0
+    assert pic.mamba_evictable_size() == 0
+    assert pic.protected_size() == pic.total_size() == 4
+    assert pic.full_evictable_size() + pic.full_protected_size() == 4 + 7
+    assert pic.mamba_evictable_size() + pic.mamba_protected_size() == 1 + 2
+    entry.lock_ref = 1
+    assert pic.protected_size() == 4  # Request and DMA pins own the same slots.
+    assert pic.mamba_protected_size() == 1 + 2
+    entry.lock_ref = 0
+    assert pic.peek_oldest_evictable(params) is None
+    result = pic.evict(params)
+    assert (result.num_tokens_evicted, result.mamba_num_evicted) == (0, 0)
+    assert pic.token_to_kv_pool_allocator.freed == pic.mamba_allocator.freed == []
+
+    pic.on_hicache_ack(sentinel)
+    if kind == "write":
+        assert entry.full_kv_slots is None and entry.mamba_state_slot is None
+        assert pic.evictable_size() == pic.mamba_evictable_size() == 0
+        assert pic.peek_oldest_evictable(params) is None
+        assert pic.total_size() == pic.protected_size() == 0
+        assert pic.full_protected_size() == 7 and pic.mamba_protected_size() == 2
+    else:
+        assert pic.evictable_size() == pic.full_evictable_size() == 4
+        assert pic.mamba_evictable_size() == 1
+        assert pic.peek_oldest_evictable(params) == entry.last_access_time
+        assert pic.evictable_size() + pic.protected_size() == pic.total_size() == 4
+        assert pic.full_evictable_size() + pic.full_protected_size() == 4 + 7
+        assert pic.mamba_evictable_size() + pic.mamba_protected_size() == 1 + 2
+        result = pic.evict(params)
+        assert (result.num_tokens_evicted, result.mamba_num_evicted) == (4, 1)
+    assert len(pic.token_to_kv_pool_allocator.freed) == len(pic.mamba_allocator.freed) == 1
 
 
 def test_demote_write_through_sync_frees_backed_copy():
@@ -1106,7 +1174,7 @@ def test_load_back_evict_target_is_unicache(monkeypatch):
 
     seen = []
     monkeypatch.setattr(pa, "_alloc_one_mamba",
-                        lambda pool, tree_cache: seen.append(tree_cache) or 900)
+                        lambda pool, tree_cache, **_: seen.append(tree_cache) or 900)
 
     ctrl = _StubLoadController()
     pic = _mk_loadback_picache(ctrl)
@@ -1299,7 +1367,6 @@ def test_pic_drain_writes_dormant_when_controller_none():
 def test_match_lifetime_during_host_load(monkeypatch, duplicate, initial_lock, outcome):
     from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
     from nebula.integrations.sglang.cache import picache as pic_module
-    from nebula.integrations.sglang.serving.segments import segment_hash
     from nebula.algorithms.hypic import HYPICSetting
     from nebula.algorithms.registry import get_algorithm
 
@@ -1308,6 +1375,8 @@ def test_match_lifetime_during_host_load(monkeypatch, duplicate, initial_lock, o
     pic = _mk_demote_picache(ctrl)
     pic.disable = False
     pic.algorithm = get_algorithm("hypic", HYPICSetting(position_correction=False, recompute_tokens=0))
+    pic.mamba_pool = object()
+    pic.dummy_token_ids = ()
     pic._backed_evict_first = True
     pic.mamba_allocator = MambaSlotAllocator(2, "cpu")
     slots = pic.mamba_allocator.alloc(2)
@@ -1319,12 +1388,18 @@ def test_match_lifetime_during_host_load(monkeypatch, duplicate, initial_lock, o
     c.token_ids, c.mamba_state_slot = torch.tensor([9, 10, 11, 12]), int(slots[1])
     c.lock_ref = 1 if outcome == "no_evictable" else 0
     for entry in (a, b, c):
-        entry.seg_hash = segment_hash(entry.token_ids)
+        key_req = SimpleNamespace(
+            origin_input_ids=entry.token_ids, pic_segments=[(0, len(entry.token_ids))],
+            pic_segment_cacheable=[True], pic_segment_roles=["chunk"],
+        )
+        entry.seg_hash = pic.segment_key(key_req, key_req.pic_segments[0])
         pic._entries[entry.seg_hash] = entry
     tokens = a.token_ids.tolist() * (2 if duplicate else 1) + b.token_ids.tolist() + [99]
     end = len(tokens) - 1
     req = SimpleNamespace(kv=ReqKvInfo(), origin_input_ids=tokens,
-                          pic_segments=[(s, s + 4) for s in range(0, end, 4)] + [(end, end + 1)])
+                          pic_segments=[(s, s + 4) for s in range(0, end, 4)] + [(end, end + 1)],
+                          pic_segment_cacheable=[True] * (end // 4) + [False],
+                          pic_segment_roles=["chunk"] * (end // 4) + ["query"])
     monkeypatch.setattr(pic_module, "get_server_args", lambda: SimpleNamespace(pic_segment_min_tokens=-1))
     load = ctrl.load
 
@@ -1339,10 +1414,7 @@ def test_match_lifetime_during_host_load(monkeypatch, duplicate, initial_lock, o
     ctrl.load = checked_load
     params = MatchPrefixParams(key=None, req=req)
     try:
-        if outcome == "no_evictable":
-            with pytest.raises(RuntimeError, match="mamba_pool exhausted and cache cannot evict"):
-                pic.match_prefix(params)
-        elif outcome == "exception":
+        if outcome == "exception":
             with pytest.raises(ValueError, match="load failed"):
                 pic.match_prefix(params)
         else:
@@ -1355,9 +1427,14 @@ def test_match_lifetime_during_host_load(monkeypatch, duplicate, initial_lock, o
             else:
                 assert b.full_kv_slots is None
                 assert result.pic_segment_entries[-2] is None
-                assert pic.mamba_allocator.available_size() == 1  # reserved slot returned
+                assert pic.mamba_allocator.available_size() == (0 if outcome == "no_evictable" else 1)
             assert pic.prefix_device_indices(req).tolist() == expected
-            assert c.seg_hash not in pic._entries
+            if outcome == "no_evictable":
+                assert c.seg_hash in pic._entries  # pinned state was not evicted
+                assert ctrl.load_calls == []
+                assert pic._pic_pending == {}
+            else:
+                assert c.seg_hash not in pic._entries
     finally:
         assert a.lock_ref == initial_lock and b.lock_ref == 0
         assert c.lock_ref == (1 if outcome == "no_evictable" else 0)

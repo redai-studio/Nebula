@@ -1,6 +1,7 @@
 """Per-segment Mamba allocation retries through the shared cache."""
 
 import torch
+import pytest
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, EvictResult
 from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
@@ -41,18 +42,20 @@ class FakeTreeCache:
         return EvictResult(mamba_num_evicted=freed)
 
 
-def test_room_available_no_evict():
+@pytest.mark.parametrize("required", [True, False])
+def test_room_available_no_evict(required):
     alloc = FakeAllocator(free=8)
     tc = FakeTreeCache(alloc, budget=100)
-    res = _alloc_one_mamba(alloc, tc)
+    res = _alloc_one_mamba(alloc, tc, required=required)
     assert res == 0
     assert tc.evict_calls == 0  # never evicted
 
 
-def test_full_then_evict_succeeds():
+@pytest.mark.parametrize("required", [True, False])
+def test_full_then_evict_succeeds(required):
     alloc = FakeAllocator(free=0)
     tc = FakeTreeCache(alloc, budget=10)
-    res = _alloc_one_mamba(alloc, tc)
+    res = _alloc_one_mamba(alloc, tc, required=required)
     assert res == 0
     assert tc.evict_calls >= 1  # had to evict
 
@@ -91,3 +94,11 @@ def test_full_evict_no_progress_raises():
     except RuntimeError:
         return
     raise AssertionError("expected RuntimeError when eviction makes no progress")
+
+
+@pytest.mark.parametrize("has_cache", [True, False])
+def test_optional_full_returns_none(has_cache):
+    alloc = FakeAllocator(free=0)
+    tc = FakeTreeCache(alloc, budget=0) if has_cache else None
+    assert _alloc_one_mamba(alloc, tc, required=False) is None
+    assert alloc.available_size() == 0

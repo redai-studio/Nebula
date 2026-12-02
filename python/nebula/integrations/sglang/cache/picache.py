@@ -579,6 +579,12 @@ class PICache(BasePrefixCache):
         """
         if self._hicache_controller is None:
             return False  # dormant: unreachable (B3 gates write-through); OFF bit-identical.
+        adder_ref = self.__dict__.get("_pic_prefill_adder")
+        adder = adder_ref() if adder_ref is not None else None
+        if adder is not None and not adder._can_load_pic_host(
+            entry.host_value.numel(), entry.mamba_host_value is not None
+        ):
+            return False
         from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
         from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
 
@@ -595,8 +601,11 @@ class PICache(BasePrefixCache):
             # The controller allocates KV slots. Reclaim Mamba state from both
             # indices when they share the device pool.
             new_mamba = _alloc_one_mamba(
-                self.mamba_allocator, getattr(self, "_uni_cache", None) or self
+                self.mamba_allocator, getattr(self, "_uni_cache", None) or self,
+                required=False,
             )
+            if new_mamba is None:
+                return False  # Keep the host copy until device state has room.
             # int -> len-1 int64 tensor: the controller measures the mamba pool via
             # len(host_indices), so mamba_host_value must be re-wrapped before the call.
             mamba_transfer = PoolTransfer(
@@ -720,20 +729,25 @@ class PICache(BasePrefixCache):
         if hit_hashes is not None:
             hit_hashes.clear()
 
+    def _device_entries(self, *, protected=False):
+        # Request locks and in-flight DMA pins partition resident device capacity.
+        inflight = {id(entry) for entry, _, _ in self._pic_pending.values()}
+        return (
+            entry for entry in self._entries.values()
+            if entry.full_kv_slots is not None
+            and (entry.lock_ref > 0 or id(entry) in inflight) == protected
+        )
+
     def evictable_size(self) -> int:
-        # `full_kv_slots is not None` skips host-only (demoted) entries: they hold
-        # no DEVICE tokens. No-op filter on the OFF path (no host-only entries).
         return sum(
             int(e.full_kv_slots.numel())
-            for e in self._entries.values()
-            if e.lock_ref == 0 and e.full_kv_slots is not None
+            for e in self._device_entries()
         )
 
     def protected_size(self) -> int:
         return sum(
             int(e.full_kv_slots.numel())
-            for e in self._entries.values()
-            if e.lock_ref > 0 and e.full_kv_slots is not None
+            for e in self._device_entries(protected=True)
         )
 
     def total_size(self) -> int:
@@ -791,14 +805,14 @@ class PICache(BasePrefixCache):
 
     def mamba_evictable_size(self) -> int:
         return sum(
-            1 for e in self._entries.values()
-            if e.lock_ref == 0 and e.full_kv_slots is not None and e.mamba_state_slot is not None
+            1 for e in self._device_entries()
+            if e.mamba_state_slot is not None
         )
 
     def mamba_protected_size(self) -> int:
         return sum(
-            1 for e in self._entries.values()
-            if e.lock_ref > 0 and e.full_kv_slots is not None and e.mamba_state_slot is not None
+            1 for e in self._device_entries(protected=True)
+            if e.mamba_state_slot is not None
         ) + self._inflight_mamba_slots
 
     def full_protected_size(self) -> int:
@@ -1230,17 +1244,9 @@ class PICache(BasePrefixCache):
         """Read-only: last_access_time of the entry this cache would evict next
         (the LRU-oldest unlocked entry), or None if nothing is evictable.
         Used by UniCache global-LRU to pick the globally-oldest side."""
-        inflight = (
-            {id(en) for (en, _kind, _p) in self._pic_pending.values()}
-            if params.host_backed_only else set()
-        )
         ages = [
-            e.last_access_time for e in self._entries.values()
-            if e.lock_ref == 0 and e.full_kv_slots is not None
-            and (
-                not params.host_backed_only
-                or (id(e) not in inflight and self._device_eviction_is_host_backed(e))
-            )
+            e.last_access_time for e in self._device_entries()
+            if not params.host_backed_only or self._device_eviction_is_host_backed(e)
         ]
         return min(ages) if ages else None
 
@@ -1584,15 +1590,9 @@ class PICache(BasePrefixCache):
         #               makes the backup read a reused/overwritten slot -> dirty host
         #               copy (which a later load-back composes into wrong output).
         # All empty on the OFF path (_pic_pending only populated when hierarchical).
-        # ponytail: this can defer evicting a just-backed entry to the next round; a
-        # degenerate single-step burst that fills the pool entirely with un-acked
-        # entries could under-reclaim, but the pool holds many steps' worth so drained
-        # prior-step entries are always available in practice.
-        inflight = {id(en) for (en, _kind, _p) in self._pic_pending.values()}
         candidates = [
-            e for e in self._entries.values()
-            if e.lock_ref == 0 and e.full_kv_slots is not None and id(e) not in inflight
-            and (not params.host_backed_only or self._device_eviction_is_host_backed(e))
+            e for e in self._device_entries()
+            if not params.host_backed_only or self._device_eviction_is_host_backed(e)
         ]
         if self._replica_evict_first:
             # replicas (is_replica=True) sort first -> evicted before owners of
