@@ -94,13 +94,16 @@ class TestMambaHostTransitionRoundTrip(unittest.TestCase):
             golden[name] = saved
 
         host_idx = torch.tensor(host_slots, dtype=torch.int64)
-        host_pool.backup_from_device_all_layer(device_pool, host_idx, src, io_backend)
+        # The direct controller stages both slot-ID vectors on CPU.
+        transfer_src = src.cpu() if io_backend == "direct" else src
+        host_pool.backup_from_device_all_layer(device_pool, host_idx, transfer_src, io_backend)
 
         dst = torch.tensor(dst_slots, dtype=torch.int64, device=self.device)
         device_pool.clear_slots(dst)  # dst starts zeroed (esp. transition/conv_tails)
+        transfer_dst = dst.cpu() if io_backend == "direct" else dst
         for layer_id in range(self.NUM_LAYERS):
             host_pool.load_to_device_per_layer(
-                device_pool, host_idx, dst, layer_id, io_backend
+                device_pool, host_idx, transfer_dst, layer_id, io_backend
             )
         torch.cuda.synchronize()
 
@@ -124,6 +127,38 @@ class TestMambaHostTransitionRoundTrip(unittest.TestCase):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             self._roundtrip("direct", src_slots=[3, 7], dst_slots=[11, 19], host_slots=[0, 1])
+
+    def test_partial_load_only_writes_requested_layer_and_slot(self):
+        pool, host = self.device_pool, self.host_pool
+        tensors = list(pool.iter_persistent_state())
+        dst = torch.tensor([11], device=self.device)
+        host_idx = torch.tensor([2])
+        consumer = torch.cuda.current_stream()
+        copy_stream = torch.cuda.Stream()
+        for buffer in host.get_hybrid_pool_buffer():
+            for layer in range(self.NUM_LAYERS):
+                buffer[2, layer].fill_(layer + 1)
+
+        for backend in ("kernel", "direct"):
+            transfer_dst = dst.cpu() if backend == "direct" else dst
+            for layer in range(self.NUM_LAYERS):
+                with self.subTest(backend=backend, layer=layer):
+                    # Slot 12 guards the destination. Reload each layer alone
+                    # so an eager copy of any sibling layer is observable.
+                    for _, tensor in tensors:
+                        tensor[:, 11:13].zero_()
+                    copy_stream.wait_stream(consumer)
+                    with torch.cuda.stream(copy_stream):
+                        host.load_to_device_per_layer_physical(
+                            pool, host_idx, transfer_dst, layer, backend,
+                        )
+                        ready = copy_stream.record_event()
+                    consumer.wait_event(ready)
+                    for name, tensor in tensors:
+                        observed = tensor[:, 11:13]
+                        expected = torch.zeros_like(observed)
+                        expected[layer, 0].fill_(layer + 1)
+                        self.assertTrue(torch.equal(observed, expected), name)
 
     def test_page_buffer_meta_covers_transition_and_conv_tails(self):
         """get_page_buffer_meta (zero-copy storage I/O metadata) must emit pointers

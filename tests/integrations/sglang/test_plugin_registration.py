@@ -183,6 +183,32 @@ def test_mamba_host_factory_selects_pic_adapter_only():
         original.assert_called_once_with(pool, **kwargs)
 
 
+@pytest.mark.parametrize(
+    ("kv_layout", "io_backend", "mamba_layout"),
+    [
+        ("layer_first", "kernel", "page_first"),
+        ("page_first", "kernel", "page_first"),
+        ("page_first_direct", "direct", "page_first_direct"),
+        ("layer_first", "direct", "layer_first"),
+    ],
+)
+def test_pic_mamba_host_layout(kv_layout, io_backend, mamba_layout):
+    from nebula.integrations.sglang.cache.mamba_pool import NebulaMambaPool
+
+    pool = NebulaMambaPool.__new__(NebulaMambaPool)
+    def make_host(pool, **kwargs):
+        return kwargs["layout"]
+
+    with get_context().override_server_args(
+        hicache_mem_layout=kv_layout, hicache_io_backend=io_backend
+    ):
+        assert _create_mamba_host_pool(make_host, pool, layout=kv_layout) == mamba_layout
+        assert _create_mamba_host_pool(make_host, object(), layout=kv_layout) == kv_layout
+        assert _create_mamba_host_pool(
+            make_host, pool, layout=kv_layout, mamba_host_pool_cls=object
+        ) == kv_layout
+
+
 def test_flash_backend_registration_keeps_native_factory_and_is_idempotent():
     from nebula.integrations.sglang.attention.flashattention import FlashAttentionPICBackend
     from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS

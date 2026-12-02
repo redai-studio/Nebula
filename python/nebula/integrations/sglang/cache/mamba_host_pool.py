@@ -29,7 +29,8 @@ class NebulaMambaPoolHost(MambaPoolHost):
     def init_kv_buffer(self):
         # Keep every field page-first so NIXL's common layer stride stays valid.
         side_tensors = self.slot_state_device_tensors
-        if len(side_tensors) != len(self._pic_extra_tensors) * self.num_mamba_layers:
+        if (len(side_tensors) != len(self._pic_extra_tensors) * self.num_mamba_layers
+                or any(tensor.shape[0] != self.num_mamba_layers for tensor in self._pic_extra_tensors)):
             raise ValueError("PIC packed host layout requires matching target checkpoint layers")
         self.slot_state_device_tensors = ()
         buffers = super().init_kv_buffer()
@@ -50,19 +51,36 @@ class NebulaMambaPoolHost(MambaPoolHost):
         ]
         return [*buffers, *self._pic_extra_buffers]
 
-    def _transfer_slot_states(self, host_indices, device_indices, *, to_device):
+    def load_to_device_per_layer(
+        self, device_pool, host_indices, device_indices, layer_id, io_backend="kernel",
+        *, is_draft=False,
+    ):
+        super().load_to_device_per_layer(
+            device_pool, host_indices, device_indices, layer_id, io_backend,
+            is_draft=is_draft,
+        )
+        self._transfer_slot_states(host_indices, device_indices, to_device=True, layer_id=layer_id)
+
+    def _transfer_slot_states(self, host_indices, device_indices, *, to_device, layer_id=None):
+        # The native layer-zero hook has no layer ID. PIC rows travel with
+        # their own conv/temporal layer, before its completion event.
+        if to_device and layer_id is None:
+            return
         # Packed siblings use native JIT kernels even for the direct backend.
-        host_indices = host_indices.to(device_indices.device, non_blocking=True)
+        if not self._pic_extra_tensors:
+            return
+        device = self._pic_extra_tensors[0].device
+        host_indices = host_indices.to(device, non_blocking=True)
+        device_indices = device_indices.to(device, non_blocking=True)
         for tensor, buffer, pointers in zip(
             self._pic_extra_tensors, self._pic_extra_buffers, self._pic_extra_ptrs,
             strict=True,
         ):
             if to_device:
-                for layer in range(self.num_mamba_layers):
-                    self._copy_tensor_pf_lf(
-                        buffer, tensor[layer], host_indices, device_indices,
-                        layer, self.num_mamba_layers, "kernel",
-                    )
+                self._copy_tensor_pf_lf(
+                    buffer, tensor[layer_id], host_indices, device_indices,
+                    layer_id, self.num_mamba_layers, "kernel",
+                )
             else:
                 self._copy_tensor_all_layers_lf_pf(
                     tensor, buffer, device_indices, host_indices,

@@ -283,7 +283,7 @@ def test_source_ready_only_defers_first_d2h_then_uses_original_pin_handoff():
     _function(pic, "release_segment_lock", namespace)
     _function(sx, "_start_write", namespace)
     push = _function(sx, "try_push_pending", namespace)
-    def fire(scheduler, handle, entry, room, seg, handles):
+    def fire(scheduler, handle, entry, room, seg, handles, *, from_host):
         assert entry.lock_ref == 2
         handles.append("dma")
         posted.append((room, seg))

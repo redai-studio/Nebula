@@ -638,6 +638,9 @@ class PICache(BasePrefixCache):
         # waits per-layer via the pool's layer_transfer_counter. Setting full_kv_slots
         # also clears the host-only predicate automatically (B4 does NOT build a
         # host-LRU — B5 owns that structure).
+        # Scatter DMA cannot use per-layer forward waits. Track this
+        # allocation by its existing load ACK so scatter can use the complete host copy.
+        device_kv._pic_load_ack = sentinel
         entry.full_kv_slots = device_kv
         if new_mamba is not None:
             entry.mamba_state_slot = new_mamba

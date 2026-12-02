@@ -1,9 +1,12 @@
 """Register Nebula adapters through SGLang's existing plugin mechanism."""
 
+import logging
 from functools import partial
 
 from nebula.algorithms.interface import LinearAttentionPIC
 from nebula.integrations.sglang.server_args import is_pic_enabled, resolve_algorithm
+
+logger = logging.getLogger(__name__)
 
 
 def _linear_settings(server_args):
@@ -130,8 +133,17 @@ def _create_mamba_host_pool(original, mamba_pool, **kwargs):
 
     if isinstance(mamba_pool, NebulaMambaPool):
         from nebula.integrations.sglang.cache.mamba_host_pool import NebulaMambaPoolHost
+        from sglang.srt.runtime_context import get_memory
 
-        kwargs.setdefault("mamba_host_pool_cls", NebulaMambaPoolHost)
+        host_cls = kwargs.setdefault("mamba_host_pool_cls", NebulaMambaPoolHost)
+        if (
+            host_cls is NebulaMambaPoolHost
+            and kwargs.get("layout") == "layer_first"
+            and get_memory().hicache_io_backend == "kernel"
+        ):
+            # The KV pool owns its layout independently of the packed Mamba state.
+            kwargs["layout"] = "page_first"
+            logger.info("PIC HiCache kernel host layouts: KV=layer_first Mamba=page_first")
     return original(mamba_pool, **kwargs)
 
 

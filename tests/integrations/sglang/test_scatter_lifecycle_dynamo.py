@@ -140,7 +140,7 @@ def test_partial_submit_stays_pinned_until_handle_terminal(monkeypatch):
         agent=types.SimpleNamespace(check_xfer_state=lambda _handle: state[0])
     )
 
-    def partial_submit(_scheduler, _handle, _entry, _room, _seg_index, handles):
+    def partial_submit(_scheduler, _handle, _entry, _room, _seg_index, handles, *, from_host):
         handles.append("kv-handle")
         error = RuntimeError("state submit failed")
         raise error

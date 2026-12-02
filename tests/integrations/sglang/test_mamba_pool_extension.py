@@ -207,6 +207,36 @@ def test_packed_host_pages_and_registration_match_native_device_state(pool_facto
         assert torch.equal(buffer[1], buffer[2])
 
 
+@pytest.mark.parametrize("pic", [False, True])
+def test_packed_draft_layers_require_matching_device_pointer_tables(pool_factory, monkeypatch, pic):
+    from nebula.integrations.sglang.cache import mamba_host_pool
+
+    pool = pool_factory(NebulaMambaPool, transition=pic, conv_tails=pic)
+    (info,) = pool.get_device_pool_infos()
+    target = info.buffer_info
+    draft = type(target)(
+        temporal=target.temporal[:1],
+        conv=tuple(tensor[:1] for tensor in target.conv),
+        extra_checkpoint_buffers=tuple(
+            tensor[0] for name, tensor in pool.iter_persistent_state()
+            if name in ("transition", "conv_tails")
+        ),
+    )
+    monkeypatch.setitem(
+        mamba_host_pool.ALLOC_MEMORY_FUNCS, "cpu",
+        lambda dims, dtype, **_: torch.empty(dims, dtype=dtype),
+    )
+    kwargs = dict(layout="page_first", pin_memory=False, mtp_draft_buffer_infos=(draft,))
+    if pic:
+        # Counts agree, but target-only PIC pointer tables lack the draft row.
+        with pytest.raises(ValueError, match="matching target checkpoint layers"):
+            mamba_host_pool.NebulaMambaPoolHost(pool, 2, 0, **kwargs)
+    else:
+        host = mamba_host_pool.NebulaMambaPoolHost(pool, 2, 0, **kwargs)
+        assert host.num_mamba_layers == pool.num_mamba_layers + 1
+        assert host.temporal_device_layers[-1].data_ptr() == draft.temporal[0].data_ptr()
+
+
 @pytest.mark.parametrize("device", [
     "cpu", pytest.param("cuda", marks=pytest.mark.skipif(
         not torch.cuda.is_available(), reason="requires CUDA")),

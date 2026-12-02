@@ -125,7 +125,7 @@ def test_fire_write_host_branch_uses_dram_src():
                       lambda _: pytest.fail('host indices re-entered Tensor.cpu'))
         patch.setattr(torch.Tensor, 'to',
                       lambda *a, **k: pytest.fail('host indices used a redundant tensor cast'))
-        scatter_xfer._fire_write(sched, _handle(), entry, room=9, seg_index=0, handles=handles)
+        scatter_xfer._fire_write(sched, _handle(), entry, room=9, seg_index=0, handles=handles, from_host=True)
 
     names = _names(mgr.calls)
     # host branch -> low-level primitives with DRAM src, NOT the device wrappers.
@@ -162,7 +162,7 @@ def test_fire_write_device_branch_stays_vram():
     )
     handles = []
 
-    scatter_xfer._fire_write(sched, _handle(), entry, room=1, seg_index=0, handles=handles)
+    scatter_xfer._fire_write(sched, _handle(), entry, room=1, seg_index=0, handles=handles, from_host=False)
 
     names = _names(mgr.calls)
     assert names == ["send_kvcache", "maybe_send_extra"], names
@@ -217,6 +217,51 @@ def _host_entry(pic, seg_hash, ntokens=4, last_access=10.0):
     pic._entries[seg_hash] = e
     pic._host_lru.append(e)
     return e
+
+
+@pytest.mark.parametrize("load_ack_first", [False, True])
+def test_scatter_uses_completed_copy_during_load(load_ack_first):
+    pic = _make_picache()
+    entry = _host_entry(pic, b"loading")
+    pic.token_to_kv_pool_allocator = types.SimpleNamespace(device="cpu")
+    pic.mamba_allocator = types.SimpleNamespace(alloc=lambda _: torch.tensor([120]))
+    pic._hicache_controller.load = lambda **_: torch.arange(4) + 500
+    assert pic._pic_host_load_back(entry)
+    (load_ack,) = pic._pic_pending
+
+    mgr = _RecordingManager()
+    sched = _make_scheduler(mgr)
+    sched.tree_cache = pic
+    handle = _handle()
+    handle.segment_cache_key = entry.seg_hash.hex()
+    scatter_xfer._start_write(sched, handle, entry, 9, 0, entry.seg_hash)
+    kv, state = mgr.calls
+    assert kv[1] == state[1] == "DRAM"
+    assert kv[3]["prefill_data_indices"].tolist() == [0, 1, 2, 3]
+    assert state[2][1] == [entry.mamba_host_value]
+    (write,) = sched._pic_write_inflight
+    host_pin = write["host_xfer_sentinel"]
+    assert host_pin in pic._pic_pending and entry.lock_ref == 1
+
+    if load_ack_first:
+        pic.on_hicache_ack(load_ack)
+        assert host_pin in pic._pic_pending and entry.lock_ref == 1
+    scatter_xfer._reap_inflight(sched, sched._pic_write_inflight, write)
+    assert host_pin not in pic._pic_pending and entry.lock_ref == 0
+    if not load_ack_first:
+        assert load_ack in pic._pic_pending
+        pic.on_hicache_ack(load_ack)
+
+    mgr.calls.clear()
+    scatter_xfer._start_write(sched, handle, entry, 10, 0, entry.seg_hash)
+    kv, state = mgr.calls
+    assert kv[1] == state[1] == "VRAM"
+    assert kv[2][1].tolist() == [500, 501, 502, 503]
+    assert state[2][1] == [[120]]
+    (write,) = sched._pic_write_inflight
+    assert write["host_xfer_sentinel"] is None
+    scatter_xfer._reap_inflight(sched, sched._pic_write_inflight, write)
+    assert entry.lock_ref == 0 and not pic._pic_pending
 
 
 def test_host_xfer_sentinel_blocks_then_releases_host_evict():
@@ -298,6 +343,7 @@ from nebula.integrations.sglang.transfer.transport import (  # noqa: E402
 class _CapAgent:
     def __init__(self):
         self.descs = []  # (reqs, mem_type) per get_xfer_descs call, src first
+        self.transfers = []
 
     def add_remote_agent(self, meta):
         return "peer0"
@@ -307,6 +353,7 @@ class _CapAgent:
         return ("descs", mem_type)
 
     def initialize_xfer(self, *a, **k):
+        self.transfers.append(a)
         return "H"
 
 
@@ -389,6 +436,59 @@ def test_send_mamba_state_strided_src_offset():
     assert src_reqs[0][0] != BASE + IL * 7, "regressed to item_len stride"
     dst_reqs, _ = agent.descs[1]
     assert dst_reqs[0][0] == 700000 + IL * 3, "dst stride changed"
+
+
+@pytest.mark.parametrize("layers,pp_size", [(6, 1), (30, 1), (6, 2)])
+def test_host_mamba_write_preserves_byte_pairs_and_balances_chunks(layers, pp_size):
+    mgr = _RecordingManager()
+    mgr.agent = _CapAgent()
+    mgr.pp_size = pp_size
+    mgr.kv_args.gpu_id = 0
+    mgr._send_mamba_state = types.MethodType(NixlKVManager._send_mamba_state, mgr)
+    mgr._post_xfer = lambda handle, _: mgr._post(handle)
+    mgr.kv_args.host_state_slot_mult = layers
+    sizes = [48 * 1024, 2 * 1024**2, 2 * 1024**2, 48 * 1024]
+    lengths = [size for size in sizes for _ in range(layers)]
+    # The two large fields share read-only addresses in the six-layer fixture.
+    fields = [0, 1, 1 if layers == 6 else 2, 3]
+    src = [2**40 + field * 2**32 + layer * size
+           for field, size in zip(fields, sizes) for layer in range(layers)]
+    dst = [2**44 + i * 2**28 for i in range(len(src))]
+    mgr.kv_args.host_state_data_ptrs = src
+    mgr.kv_args.state_item_lens = [lengths]
+    handle = _handle()
+    handle.dst_state_data_ptrs = dst
+    handle.dst_state_item_lens = lengths
+    entry = _host_entry(_make_picache(), b"fields")
+    handles = []
+    scatter_xfer._fire_write(_make_scheduler(mgr), handle, entry, 9, 0, handles, from_host=True)
+
+    (source, smem), (target, dmem) = mgr.agent.descs
+    assert (smem, dmem) == ("DRAM", "VRAM")
+    original = [(s + n * layers * entry.mamba_host_value, d + n * handle.dst_state_indices[0], n)
+                for s, d, n in zip(src, dst, lengths)]
+    assert source[:, 1].tolist() == target[:, 1].tolist()
+    pairs = list(zip(source[:, 0], target[:, 0], source[:, 1]))
+    expected = [original[f * layers + layer] for layer in range(layers) for f in range(len(sizes))]
+    assert pairs == (expected if pp_size == 1 else original)
+    assert handles == ["h_kv_host", "H"]
+    assert mgr.agent.transfers == [("WRITE", ("descs", "DRAM"), ("descs", "VRAM"),
+                                    "peer0", b"nmamba|r1_0")]
+    if pp_size == 1:
+        assert source[:, 1].reshape(8, -1).sum(axis=1).max() < max(np.reshape(lengths, (8, -1)).sum(axis=1))
+
+
+@pytest.mark.parametrize("dst,lengths", [
+    ([1000, 2000, 1964, 4000], [8, 8, 16, 16]),  # slots 1 and 2 overlap after applying slot 5
+    ([1000, 2000, 3000], [8, 8, 16, 16]),         # native peer length validation owns the error
+    ([1000, 2000, 3000, 4000, 5000], [8, 8, 16, 16]),  # PP1 permits a trailing peer entry
+    ([1000, 2000, 0, 4000], [8, 8, 16, 16]),       # native null pointer elision
+    ([1000, 2000, 3000, 4000], [8, 8, 0, 16]),    # native zero-length elision
+    ([], []),
+])
+def test_host_mamba_preserves_order_for_unmatched_or_overlapping_destinations(dst, lengths):
+    src = [100 + i * 100 for i in range(len(lengths))]
+    assert scatter_xfer._host_mamba_transfer_ptrs(src, dst, lengths, 2, [5]) == (src, dst, lengths)
 
 
 class _FakePageFirstDirectKV:

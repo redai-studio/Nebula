@@ -32,13 +32,13 @@ def test_transfer_indices_follow_slot_remapping_and_reuse_stable_metadata(monkey
     scheduler = NS()
     handle = NS(agent_meta_b64='YQ==', dst_kv_ptrs=[1], dst_kv_indices=[2, 3], dst_gpu_id=0, notif_kv='kv')
     entry = NS(full_kv_slots=torch.tensor([17, 4]), mamba_state_slot=None)
-    sx._fire_write(scheduler, handle, entry, 1, 0, [])
-    sx._fire_write(scheduler, handle, entry, 2, 0, [])
+    sx._fire_write(scheduler, handle, entry, 1, 0, [], from_host=False)
+    sx._fire_write(scheduler, handle, entry, 2, 0, [], from_host=False)
     assert len(copies) == 1
     assert submitted[0] is submitted[1]
     np.testing.assert_array_equal(submitted[0], np.array([17, 4], dtype=np.int32))
     entry.full_kv_slots = torch.tensor([5, 9])
-    sx._fire_write(scheduler, handle, entry, 3, 0, [])
+    sx._fire_write(scheduler, handle, entry, 3, 0, [], from_host=False)
     assert len(copies) == 2
     assert submitted[2] is not submitted[0]
     np.testing.assert_array_equal(submitted[2], np.array([5, 9], dtype=np.int32))
@@ -78,7 +78,7 @@ def test_replica_clone_preserves_known_indices_without_d2h(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, 'cpu',
                       lambda _: pytest.fail('known replica repeated slot D2H'))
-        sx._fire_write(NS(), handle, entry, 7, 0, [])
+        sx._fire_write(NS(), handle, entry, 7, 0, [], from_host=False)
     assert submitted[0][1] is known
 
     fresh = pc._insert_segment(b'fresh', torch.tensor([4, 5, 6]),
@@ -108,8 +108,8 @@ def test_cold_public_indices_preserve_completed_host_copy(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, 'cpu',
                       lambda _: pytest.fail('cold public indices repeated late D2H'))
-        sx._fire_write(NS(), handle, entry, 7, 0, [])
-        sx._fire_write(NS(), handle, entry, 8, 0, [])
+        sx._fire_write(NS(), handle, entry, 7, 0, [], from_host=False)
+        sx._fire_write(NS(), handle, entry, 8, 0, [], from_host=False)
     np.testing.assert_array_equal(submitted[0][1], np.array([13, 5, 29], dtype=np.int32))
     assert submitted[0][1] is submitted[1][1]
     assert not hasattr(entry.full_kv_slots, '_pic_xfer_indices_cpu')

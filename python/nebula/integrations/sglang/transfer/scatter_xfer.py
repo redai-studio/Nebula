@@ -1423,11 +1423,34 @@ def drain_transfers(scheduler):
     _try_release_combines(scheduler, periodic=not progress)
 
 
+def _host_mamba_transfer_ptrs(src_ptrs, dst_ptrs, item_lens, layer_count, dst_indices):
+    """Interleave packed Mamba fields by layer for contiguous UCX descriptor batches."""
+    count = len(src_ptrs)
+    original = (src_ptrs, dst_ptrs, item_lens)
+    if (layer_count <= 1 or count <= layer_count or count % layer_count
+            or len(dst_ptrs) != count or len(item_lens) != count or len(dst_indices) != 1):
+        return original
+
+    # Native NIXL elides missing entries. Keep its original order for sparse
+    # layouts and for writes whose destinations alias in this particular slot.
+    dst_slot = int(dst_indices[0])
+    ranges = []
+    for src, dst, length in zip(src_ptrs, dst_ptrs, item_lens):
+        if not src or not dst or length <= 0:
+            return original
+        start = dst + length * dst_slot
+        ranges.append((start, start + length))
+    ranges.sort()
+    if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+        return original
+
+    order = [i for layer in range(layer_count) for i in range(layer, count, layer_count)]
+    return [src_ptrs[i] for i in order], [dst_ptrs[i] for i in order], [item_lens[i] for i in order]
+
+
 def _fire_write_host(scheduler, mgr, peer, h, entry, room, seg_index):
-    """Host-tier body of _fire_write: the segment's KV+mamba live in the DRAM host
-    pool (demoted; entry.full_kv_slots is None). Send from the host pool's NIXL-
-    registered DRAM buffers (P1.3 kv_args.host_* ptrs) with src_mem_kind="DRAM";
-    dst descriptors stay VRAM (remote GPU).
+    """Send the committed host copy when device slots are absent or still loading.
+    The source uses the NIXL-registered DRAM buffers. The destination is remote VRAM.
 
     Bypasses send_kvcache/maybe_send_extra — those hardcode the DEVICE kv_args src
     ptrs — and calls the lower send primitives directly with the HOST src ptrs. The
@@ -1480,13 +1503,21 @@ def _fire_write_host(scheduler, mgr, peer, h, entry, room, seg_index):
     for i, st in enumerate(state_types):
         if st != StateType.MAMBA:
             continue
+        src_ptrs = mgr.kv_args.host_state_data_ptrs
+        dst_ptrs = h.dst_state_data_ptrs
+        lengths = src_state_item_lens[i] if i < len(src_state_item_lens) else []
+        dst_indices = [int(x) for x in h.dst_state_indices]
+        if getattr(mgr, "pp_size", None) == 1:
+            src_ptrs, dst_ptrs, lengths = _host_mamba_transfer_ptrs(
+                src_ptrs, dst_ptrs, lengths, mgr.kv_args.host_state_slot_mult, dst_indices
+            )
         mgr._send_mamba_state(
             peer,
             [int(entry.mamba_host_value)],
-            mgr.kv_args.host_state_data_ptrs,
-            src_state_item_lens[i] if i < len(src_state_item_lens) else [],
-            h.dst_state_data_ptrs,
-            [int(x) for x in h.dst_state_indices],
+            src_ptrs,
+            lengths,
+            dst_ptrs,
+            dst_indices,
             h.dst_gpu_id,
             f"{mamba_notif}_{i}",
             src_mem_kind="DRAM",
@@ -1495,7 +1526,7 @@ def _fire_write_host(scheduler, mgr, peer, h, entry, room, seg_index):
         )
 
 
-def _fire_write(scheduler, h, entry, room, seg_index, handles):
+def _fire_write(scheduler, h, entry, room, seg_index, handles, *, from_host):
     """Fire (non-blocking) an RDMA WRITE of one segment's KV+mamba state to the
     combine dst described by handle `h`, reusing the NixlKVManager send
     primitives. Capture each handle before submission so the caller can pin
@@ -1509,12 +1540,7 @@ def _fire_write(scheduler, h, entry, room, seg_index, handles):
     previous = getattr(capture, "value", missing)
     capture.value = handles
     try:
-        if _entry_tier(entry) == "host":
-            # Host-tier source: device slots were freed at demote; the segment
-            # lives only in DRAM (entry.host_value / entry.mamba_host_value). Build
-            # the WRITE from the host pool (P1.1/P1.3 DRAM-registered) instead of
-            # the device fields — reading entry.full_kv_slots here would be len(None)
-            # (the §1 crash this fixes). dst is the remote GPU, unchanged.
+        if from_host:
             _fire_write_host(scheduler, mgr, peer, h, entry, room, seg_index)
         else:
             n_tokens = len(entry.full_kv_slots)
@@ -1683,12 +1709,15 @@ def _start_write(
                               "missing or incompatible segment compilation recipe")
         return
     entry.lock_ref += 1
-    # lock_ref pins DEVICE slots from device evict; a host-tier source (device
-    # already freed) lives only in DRAM, so also register a host_xfer sentinel so
-    # host eviction can't reclaim its host slots mid-WRITE (inv-7). None for device.
+    # A load ACK may land before the outbound WRITE completes. Pin its actual
+    # source independently through completion.
     host_xfer_sentinel = None
     tc = scheduler.tree_cache
-    if _entry_tier(entry) == "host" and hasattr(tc, "pic_mark_host_xfer"):
+    load_ack = getattr(entry.full_kv_slots, "_pic_load_ack", None)
+    from_host = _entry_tier(entry) == "host" or (
+        load_ack is not None and load_ack in tc._pic_pending
+    )
+    if from_host and hasattr(tc, "pic_mark_host_xfer"):
         host_xfer_sentinel = tc.pic_mark_host_xfer(entry)
     handles = []
     submission_error = None
@@ -1697,7 +1726,7 @@ def _start_write(
         if skip:
             scheduler.__dict__.get("_pic_push_recomputed", {}).pop((room, seg_index), None)
         else:
-            _fire_write(scheduler, h, entry, room, seg_index, handles)
+            _fire_write(scheduler, h, entry, room, seg_index, handles, from_host=from_host)
     except Exception as e:
         submission_error = str(e)
         logger.exception(
