@@ -27,13 +27,35 @@ class TokenSelection:
 
 def enable_token_selection(result, model, *args, **kwargs):
     model.supports_pic_token_selection = True
+    from sglang.srt.runtime_context import get_server_args
+    from nebula.integrations.sglang.server_args import resolve_algorithm
+
+    algorithm = resolve_algorithm(get_server_args())
+    if algorithm is not None and algorithm.settings.correction_kind == "token":
+        model.layers[algorithm.settings.check_layers[0]].pic_selection_boundary = True
     return result
 
 
 def forward_token_selection_layer(original, layer, positions, hidden_states, forward_batch, *args, **kwargs):
     selection = getattr(forward_batch, "pic_token_selection", None)
     if selection is None:
-        return original(layer, positions, hidden_states, forward_batch, *args, **kwargs)
+        hidden_states = original(layer, positions, hidden_states, forward_batch, *args, **kwargs)
+        if getattr(layer, "pic_selection_boundary", False):
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+                is_in_breakable_cuda_graph, mark_graph_boundary,
+            )
+
+            if is_in_breakable_cuda_graph():
+                stream = forward_batch.residual_stream
+                output, residual = stream.export(hidden_states)
+                update = stream.pending.update if stream.pending is not None else None
+                output, residual, update = mark_graph_boundary(
+                    "pic_selection", output, residual, update,
+                )
+                hidden_states, forward_batch.residual_stream = ResidualStream.from_handoff(
+                    output, residual, update,
+                )
+        return hidden_states
     hidden_states = original(layer, forward_batch.positions, hidden_states, forward_batch, *args, **kwargs)
     if layer.self_attn.attn.layer_id == selection.layer_id:
         hidden_states = finish_token_selection(forward_batch, hidden_states)
@@ -163,7 +185,7 @@ def score_token_selection(attn, q, batch, k=None):
     batch.pic_token_selection.selected = selected
 
 
-def finish_token_selection(batch, hidden_states):
+def finish_token_selection(batch, hidden_states, *, prepare_metadata=True):
     """Install compact rows only after the full check layer completes."""
     selection = batch.pic_token_selection
     if selection.selected is None:
@@ -180,9 +202,61 @@ def finish_token_selection(batch, hidden_states):
         output[rows], residual[rows] if residual is not None else None, update,
     )
     bind_segment_forward(batch, plan, selection.translator)
-    get_attn_backend().init_forward_metadata(batch)
+    if prepare_metadata:
+        get_attn_backend().init_forward_metadata(batch)
     if batch.pic_algorithm.requires_global_scoring_prefix:
         for work in scoring_plan.works:
             if work.kind == "score":
                 batch.pic_reqs[work.request].pic_global_scoring_len = work.span[1]
     return output
+
+
+def forward_token_selection_graph(original, runner, batch, static_batch, static_tokens,
+                                  raw_tokens, shape_key, **kwargs):
+    """Join startup-captured token buckets without capturing a request layout.
+
+    Replay the full bucket through the check layer, use the ordinary selector
+    handoff, then resume the compact bucket after that same layer. Attention
+    keeps its native eager breaks in both ranges. Existing captured activation
+    addresses carry the handoff; capture-pool lifetime still governs memory.
+    """
+    if getattr(batch, "pic_token_selection", None) is None:
+        return original(runner, batch, static_batch, static_tokens, raw_tokens, shape_key, **kwargs)
+
+    backend = runner.backend
+    original_replay = backend.replay
+
+    def replay_selected(key, replay_batch, **replay_kwargs):
+        graph = backend.captured_graph(key)
+        original_replay(key, replay_batch, end="pic_selection")
+        output, residual, update = graph.boundary("pic_selection")
+        output, batch.residual_stream = ResidualStream.from_handoff(output, residual, update)
+        # load_batch prepares compact metadata immediately after this handoff.
+        output = finish_token_selection(batch, output, prepare_metadata=False)
+        residual = batch.residual_stream.residual
+        compact = runner.load_batch(batch, **kwargs)
+        compact.pic_token_selection = batch.pic_token_selection
+        capacity = len(compact.input_ids)
+        compact_key = runner._shape_key(capacity, batch)
+        suffix = backend.captured_graph(compact_key)
+        targets = suffix.boundary("pic_selection")
+        for target, value in zip(targets[:2], (output, residual)):
+            if target is None or value is None:
+                if target is not value:
+                    raise RuntimeError("PIC graph residual handoff changed structure")
+                continue
+            if target.shape[0] > value.shape[0]:
+                target[value.shape[0]:].zero_()
+            target[:value.shape[0]].copy_(value)
+        # The outer eager logits tail still owns this batch object. Give it the
+        # compact token IDs/lengths while preserving the original model wrapper.
+        static_batch.__dict__.update(compact.__dict__)
+        with runner._prefill_forward_context(batch, num_tokens=capacity,
+                                             raw_num_tokens=runner.raw_num_tokens):
+            return original_replay(compact_key, compact, begin="pic_selection")
+
+    backend.replay = replay_selected
+    try:
+        return original(runner, batch, static_batch, static_tokens, raw_tokens, shape_key, **kwargs)
+    finally:
+        backend.replay = original_replay

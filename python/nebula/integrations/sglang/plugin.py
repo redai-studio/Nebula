@@ -212,6 +212,7 @@ def register():
             enable_token_selection,
             forward_token_selection_layer,
             forward_token_selection_logits,
+            forward_token_selection_graph,
         )
 
         for model, layer in (
@@ -228,6 +229,11 @@ def register():
                 forward_token_selection_layer,
                 HookType.AROUND,
             )
+        HookRegistry.register(
+            "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.PrefillCudaGraphRunner._execute_body_capture",
+            forward_token_selection_graph,
+            HookType.AROUND,
+        )
         HookRegistry.register(
             "sglang.srt.layers.logits_processor.LogitsProcessor.forward",
             forward_token_selection_logits,

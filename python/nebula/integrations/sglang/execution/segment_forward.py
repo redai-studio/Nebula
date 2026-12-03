@@ -242,6 +242,8 @@ def select_segment_forward(plan, selected_by_request):
                              row_start=begin,real_row_start=begin+dummy,row_end=len(tokens),
                              real_positions=positions))
         lengths[work.request] += len(rows)
-    rows = torch.tensor(tokens,dtype=torch.int64,device=plan.input_ids.device)
+    rows = torch.tensor(tokens, dtype=torch.int64, device="cpu").to(
+        plan.input_ids.device, non_blocking=True,
+    )
     return SegmentForward(plan.input_ids[rows],plan.positions[rows],plan.out_cache_loc[rows],
                           lengths,works), rows

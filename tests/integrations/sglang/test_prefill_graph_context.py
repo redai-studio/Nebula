@@ -51,3 +51,83 @@ def test_replay_keeps_live_pic_attention_context(monkeypatch, pic_algorithm, pat
     assert result == "output"
     assert contexts == [live if pic_algorithm else static]
     assert layer.forward is original
+
+
+def test_breakable_range_preserves_intervening_eager_calls(monkeypatch):
+    import importlib
+
+    graphs = importlib.import_module(
+        "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph"
+    )
+    monkeypatch.setattr(graphs, "get_device_module", lambda: SimpleNamespace(current_stream=lambda: None))
+    calls = []
+    graph = graphs.BreakableCUDAGraph()
+    graph._segments = [SimpleNamespace(replay=lambda i=i: calls.append(i)) for i in range(3)]
+    graph._break_fns = [lambda: calls.append("attention"), lambda: calls.append("handoff")]
+    graph._boundaries["selected"] = (2, ("state",))
+    graph.replay(end="selected")
+    assert calls == [0, "attention", 1, "handoff"]
+    calls.clear()
+    graph.replay(begin="selected")
+    assert calls == [2]
+    assert graph.boundary("selected") == ("state",)
+
+
+def test_selection_graph_hands_compact_rows_to_existing_suffix(monkeypatch):
+    import torch
+    import nebula.integrations.sglang.execution.token_selection as selection
+
+    calls = []
+    full = torch.arange(6).reshape(3, 2)
+    target = torch.zeros(2, 2, dtype=full.dtype)
+    prefix = SimpleNamespace(replay=lambda **kw: calls.append(kw), boundary=lambda name: (full, None, None))
+    suffix = SimpleNamespace(boundary=lambda name: (target, None, None))
+    token_selection = object()
+    batch = SimpleNamespace(pic_token_selection=token_selection)
+    static = SimpleNamespace(input_ids=[0, 1, 2])
+
+    def finish(batch, hidden, *, prepare_metadata=True):
+        assert prepare_metadata is False
+        batch.residual_stream.residual = None
+        return hidden[[0, 2]]
+
+    monkeypatch.setattr(selection, "finish_token_selection", finish)
+
+    def replay(key, replay_batch, **kwargs):
+        calls.append((key, kwargs))
+        return target
+
+    backend = SimpleNamespace(replay=replay, captured_graph=lambda key: prefix if key == 3 else suffix)
+
+    @contextmanager
+    def context(*args, **kwargs):
+        yield
+
+    runner = SimpleNamespace(
+        backend=backend, raw_num_tokens=2,
+        load_batch=lambda *args, **kwargs: SimpleNamespace(input_ids=[0, 2]),
+        _shape_key=lambda capacity, batch: capacity,
+        _prefill_forward_context=context,
+    )
+    original = lambda runner, batch, static, *args, **kwargs: runner.backend.replay(3, static)
+    result = selection.forward_token_selection_graph(original, runner, batch, static, 3, 3, 3)
+    assert torch.equal(result, full[[0, 2]])
+    assert static.input_ids == [0, 2]
+    assert static.pic_token_selection is token_selection
+    assert calls == [(3, {"end": "pic_selection"}), (2, {"begin": "pic_selection"})]
+    assert backend.replay is replay
+
+
+def test_selection_marks_only_configured_layer(monkeypatch):
+    import nebula.integrations.sglang.server_args as args
+    import sglang.srt.runtime_context as runtime
+    from nebula.integrations.sglang.execution.token_selection import enable_token_selection
+
+    settings = SimpleNamespace(correction_kind="token", check_layers=(1,))
+    monkeypatch.setattr(runtime, "get_server_args", lambda: object())
+    monkeypatch.setattr(args, "resolve_algorithm", lambda args: SimpleNamespace(settings=settings))
+    model = SimpleNamespace(layers=[SimpleNamespace() for _ in range(3)])
+    enable_token_selection(None, model)
+    assert model.layers[1].pic_selection_boundary
+    assert not hasattr(model.layers[0], "pic_selection_boundary")
+    assert not hasattr(model.layers[2], "pic_selection_boundary")

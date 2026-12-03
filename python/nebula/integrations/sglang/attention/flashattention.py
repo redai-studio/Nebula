@@ -842,14 +842,13 @@ class FlashAttentionPICBackend(FlashAttentionPICMixin, NativeFlashAttentionBacke
     def can_run_prefill_cuda_graph(self, forward_batch):
         if getattr(forward_batch, "pic_segment_forward", None) is None:
             return True
-        # Body graphs use live PIC attention; static attention and selection stay eager.
+        # Body graphs keep PIC attention eager; token selection joins two token buckets.
         return not (
             self.use_captured_forward_metadata_for_breakable_cuda_graph
             or check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
             or forward_batch.pic_algorithm.settings.correction_kind == "head"
             or (forward_batch.pic_algorithm.settings.correction_kind == "token" and (
-                self.use_mla or getattr(forward_batch, "pic_token_selection", None) is not None
-                or not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+                self.use_mla or not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
             ))
             or self.use_mla and (
                 check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
