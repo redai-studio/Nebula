@@ -133,6 +133,7 @@ class FullAttentionPIC:
 
     __slots__ = ()
     selection_returns_candidate_positions: ClassVar[bool] = False
+    requires_global_scoring_prefix: ClassVar[bool] = False
 
     def recompute_prefix_tokens(self, segment_index: int, segment_length: int) -> int:
         """Return how many cached prefix tokens to recompute in a hit."""

@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
 )
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH, selector_radix_end
 from nebula.integrations.sglang.serving.request import uses_only_pic_cache
 
 
@@ -370,6 +370,10 @@ class UniCache(BasePrefixCache):
         if req is None or getattr(req, "pic_segments", None) is None:
             return self.pic.match_prefix(params)
 
+        algorithm = getattr(self.pic, "algorithm", None)
+        if getattr(algorithm, "requires_global_scoring_prefix", False):
+            req.pic_global_scoring_len = 0
+
         if getattr(req, "_pic_recompute_segments", None):
             # Original forced-miss matching below now owns cold recomputation.
             self.release_combine_prefix(req)
@@ -389,7 +393,6 @@ class UniCache(BasePrefixCache):
             getattr(req, "positional_embed_overrides", None) is not None
             or getattr(req, "extra_key", None) is not None
         )
-        algorithm = getattr(self.pic, "algorithm", None)
         if algorithm is not None and getattr(req, "pic_segment_cacheable", None) is not None:
             from nebula.integrations.sglang.cache.prefix_keys import ScopedTokens, scope_request_tokens
 
@@ -691,6 +694,12 @@ class UniCache(BasePrefixCache):
             receipt = getattr(req, "_pic_radix_lock", None)
             req.lock = TreeLock(req.last_node, receipt) if receipt is not None else None
             req._pic_radix_lock = None
+            if getattr(self.pic.algorithm, "requires_global_scoring_prefix", False):
+                end = selector_radix_end(req, up_to, self.pic.algorithm.settings, self.pic.dummy_token_ids)
+                if end <= req.kv.cache_protected_len or (end < up_to and self.radix.supports_mamba()):
+                    req._pic_radix_adopted = False
+                    return
+                up_to = end
             req._pic_radix_adopted = self._checkpoint_radix(req, up_to=up_to, **kwargs)
 
     def free_kv_row(self, kv, ranges):

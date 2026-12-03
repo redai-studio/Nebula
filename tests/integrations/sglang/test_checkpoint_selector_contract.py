@@ -69,22 +69,54 @@ def test_external_selection_accepts_candidate_membership_across_gaps():
     assert selected.tolist() == [6, 1]
 
 
-def test_token_correction_requires_budget_and_independent_hit():
-    from nebula.algorithms.a3 import A3Setting
+@pytest.mark.parametrize("name", ["a3", "cacheblend"])
+def test_token_correction_requires_budget_and_independent_hit(name):
+    from nebula.algorithms import get_algorithm
     from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
-    from nebula.integrations.sglang.execution.segment_plan import scores_independent_hits
+    from nebula.integrations.sglang.execution.segment_plan import scores_independent_hits, scoring_suffix_start
 
     req = SimpleNamespace(pic_hit_segments=[(0, 10, RADIX_PREFIX_SEG0_HASH)])
-    settings = A3Setting()
+    algorithm = get_algorithm(name)
+    settings = algorithm.settings
     assert not scores_independent_hits(req, settings)
     req.pic_hit_segments.append((10, 20, b"independent-segment"))
     assert scores_independent_hits(req, settings)
-    assert not scores_independent_hits(req, A3Setting(recompute_tokens=0))
+    assert not scores_independent_hits(req, type(settings)(recompute_tokens=0))
+    assert scoring_suffix_start(req) == 10
 
 
-def test_check_layer_compacts_native_batch_and_residual(monkeypatch):
+@pytest.mark.parametrize("name", ["a3", "cacheblend"])
+def test_selector_radix_publication_boundaries(name):
+    from nebula.algorithms import get_algorithm
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH, selector_radix_end
+
+    settings = get_algorithm(name).settings
+    req = SimpleNamespace(
+        pic_segments=[(0, 3), (3, 7), (7, 9)], pic_segment_cacheable=[True, True, False],
+        pic_segment_roles=["chunk", "chunk", "query"],
+        pic_miss_segments=[(0, 3), (3, 7), (7, 9)], pic_hit_segments=[],
+    )
+    # Only the leading cold chunk can see its true prefix during isolated compilation.
+    assert selector_radix_end(req, 11, settings, ()) == 3
+    assert selector_radix_end(req, 11, settings, (99,)) == 0
+    req.pic_segment_roles[0] = "system"
+    assert selector_radix_end(req, 11, settings, (99,)) == 3
+
+    req.uni_radix_prefix_len = 3
+    req.pic_miss_segments = [(7, 9)]
+    req.pic_hit_segments = [(0, 3, RADIX_PREFIX_SEG0_HASH), (3, 7, b"doc")]
+    assert selector_radix_end(req, 11, settings, ()) == 3
+    req.pic_global_scoring_len = 9
+    assert selector_radix_end(req, 11, settings, ()) == 11
+    req.pic_global_scoring_len = 0
+    assert selector_radix_end(req, 11, type(settings)(recompute_tokens=0), ()) == 11
+
+
+@pytest.mark.parametrize("name", ["a3", "cacheblend"])
+def test_check_layer_compacts_native_batch_and_residual(monkeypatch, name):
     import torch
 
+    from nebula.algorithms import get_algorithm
     from nebula.integrations.sglang.execution import token_selection
     from nebula.integrations.sglang.execution.segment_forward import SegmentForward, SegmentWork
     from sglang.srt.layers.layer_boundary import PLAIN_ADD
@@ -100,6 +132,7 @@ def test_check_layer_compacts_native_batch_and_residual(monkeypatch):
         torch.arange(4).view(-1, 1), torch.arange(10, 14).view(-1, 1), PLAIN_ADD)
     batch = SimpleNamespace(
         pic_token_selection=selection, pic_segment_forward=plan,
+        pic_algorithm=get_algorithm(name), pic_reqs=[SimpleNamespace()],
         input_ids=plan.input_ids, positions=plan.positions, out_cache_loc=plan.out_cache_loc,
         extend_prefix_lens=torch.tensor([0]), return_logprob=False,
         global_num_token_non_padded=None, num_token_non_padded=None, residual_stream=stream,
@@ -116,6 +149,7 @@ def test_check_layer_compacts_native_batch_and_residual(monkeypatch):
     assert batch.positions.tolist() == [1, 3]
     assert batch.out_cache_loc.tolist() == [21, 23]
     assert batch.extend_seq_lens_cpu == [2]
+    assert batch.pic_reqs[0].pic_global_scoring_len == 4
     assert metadata == [batch]
 
 
@@ -186,32 +220,50 @@ def test_native_logits_handoff_preserves_keywords_and_optional_arguments(enabled
         logits_metadata=batch, aux_hidden_states=aux, hidden_states_before_norm=before) is expected
 
 
-@pytest.mark.parametrize("name", ["cacheblend", "a3", "query_only"])
-def test_gqa_selection_consumes_only_declared_native_projections(monkeypatch, name):
+@pytest.mark.parametrize("name, radix_rows", [
+    ("cacheblend", 0), ("cacheblend", 5), ("a3", 0), ("a3", 5), ("query_only", 0),
+])
+def test_gqa_selection_consumes_only_declared_native_projections(monkeypatch, name, radix_rows):
     import torch
     from nebula.algorithms.registry import get_algorithm
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
     from nebula.integrations.sglang.execution import token_selection
+    from nebula.integrations.sglang.execution.segment_forward import SegmentWork
 
     algorithm = (SimpleNamespace(
         settings=SimpleNamespace(needs_fresh_k=False, needs_old_k=False, needs_query_q=True),
         candidate_chunks=lambda chunks: chunks,
     ) if name == "query_only" else get_algorithm(name))
-    q = torch.arange(40, dtype=torch.float32).view(5, 4, 2)
-    k = torch.arange(20, dtype=torch.float32).view(5, 2, 2)
+    # Two compile rows precede scoring. Unproven radix rows also take part in scoring.
+    hit_row = 2 + radix_rows
+    query_row = hit_row + 4
+    q = torch.arange((query_row + 1) * 8, dtype=torch.float32).view(-1, 4, 2)
+    k = torch.arange((query_row + 1) * 4, dtype=torch.float32).view(-1, 2, 2)
     old = torch.zeros_like(k[:4])
-    req = SimpleNamespace(pic_hit_segments=[(0, 4, b"doc")], pic_segments=[(0, 4), (4, 5)],
-                          pic_segment_entries={b"doc": SimpleNamespace(full_kv_slots=torch.arange(4))})
+    req = SimpleNamespace(
+        pic_hit_segments=[(0, 5, RADIX_PREFIX_SEG0_HASH), (5, 9, b"doc")],
+        pic_segments=[(0, 5), (5, 9), (9, 10)],
+        pic_segment_entries={b"doc": SimpleNamespace(full_kv_slots=torch.arange(4))},
+    )
+    works = [
+        SegmentWork(0, (3, 5), "chunk", True, "compile", 0, 0, 2, (3, 4), cache_only=True),
+    ]
+    if radix_rows:
+        works.append(SegmentWork(0, (0, 5), "system", True, "score", 2, 2, 7, (0, 1, 2, 3, 4)))
+    works.extend([
+        SegmentWork(0, (5, 9), "chunk", True, "score", hit_row, hit_row, query_row, (5, 6, 7, 8)),
+        SegmentWork(0, (9, 10), "query", False, "score", query_row, query_row, query_row + 1, (9,)),
+    ])
     batch = SimpleNamespace(pic_algorithm=algorithm, pic_reqs=[req],
                             pic_token_selection=SimpleNamespace(selected=None),
-                            pic_segment_forward=SimpleNamespace(works=[SimpleNamespace(
-                                request=0, kind="score", real_row_start=0, row_end=5)]))
+                            pic_segment_forward=SimpleNamespace(works=works))
     layer = SimpleNamespace(layer_id=1, rotary_emb=object())
     group = SimpleNamespace(world_size=1)
     monkeypatch.setattr(token_selection, "get_parallel", lambda: SimpleNamespace(attn_tp_group=group))
     monkeypatch.setattr(token_selection, "get_token_to_kv_pool",
                         lambda: SimpleNamespace(get_key_buffer=lambda layer_id: old))
     monkeypatch.setattr(token_selection, "_pic_rotate", lambda value, rope, offset: value)
-    native_select = (lambda self, state: torch.tensor([0])) if name == "query_only" else type(algorithm).select
+    native_select = (lambda self, state: torch.tensor([5])) if name == "query_only" else type(algorithm).select
     states = []
 
     def select(self, state):
@@ -224,16 +276,53 @@ def test_gqa_selection_consumes_only_declared_native_projections(monkeypatch, na
         monkeypatch.setattr(type(algorithm), "select", select)
     token_selection.score_token_selection(layer, q, batch, k=None if name == "query_only" else k)
     state, = states
+    assert state.hit_chunks == ((5, 9),)
+    assert len(batch.pic_token_selection.selected[0]) == 1
+    assert 5 <= batch.pic_token_selection.selected[0][0] < 9
     if name == "query_only":
         assert not state.fresh_k_by_chunk and not state.old_k_by_chunk
-        torch.testing.assert_close(state.query_q, q[4:])
+        torch.testing.assert_close(state.query_q, q[query_row:])
         return
-    expected_k = k[:4].repeat_interleave(2, dim=1) if name == "a3" else k[:4]
-    torch.testing.assert_close(state.fresh_k_by_chunk[0], expected_k)
+    expected_k = k[hit_row:query_row]
     if name == "a3":
-        torch.testing.assert_close(state.query_q, q[4:])
+        torch.testing.assert_close(state.fresh_k_by_chunk[0], expected_k.repeat_interleave(2, dim=1))
+        torch.testing.assert_close(state.query_q, q[query_row:])
         assert not state.old_k_by_chunk
     else:
+        torch.testing.assert_close(state.fresh_k_by_chunk[0], expected_k)
         torch.testing.assert_close(state.old_k_by_chunk[0], old)
         assert state.fresh_k_by_chunk[0].shape[1] == 2
-    assert len(batch.pic_token_selection.selected[0]) == 1
+
+
+def test_custom_selection_reads_hit_subspan_with_empty_trailing_query(monkeypatch):
+    import torch
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+    from nebula.integrations.sglang.execution import token_selection
+    from nebula.integrations.sglang.execution.segment_forward import SegmentWork
+
+    k = torch.arange(4, dtype=torch.float32).view(4, 1, 1)
+    q = k + 10
+
+    def select(state):
+        assert state.hit_chunks == ((6, 8),)
+        assert not state.old_k_by_chunk
+        torch.testing.assert_close(state.fresh_k_by_chunk[0], k[1:3])
+        torch.testing.assert_close(state.query_q, q[:0])
+        return torch.tensor([7])
+
+    algorithm = SimpleNamespace(
+        settings=SimpleNamespace(needs_fresh_k=True, needs_old_k=False, needs_query_q=True),
+        candidate_chunks=lambda spans: tuple((a + 1, b - 1) for a, b in spans),
+        select=select,
+    )
+    req = SimpleNamespace(pic_hit_segments=[(0, 5, RADIX_PREFIX_SEG0_HASH), (5, 9, b"doc")],
+                          pic_segments=[(0, 5), (5, 9), (9, 9)])
+    work = SegmentWork(0, (5, 9), "chunk", True, "score", 0, 0, 4, (5, 6, 7, 8))
+    batch = SimpleNamespace(pic_algorithm=algorithm, pic_reqs=[req],
+                            pic_token_selection=SimpleNamespace(selected=None),
+                            pic_segment_forward=SimpleNamespace(works=[work]))
+    monkeypatch.setattr(token_selection, "get_parallel", lambda: SimpleNamespace(
+        attn_tp_group=SimpleNamespace(world_size=1)))
+    monkeypatch.setattr(token_selection, "get_token_to_kv_pool", lambda: None)
+    token_selection.score_token_selection(None, q, batch, k=k)
+    assert batch.pic_token_selection.selected == [[7]]

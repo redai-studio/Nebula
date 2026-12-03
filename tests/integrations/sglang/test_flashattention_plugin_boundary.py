@@ -146,7 +146,7 @@ class FlashAttentionPluginBoundaryTest(unittest.TestCase):
         backend = Backend.__new__(Backend)
         for graph_backend in ("breakable", "full", "tc_piecewise"):
             namespace.update(Phase=SimpleNamespace(PREFILL="prefill"),
-                Backend=SimpleNamespace(FULL="full", TC_PIECEWISE="tc_piecewise"),
+                Backend=SimpleNamespace(FULL="full", TC_PIECEWISE="tc_piecewise", BREAKABLE="breakable"),
                 check_cuda_graph_backend=lambda *args: args[-1] == graph_backend)
             for captured_metadata in (False, True):
                 backend.use_captured_forward_metadata_for_breakable_cuda_graph = captured_metadata
@@ -159,8 +159,12 @@ class FlashAttentionPluginBoundaryTest(unittest.TestCase):
                             with self.subTest(graph_backend=graph_backend, captured_metadata=captured_metadata,
                                               mla=mla, tbo=tbo, kind=kind):
                                 self.assertEqual(backend.can_run_prefill_cuda_graph(batch),
-                                    not (graph_backend == "full" or captured_metadata or kind in ("token", "head")
+                                    not (graph_backend == "full" or captured_metadata or kind == "head"
+                                         or kind == "token" and (mla or graph_backend != "breakable")
                                          or mla and (graph_backend == "tc_piecewise" or tbo)))
+                                if kind == "token":
+                                    batch.pic_token_selection = object()
+                                    self.assertFalse(backend.can_run_prefill_cuda_graph(batch))
                 self.assertTrue(backend.can_run_prefill_cuda_graph(SimpleNamespace()))
 
     def test_graph_capture_and_replay_release_the_eager_plan(self):

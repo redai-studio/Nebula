@@ -669,12 +669,13 @@ def test_storage_requirements_preserve_batch_order_and_request_ownership(monkeyp
     assert counts == [(9, 1)]
 
 
-def test_token_selector_owns_shadow_prefix_without_freeing_radix_source():
-    from nebula.algorithms.a3 import A3Algorithm
+@pytest.mark.parametrize("algorithm", ["cacheblend", "a3"])
+@pytest.mark.parametrize("has_pic_hit, recompute_tokens", [(False, 1), (True, 1), (True, 0)])
+def test_token_selector_borrows_radix_prefix_during_scoring(algorithm, has_pic_hit, recompute_tokens):
     from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
 
-    pic = _make_picache(get_algorithm('hypic',HYPICSetting(recompute_tokens=0)))
-    pic.algorithm = A3Algorithm()
+    settings = type(get_algorithm(algorithm).settings)(recompute_tokens=recompute_tokens)
+    pic = _make_picache(get_algorithm(algorithm, settings))
     pic.mamba_allocator = None
     pool = _FakeReqToTokenPool(8, 64, None)
     source = torch.tensor([7000, 7001, 7002, 7003])
@@ -688,14 +689,30 @@ def test_token_selector_owns_shadow_prefix_without_freeing_radix_source():
     req.pic_hit_segments = [(0, 4, RADIX_PREFIX_SEG0_HASH)]
     req.pic_miss_segments = [(4, 7)]
     req.pic_segment_entries = {RADIX_PREFIX_SEG0_HASH: entry}
+    if has_pic_hit:
+        doc_key = b"doc"
+        req.pic_segments.insert(1, (4, 6))
+        req.pic_segments[-1] = (6, 7)
+        req.pic_segment_cacheable.insert(1, True)
+        req.pic_hit_segments.append((4, 6, doc_key))
+        req.pic_miss_segments = [(6, 7)]
+        req.pic_segment_entries[doc_key] = SegmentEntry(
+            seg_hash=doc_key, token_ids=None, full_kv_slots=torch.tensor([7100, 7101])
+        )
     pic_alloc_for_extend(SimpleNamespace(reqs=[req], tree_cache=pic,
                                         req_to_token_pool=pool, device='cpu'))
-    assert (0, 4) in req.pic_owned_hit_slots
-    assert not torch.isin(pool.req_to_token[0, :4], source).any()
     assert torch.equal(req.pic_segment_entries[RADIX_PREFIX_SEG0_HASH].full_kv_slots, source)
-    assert req.pic_borrowed_hit_slots == {}
-    assert req.uni_radix_prefix_len == req.kv.cache_protected_len == 0
-    assert req.pic_inflight_tokens == 7
+    assert set(req.pic_borrowed_hit_slots) == {(0, 4)}
+    assert req.pic_borrowed_hit_slots[(0, 4)].data_ptr() == source.data_ptr()
+    assert torch.equal(pool.req_to_token[0, :4], source)
+    assert req.uni_radix_prefix_len == req.kv.cache_protected_len == 4
+    assert req.pic_inflight_tokens == 3
+    if has_pic_hit:
+        private = req.pic_owned_hit_slots[(4, 6)]
+        assert torch.equal(pool.req_to_token[0, 4:6], private)
+        assert not torch.isin(private, req.pic_segment_entries[doc_key].full_kv_slots).any()
+    else:
+        assert not req.pic_owned_hit_slots
 
 
 def test_dummy_workspace_is_separate_from_logical_kv_and_released_once():
@@ -772,51 +789,77 @@ def test_home_cache_only_compile_reserves_physical_rows_without_logical_misses()
     assert req.pic_miss_segments==[(6,7)] and req.uni_radix_prefix_len==6
 
 
-def test_home_cache_only_token_prefix_shadow_keeps_allocated_compile_receipt(monkeypatch):
-    from nebula.algorithms.a3 import A3Algorithm
+@pytest.mark.parametrize("algorithm", ["a3", "cacheblend"])
+def test_mixed_scoring_prefix_and_cache_only_compilation(monkeypatch, algorithm):
+    from nebula.integrations.sglang.attention.flashattention import FlashAttentionPICBackend
+    from nebula.integrations.sglang.serving.admission import NebulaPrefillAdder
     from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
-    from nebula.integrations.sglang.execution.segment_forward import build_segment_forward
+    from nebula.integrations.sglang.execution.segment_forward import build_segment_forward, select_segment_forward
     from nebula.integrations.sglang.execution.segment_plan import cache_only_compile_spans
 
-    pic=_make_picache()
-    pic.algorithm=A3Algorithm()
+    pic=_make_picache(get_algorithm(algorithm))
     pic.mamba_allocator=None
     pic.dummy_token_ids=()
     source=torch.arange(80,86)
     req=_make_req()
     req.is_pic_combine=True
-    req.origin_input_ids=list(range(1,8))
+    req.origin_input_ids=list(range(1,9))
     req.get_fill_ids=lambda:req.origin_input_ids
-    req.pic_segments=[(0,6),(6,7)]
-    req.pic_segment_cacheable=[True,False]
-    req.pic_segment_roles=['system','query']
-    req.pic_prebase_segments=[(0,2),(2,6),(6,7)]
-    req.pic_prebase_roles=['system','chunk','query']
-    req.pic_prebase_cacheable=[True,True,False]
+    req.pic_segments=[(0,6),(6,7),(7,8)]
+    req.pic_segment_cacheable=[True,True,False]
+    req.pic_segment_roles=['system','chunk','query']
+    req.pic_prebase_segments=[(0,2),(2,6),(6,7),(7,8)]
+    req.pic_prebase_roles=['system','chunk','chunk','query']
+    req.pic_prebase_cacheable=[True,True,True,False]
     req.uni_radix_prefix_len=req.kv.cache_protected_len=6
     req._pic_home_fused_spans={(2,6):123}
-    req.pic_miss_segments=[(6,7)]
-    req.pic_miss_token_positions=torch.tensor([6])
-    req.pic_hit_segments=[(0,6,RADIX_PREFIX_SEG0_HASH)]
+    req.pic_miss_segments=[(7,8)]
+    req.pic_miss_token_positions=torch.tensor([7])
+    req.pic_hit_segments=[(0,6,RADIX_PREFIX_SEG0_HASH),(6,7,b'doc')]
     req.pic_hit_seam_positions={}
-    req.pic_segment_entries={RADIX_PREFIX_SEG0_HASH:SimpleNamespace(full_kv_slots=source)}
+    req.pic_segment_entries={RADIX_PREFIX_SEG0_HASH:SimpleNamespace(full_kv_slots=source),
+                             b'doc':SimpleNamespace(full_kv_slots=torch.tensor([86]))}
     pool=_FakeReqToTokenPool(2,16,None)
     batch=SimpleNamespace(reqs=[req],tree_cache=pic,req_to_token_pool=pool,device='cpu')
     monkeypatch.setattr(pic_storage,'alloc_req_slots',lambda *args:[0])
+    adder = NebulaPrefillAdder.__new__(NebulaPrefillAdder)
+    adder.tree_cache = pic
+    extra_rows = adder._pic_extra_forward_tokens(req)
     out,_,_=pic_alloc_for_extend(batch)
     req.kv.req_pool_idx=0
-    assert req.uni_radix_prefix_len==0
+    assert req.uni_radix_prefix_len == req.kv.cache_protected_len == 6
+    prefix_slots = source
+    torch.testing.assert_close(pool.req_to_token[0, :6].long(), prefix_slots)
     assert cache_only_compile_spans(req)==[((2,6),'chunk')]
-    forward=SimpleNamespace(input_ids=torch.tensor([7]),out_cache_loc=out,
-        seq_lens_cpu=torch.tensor([7]),extend_seq_lens_cpu=[1],pic_algorithm=pic.algorithm)
-    plan=build_segment_forward(batch,forward)
+    forward=SimpleNamespace(input_ids=torch.tensor([8]),out_cache_loc=out,
+        seq_lens_cpu=torch.tensor([8]),extend_seq_lens_cpu=[1],pic_algorithm=pic.algorithm)
+    plan=build_segment_forward(batch,forward,score_hits=True)
+    assert getattr(req, "pic_global_scoring_len", 0) == 0
     assert plan.works[0].cache_only and plan.works[0].span==(2,6)
+    assert [p for work in plan.works if work.kind == "score" for p in work.real_positions] == list(range(6, 8))
+    assert not torch.isin(plan.out_cache_loc, source).any()
+    public = req.pic_miss_segment_slots[(2, 6)][1]
+    torch.testing.assert_close(plan.out_cache_loc[:4], public)
+    torch.testing.assert_close(plan.out_cache_loc[4:], pool.req_to_token[0, 6:8].long())
+    compact, _ = select_segment_forward(plan, [[6]])
+    assert [(work.kind, work.real_positions) for work in compact.works] == [
+        ("compile", (2, 3, 4, 5)), ("link", (6,)), ("link", (7,)),
+    ]
+    assert extra_rows == plan.input_ids.numel() - 1
+    backend = FlashAttentionPICBackend.__new__(FlashAttentionPICBackend)
+    backend.req_to_token_pool = pool
+    backend.init_forward_metadata(SimpleNamespace(
+        pic_segment_forward=plan, pic_algorithm=pic.algorithm, pic_reqs=[req],
+        seq_lens_cpu=torch.tensor([8]), seq_lens=torch.tensor([8]), out_cache_loc=plan.out_cache_loc,
+    ))
+    torch.testing.assert_close(backend.pic_forward_metadata.pic_kv_gather_slots[:6], prefix_slots)
     pic.cache_unfinished_req(req)
     key=pic.segment_key(req,(2,6),original=True)
     assert pic._entries[key].seg_token_hash==123
-    assert req.pic_inflight_tokens==7
+    assert req.pic_inflight_tokens == 2
+    torch.testing.assert_close(pic._entries[key].full_kv_slots, public)
     pc_source=req.pic_segment_entries[RADIX_PREFIX_SEG0_HASH].full_kv_slots
     torch.testing.assert_close(pc_source,source)
     pic._settle_radix_adopt(req)
     assert pic._inflight_full_tokens==pic._inflight_mamba_slots==0
-    assert cache_only_compile_spans(req)==[]
+    assert not req.pic_miss_segment_slots and not req.pic_owned_hit_slots

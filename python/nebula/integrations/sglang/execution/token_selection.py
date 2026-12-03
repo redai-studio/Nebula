@@ -134,20 +134,24 @@ def score_token_selection(attn, q, batch, k=None):
         if not candidates:
             selected.append([])
             continue
-        request_rows = torch.tensor([
-            row for work in plan.works if work.request == idx and work.kind == "score"
-            for row in range(work.real_row_start, work.row_end)
-        ], dtype=torch.int64, device=q.device)
-        start, end = req.pic_segments[-1]
+        score_rows = {work.span: slice(work.real_row_start, work.row_end) for work in plan.works
+                      if work.request == idx and work.kind == "score"}
+        # External selectors may restrict an independent hit to a subrange.
+        for start, end in candidates:
+            if (start, end) not in score_rows:
+                hit_start, hit_end = next(span for span in hit_keys if span[0] <= start <= end <= span[1])
+                row = score_rows[hit_start, hit_end].start
+                score_rows[start, end] = slice(row + start - hit_start, row + end - hit_start)
+        query = tuple(req.pic_segments[-1])
         state = TokenSelectionInput(
             fresh_k_by_chunk=tuple(
-                k[request_rows[left:right]] for left, right in candidates
+                k[score_rows[span]] for span in candidates
             ) if settings.needs_fresh_k else (),
             old_k_by_chunk=tuple(
                 _cached_key(attn, pool, req.pic_segment_entries[hit_keys[span]].full_kv_slots, span[0])
                 for span in candidates
             ) if settings.needs_old_k else (),
-            query_q=q[request_rows[start:end]] if settings.needs_query_q else q[:0],
+            query_q=q[score_rows[query]] if settings.needs_query_q and query[0] < query[1] else q[:0],
             hit_chunks=candidates,
             reduce_head_scores=group.all_reduce if group.world_size > 1 else None,
             head_partition_count=group.world_size,
@@ -165,7 +169,8 @@ def finish_token_selection(batch, hidden_states):
     if selection.selected is None:
         raise RuntimeError("PIC checkpoint layer did not score its projected rows")
 
-    plan, rows = select_segment_forward(batch.pic_segment_forward, selection.selected)
+    scoring_plan = batch.pic_segment_forward
+    plan, rows = select_segment_forward(scoring_plan, selection.selected)
     selection.selected = None
 
     stream = batch.residual_stream
@@ -176,4 +181,8 @@ def finish_token_selection(batch, hidden_states):
     )
     bind_segment_forward(batch, plan, selection.translator)
     get_attn_backend().init_forward_metadata(batch)
+    if batch.pic_algorithm.requires_global_scoring_prefix:
+        for work in scoring_plan.works:
+            if work.kind == "score":
+                batch.pic_reqs[work.request].pic_global_scoring_len = work.span[1]
     return output

@@ -27,6 +27,44 @@ def test_pd_early_send_waits_for_pic_private_kv(private_hits, loading):
     assert sent == ([] if private_hits or loading else [req])
 
 
+@pytest.mark.parametrize("case", ["mixed", "busy", "load", "staging", "pending", "unprotected", "uncertified", "seam", "tp"])
+def test_epic_recompute_sends_only_completed_borrowed_prefix(monkeypatch, case):
+    from nebula.algorithms.epic import EPICAlgorithm
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    monkeypatch.setenv("SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX", "1")
+    monkeypatch.setattr("nebula.integrations.sglang.serving.scheduler.get_parallel",
+                        lambda: SimpleNamespace(tp_size=2 if case == "tp" else 1, pp_size=1, attn_cp_size=1,
+                                                dcp_enabled=False))
+    pool = object.__new__(MHATokenToKVPool)
+    pool.layer_transfer_counter = None
+    sends = []
+
+    class Scheduler(NebulaSchedulerMixin):
+        enable_overlap = True
+        enable_staging = case == "staging"
+        tree_cache = SimpleNamespace(algorithm=EPICAlgorithm())
+        forward_stream = SimpleNamespace(query=lambda: case != "busy")
+        token_to_kv_pool_allocator = SimpleNamespace(get_kvcache=lambda: pool, page_size=1)
+
+        def send_kv_chunk(self, req, *, last_chunk, end_idx):
+            sends.append((req.start_send_idx, end_idx, last_chunk))
+            req.start_send_idx = end_idx
+
+    req = SimpleNamespace(pic_owned_hit_slots={(4, 24): object()},
+                          pic_borrowed_hit_slots={} if case == "uncertified" else {(0, 4): object()},
+                          pic_hit_seam_positions={(4, 24): list(range(4, 20))}, uni_used_radix=True,
+                          uni_radix_prefix_len=4, kv=SimpleNamespace(cache_protected_len=3 if case == "unprotected" else 4),
+                          pending_bootstrap=case == "pending", host_hit_length=int(case == "load"),
+                          prefix_len=8, start_send_idx=1)
+    if case == "seam":
+        req.pic_hit_seam_positions[(0, 4)] = [1]
+    scheduler = Scheduler()
+    scheduler.maybe_send_cached_prefix_chunk(req)
+    scheduler.maybe_send_cached_prefix_chunk(req)
+    assert sends == ([(1, 4, False)] if case == "mixed" else [])
+
+
 @pytest.mark.parametrize("mode", ["copy", "cursor", "hole", "rope", "selection", "recompute", "nonoverlap", "unsupported_pool", "quantized", "layout"])
 @pytest.mark.parametrize("unified", [False, True])
 def test_pd_identity_prefix_copy_precedes_send_on_forward_stream(monkeypatch, mode, unified):

@@ -352,6 +352,58 @@ def test_gqa_paged_read_preserves_independent_query_groups(positions, device):
         torch.testing.assert_close(output, dense, atol=0.005, rtol=0.005)
 
 
+@pytest.mark.parametrize('case', ['eligible', 'alias', 'dummy', 'swa', 'other_budget', 'cuda'])
+def test_epic_r16_cold_paged_keeps_seam_and_isolated_public_rows(case):
+    from nebula.algorithms.epic import EPICSetting
+
+    if case == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('requires native FA3')
+    device = 'cuda' if case == 'cuda' else 'cpu'
+    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    backend.use_mla, backend.has_swa = False, case == 'swa'
+    backend.page_size, backend.fa_impl_ver, backend.kv_cache_dtype = 1, 3, torch.bfloat16
+    slots = torch.arange(23, device=device)
+    public = torch.arange(32, 52, device=device)
+    rows = [('compile', (2, 22), 'chunk', 0, tuple(range(2, 22))),
+            link((2, 22), range(2, 18)), link((22, 23), [22], 'query')]
+    batch = init_metadata(backend, slots, rows,
+        settings=EPICSetting(recompute_tokens=8 if case == 'other_budget' else 16,
+                             dummy_tokens=int(case == 'dummy')),
+        out_cache_loc=torch.cat([slots[2:22] if case == 'alias' else public, slots[2:18], slots[22:23]]),
+        pic_miss_segment_slots={(2,22): (slots[2:22], None if case == 'alias' else public, None)})
+    meta = backend.pic_forward_metadata
+    if case not in ('eligible', 'cuda'):
+        assert meta.pic_gqa_page_table is None
+        return
+    assert [row[:n].tolist() for row, n in zip(meta.pic_gqa_page_table, meta.pic_cache_seqlens.tolist())] == [
+        public.tolist(), slots[:18].tolist(), slots.tolist()]
+    assert meta.pic_hit_priv.tolist() == list(range(18, 22))
+    assert meta.pic_hit_pub.tolist() == public[16:].tolist()
+    if case == 'cuda':
+        from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+
+        torch.manual_seed(53)
+        angles = torch.arange(32, device=device)[:, None] * torch.linspace(.001, .03, 32, device=device)
+        rope = SimpleNamespace(cos_sin_cache=torch.cat([angles.cos(), angles.sin()], -1), is_neox_style=True)
+        layer = SimpleNamespace(layer_id=0, tp_q_head_num=4, tp_k_head_num=2, head_dim=64, v_head_dim=64,
+            rotary_emb=rope, k_scale=None, v_scale=None, scaling=.125, logit_cap=0., sliding_window_size=-1)
+        backend.flash_attn_with_kvcache, backend.flash_attn_varlen_func = flash_attn_with_kvcache, flash_attn_varlen_func
+        q, k, v = (torch.randn(37, h, 64, dtype=torch.bfloat16, device=device) for h in (4, 2, 2))
+        original = [torch.randn(64, 2, 64, dtype=torch.bfloat16, device=device) for _ in range(2)]
+        outputs, caches = [], []
+        for paged in (True, False):
+            kb, vb = (buffer.clone() for buffer in original)
+            backend.token_to_kv_pool = SimpleNamespace(get_kv_buffer=lambda _: (kb, vb),
+                set_kv_buffer=lambda layer, idx, k, v, *args: (kb.__setitem__(idx, k), vb.__setitem__(idx, v)))
+            if not paged:
+                meta.pic_gqa_page_table = None
+            outputs.append(backend.forward_extend(q, k, v, layer, batch))
+            caches.append((kb, vb))
+            assert torch.equal(kb[public], k[:20]) and torch.equal(kb[2:18], k[20:36])
+        assert all(torch.equal(a, b) for a, b in zip(*caches))
+        torch.testing.assert_close(*outputs, atol=.005, rtol=.005)
+
+
 @pytest.mark.parametrize('redknot', [False, True])
 def test_mla_consumes_built_sidecar_and_keeps_graph_methods_native(redknot, monkeypatch):
     monkeypatch.setattr('nebula.integrations.sglang.attention.flashattention.get_parallel',
@@ -712,3 +764,64 @@ def test_mla_phase_b_shared_raw_restore_matches_native_fallback(monkeypatch, ali
         backend._prepare_pic_mla_kv(torch.empty(1, 16, 192, device='cuda', dtype=raw.dtype), layer, batch)
     assert fused.call_count == int(not alias and not encoded and not physical)
     assert torch.equal(raw.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_selected_prefix_partition_reconstructs_each_query_visibility():
+    from nebula.integrations.sglang.attention.selected_prefix import build_selected_prefix
+
+    # Two requests, a hole within a block, a large gap, and a zero-length prefix.
+    contexts = {0: torch.arange(400), 1: torch.arange(6) + 1000}
+    groups = [(0, 1, 0, 1), (1, 3, 0, 6), (3, 4, 0, 330), (4, 6, 1, 5)]
+    meta = build_selected_prefix(groups, contexts)
+    expected = [(key, p) for start, end, key, n in groups for p in range(n-(end-start), n)]
+    assert meta.empty_prefix_rows.tolist() == [True, True, True, False, False, False]
+    assert meta.context_ids.tolist() == [0, 0, 1]
+    for block, (begin, end) in enumerate(zip(meta.cu_q[:-1], meta.cu_q[1:])):
+        for row in range(begin, end):
+            key, pos = expected[row]
+            prefix = meta.prefix_table[meta.context_ids[block], :meta.prefix_lengths[block]]
+            tail_idx = meta.real_rows[row] - meta.cu_tail[block]
+            combined = torch.cat((prefix, meta.tail_table[block, :tail_idx + 1]))
+            assert combined.tolist() == contexts[key][:pos + 1].tolist()
+
+
+@pytest.mark.parametrize("case", ["eligible", "alias", "dummy", "swa", "score"])
+def test_mixed_selector_preserves_local_public_and_global_private_contexts(case):
+    from nebula.algorithms.cacheblend import CacheBlendSetting
+
+    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    backend.use_mla, backend.has_swa = False, case == "swa"
+    backend.page_size, backend.fa_impl_ver, backend.kv_cache_dtype = 1, 3, torch.bfloat16
+    slots = torch.arange(105)
+    chosen = tuple(range(55, 100, 5))
+    private, public = slots[100:104], torch.arange(110, 114)
+    local = private if case == "alias" else public
+    hot = ("score" if case == "score" else "link", (0, 100), "chunk", 0, chosen)
+    batch = init_metadata(
+        backend, slots, [hot, ("compile", (100, 104), "chunk", 0, (100, 101, 102, 103)),
+                         link((104, 105), (104,), "query")],
+        out_cache_loc=torch.cat([slots[list(chosen)], local, slots[-1:]]),
+        settings=CacheBlendSetting(dummy_tokens=int(case == "dummy")),
+        pic_miss_segment_slots={(100, 104): (private, None if case == "alias" else public, None)},
+        pic_hit_segments=[(0, 100, b"hot")], pic_owned_hit_slots={(0, 100): slots[:100]},
+        pic_segment_entries={b"hot": SimpleNamespace(full_kv_slots=torch.arange(200, 300))})
+    batch.pic_token_selection = object()
+    backend.init_forward_metadata(batch)
+    meta = backend.pic_forward_metadata
+    plan = meta.pic_selected_prefix
+    if case != "eligible":
+        assert plan is None
+        return
+    assert plan is not None
+    # Each cold row sees only its public document, including no preceding hot KV.
+    expected = [slots[:p+1] for p in chosen] + [public[:n] for n in range(1, 5)] + [slots]
+    for block, (begin, end) in enumerate(zip(plan.cu_q[:-1], plan.cu_q[1:])):
+        prefix = plan.prefix_table[plan.context_ids[block], :plan.prefix_lengths[block]]
+        for row in range(begin, end):
+            tail_end = plan.real_rows[row] - plan.cu_tail[block] + 1
+            actual = torch.cat([prefix, plan.tail_table[block, :tail_end]])
+            assert actual.tolist() == expected[row].tolist()
+    # Every unselected hot row and every cold row still populates the request's KV.
+    keep = [p for p in range(100) if p not in chosen]
+    assert sorted(meta.pic_hit_priv.tolist()) == keep + private.tolist()
+    assert sorted(meta.pic_hit_pub.tolist()) == sorted([200+p for p in keep] + public.tolist())

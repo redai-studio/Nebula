@@ -5,6 +5,7 @@ from typing import Optional
 
 import torch
 
+from nebula.algorithms.epic import EPICSetting
 
 from sglang.srt.layers.attention.flashattention_backend import (
     FlashAttentionBackend as NativeFlashAttentionBackend,
@@ -41,6 +42,7 @@ class FlashAttentionPICMetadata:
     pic_k_gather_index: Optional[torch.Tensor] = None
     pic_dense_q_index: Optional[torch.Tensor] = None
     pic_page_table: Optional[torch.Tensor] = None
+    pic_selected_prefix: object | None = None
     pic_gqa_page_table: Optional[torch.Tensor] = None
     pic_cache_seqlens: Optional[torch.Tensor] = None
     pic_rotary_cache: dict = field(default_factory=dict)
@@ -141,6 +143,7 @@ class FlashAttentionPICMixin:
         recompute = {(work.request,work.span):set(work.real_positions)
                      for work in plan.works if work.kind == "link"}
         local_contexts, global_contexts, groups = {}, {}, []
+        all_cold_public = True
         pub_sources, pub_deltas, pub_slots = [], [], []
         copy_private, copy_public, copy_delta = [], [], []
 
@@ -158,6 +161,7 @@ class FlashAttentionPICMixin:
                 local_contexts[key] = write_slots.long()
                 groups.append((work.row_start, work.row_end, key, write_slots.numel()))
                 private, public, _ = reqs[work.request].pic_miss_segment_slots[work.span]
+                all_cold_public &= public is not None
                 dummy = work.real_row_start-work.row_start
                 if public is not None and dummy and settings.position_correction:
                     pub_sources.append(forward_batch.out_cache_loc[work.real_row_start:work.row_end].long())
@@ -227,25 +231,39 @@ class FlashAttentionPICMixin:
                 metadata.pic_hit_new_pos = torch.cat(copy_delta)
 
         contexts = {**local_contexts, **global_contexts}
-        direct_paged = (
-            not getattr(self, "use_mla", True) and (
-                not local_contexts or (
-                    getattr(self.req_to_token_pool, "mamba_allocator", None) is None
-                    and settings.correction_kind in (None, "range")
-                    and not getattr(settings, "recompute_positions", True)
-                    and not getattr(settings, "has_recompute_budget", True)
-                    and getattr(settings, "dummy_tokens", None) == 0
-                    and getattr(settings, "dummy_content", True) is None
-                    and metadata.pic_pub_source_slot is None
-                    and not metadata.pic_hit_may_alias
-                )
-            )
+        direct_layout = (
+            not getattr(self, "use_mla", True)
             and getattr(self, "page_size", None) == 1
             and getattr(self, "fa_impl_ver", None) == 3
             and getattr(self, "kv_cache_dtype", None) in (torch.float16, torch.bfloat16)
             and settings.correction_kind != "head"
         )
+        # Restoring private KV leaves disjoint, dummy-free public rows unchanged.
+        stable_local = (
+            getattr(self.req_to_token_pool, "mamba_allocator", None) is None
+            and getattr(settings, "dummy_tokens", None) == 0
+            and getattr(settings, "dummy_content", True) is None
+            and metadata.pic_pub_source_slot is None and not metadata.pic_hit_may_alias
+        )
+        direct_paged = direct_layout and (not local_contexts or (
+            stable_local and settings.correction_kind in (None, "range")
+            and ((not getattr(settings, "recompute_positions", True)
+                  and not getattr(settings, "has_recompute_budget", True))
+                 # Cold compile reads its public rows; seam links read the request rows.
+                 or (isinstance(settings, EPICSetting) and settings.recompute_tokens == 16
+                     and all_cold_public and not getattr(self, "has_swa", True)))
+        ))
         expanded = sum(length for _, _, _, length in groups)
+        if (direct_layout and not scoring and settings.correction_kind == "token"
+                and getattr(forward_batch, "pic_token_selection", None) is not None
+                and expanded > 4 * sum(slots.numel() for slots in contexts.values())
+                and (not local_contexts or (
+                    stable_local and global_contexts and self.kv_cache_dtype == torch.bfloat16
+                    and not getattr(self, "has_swa", True)
+                ))):
+            from .selected_prefix import build_selected_prefix
+
+            metadata.pic_selected_prefix = build_selected_prefix(groups, contexts)
         paged = (not direct_paged and expanded > 4*sum(slots.numel() for slots in contexts.values())
                  and settings.correction_kind != "head")
         # Fragmented queries waste a query tile per run; dense zero rows avoid rereading every prefix.
@@ -381,7 +399,9 @@ class FlashAttentionPICMixin:
                 layer, forward_batch.out_cache_loc, k, v, layer.k_scale, layer.v_scale,
             )
         kbuf, vbuf = pool.get_kv_buffer(layer.layer_id)
-        direct_paged = (meta.pic_gqa_page_table is not None
+        split = (meta.pic_selected_prefix is not None and layer.sliding_window_size <= 0 and q.is_cuda
+                 and (meta.pic_gqa_page_table is not None or q.dtype == torch.bfloat16))
+        direct_paged = ((meta.pic_gqa_page_table is not None or split)
                 and kbuf.ndim == vbuf.ndim == 3
                 and kbuf.stride(-1) == vbuf.stride(-1) == 1
                 and kbuf.dtype == vbuf.dtype == q.dtype
@@ -420,6 +440,14 @@ class FlashAttentionPICMixin:
                     fused=fused_rotary, rotary_cache=rotary_cache,
                 ) if forward_batch.pic_algorithm.settings.position_correction else kbuf[meta.pic_hit_pub]
                 pool.set_kv_buffer(layer, meta.pic_hit_priv, hit_k, vbuf[meta.pic_hit_pub])
+        if direct_paged and split:
+            from .selected_prefix import attend_selected_prefix
+
+            output = attend_selected_prefix(
+                self.flash_attn_with_kvcache, meta.pic_selected_prefix,
+                q.view(-1, layer.tp_q_head_num, layer.head_dim), kbuf, vbuf, layer,
+                self.num_splits, out)
+            return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
         if direct_paged:
             # Eligible local pages remain unchanged; global groups read restored private KV.
             output = self.flash_attn_with_kvcache(
@@ -818,7 +846,11 @@ class FlashAttentionPICBackend(FlashAttentionPICMixin, NativeFlashAttentionBacke
         return not (
             self.use_captured_forward_metadata_for_breakable_cuda_graph
             or check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
-            or forward_batch.pic_algorithm.settings.correction_kind in ("token", "head")
+            or forward_batch.pic_algorithm.settings.correction_kind == "head"
+            or (forward_batch.pic_algorithm.settings.correction_kind == "token" and (
+                self.use_mla or getattr(forward_batch, "pic_token_selection", None) is not None
+                or not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+            ))
             or self.use_mla and (
                 check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
                 or getattr(forward_batch, "can_run_tbo", False)

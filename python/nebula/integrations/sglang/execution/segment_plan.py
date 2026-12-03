@@ -40,8 +40,7 @@ def cache_only_compile_spans(req):
     spans = getattr(req, "_pic_home_fused_spans", {})
     if not spans:
         return []
-    # Token correction may shadow the PC prefix after allocation. Its empty
-    # private slices remain the receipt for work actually owned by this batch.
+    # Cache-only compilations use a separate public allocation under the radix prefix.
     allocated = {span for span, (private, _, _) in
                  (getattr(req, "pic_miss_segment_slots", None) or {}).items()
                  if span in spans and private.numel() == 0}
@@ -55,20 +54,25 @@ def cache_only_compile_spans(req):
     return [(span, roles[indices[span]]) for span in sorted(selected)]
 
 
-def segment_forward_rows(req, misses, cold_seams, *, scoring, dummy_ids):
+def scoring_suffix_start(req):
+    """Radix hits supply contextual KV to scoring without producing Q or writing KV."""
+    return next((end for _, end, key in req.pic_hit_segments if key == RADIX_PREFIX_SEG0_HASH), 0)
+
+
+def segment_forward_rows(req, misses, cold_seams, *, score_start, dummy_ids):
     """Describe physical rows without allocating a token or KV tensor."""
     hit_seams = getattr(req, "pic_hit_seam_positions", {})
     roles = getattr(req, "pic_segment_roles", None) or resolve_segment_roles(req)
     # Logical order keeps the last real token last for native logits.
     for index, (start, end) in enumerate(req.pic_segments):
-        if start == end:
+        if start == end or (score_start is not None and end <= score_start):
             continue
         span = (start, end)
         role = roles[index]
         local = seg_is_cacheable(req, index)
         if local and span in misses:
             yield span, role, local, "compile", range(start, end), segment_dummy_ids(dummy_ids, role, local=local)
-        if scoring:
+        if score_start is not None:
             yield span, role, local, "score", range(start, end), ()
         elif not local and span in misses:
             yield span, role, local, "link", range(start, end), ()

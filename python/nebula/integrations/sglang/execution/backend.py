@@ -225,8 +225,10 @@ def _restore_early_prefix(model_runner, batch, settings):
 
 def _is_restored_native_suffix(model_runner, batch, forward_batch, settings):
     """Native attention is equivalent only after every owned prefix row is restored."""
-    if (settings.correction_kind not in (None, "range")
+    selector = settings.correction_kind == "token"
+    if (settings.correction_kind not in (None, "range", "token")
             or not settings.position_correction or settings.recompute_positions
+            or getattr(forward_batch, "pic_token_selection", None) is not None
             or getattr(forward_batch, "return_logprob", False)
             or getattr(forward_batch, "pic_segment_forward", None) is not None):
         return False
@@ -251,7 +253,7 @@ def _is_restored_native_suffix(model_runner, batch, forward_batch, settings):
            and pool.qk_rope_head_dim == 64 and pool.store_dtype == pool.dtype in (torch.bfloat16, torch.float16)
            and not settings.dummy_tokens and settings.dummy_content is None
            and not any(req.host_hit_length for req in batch.reqs))
-    if (not (mha or mla) or not _is_native_mla_suffix(batch, forward_batch)):
+    if (not (mha or mla) or (selector and not mha) or not _is_native_mla_suffix(batch, forward_batch)):
         return False
     for req, prefix in zip(batch.reqs, forward_batch.extend_prefix_lens_cpu, strict=True):
         owned = req.pic_owned_hit_slots
@@ -259,6 +261,8 @@ def _is_restored_native_suffix(model_runner, batch, forward_batch, settings):
             return False  # First MLA scope requires restoration-certified PIC ownership.
         ready = getattr(req, "_pic_restored_prefix", None)
         if owned:
+            if selector:
+                return False  # Only borrowed radix prefixes are native for a content selector.
             if (ready is None or ready[0] is not owned or ready[1] < prefix
                     or any(start < 0 or end > prefix for start, end in owned)):
                 return False

@@ -90,8 +90,7 @@ def resolve_request_storage(req, algorithm, *, has_state, min_tokens, dummy_ids=
     hits = [
         HitStorage(
             start, end, req.pic_segment_entries[key].full_kv_slots,
-            (settings is not None and settings.correction_kind == "token" and settings.has_recompute_budget)
-            or (key != RADIX_PREFIX_SEG0_HASH and (rope or not uses_only_pic_cache(req))),
+            key != RADIX_PREFIX_SEG0_HASH and (scores_hits or rope or not uses_only_pic_cache(req)),
         )
         for start, end, key in getattr(req, "pic_hit_segments", None) or ()
     ]
@@ -130,10 +129,6 @@ def alloc_for_extend(batch):
             (hit.start, hit.end) for hit in storage.hits
             if getattr(hit.source, "_pic_load_ack", None) in pending
         } if pending else ()
-        if settings is not None and settings.correction_kind == "token" and settings.has_recompute_budget:
-            # The dense selection pass writes the prefix's private copy as well.
-            req.uni_radix_prefix_len = 0
-            req.kv.cache_protected_len = 0
         if rope or has_state:
             continue
         for hit in storage.hits:
@@ -160,7 +155,7 @@ def alloc_for_extend(batch):
 
 
 def pic_alloc_for_extend(batch, requirements):
-    """Allocate [miss private | miss public | hit private] without policy rules.
+    """Allocate request KV, publishable segment KV, and workspace from one allocator.
 
     Owned hit slots retain the full allocation independently of execution views.
     Borrowed slots remain owned by the cache and never enter inflight accounting.
@@ -181,10 +176,10 @@ def pic_alloc_for_extend(batch, requirements):
     total_hit = sum(h.end - h.start for r in requirements for h in r.hits if h.private)
     total_temporary = sum(m.temporary_tokens for r in requirements for m in r.misses)
     all_slots = alloc_token_slots(full_cache, total_private + total_public + total_hit + total_temporary)
-    private_pool = all_slots[:total_private]
-    public_pool = all_slots[total_private:total_private + total_public]
-    hit_pool = all_slots[total_private + total_public:total_private + total_public + total_hit]
-    temporary_pool = all_slots[total_private + total_public + total_hit:]
+    request_miss_slots = all_slots[:total_private]
+    pic_publish_slots = all_slots[total_private:total_private + total_public]
+    request_hit_slots = all_slots[total_private + total_public:total_private + total_public + total_hit]
+    workspace_slots = all_slots[total_private + total_public + total_hit:]
 
     mamba_pool = getattr(batch.req_to_token_pool, "mamba_allocator", None)
     private_cursor = public_cursor = hit_cursor = temporary_cursor = total_mamba = 0
@@ -201,7 +196,7 @@ def pic_alloc_for_extend(batch, requirements):
             n = end - start
             if hit.private:
                 # Persisted slot lists must not pin the allocator's backing tensor.
-                slots = hit_pool[hit_cursor:hit_cursor + n].clone()
+                slots = request_hit_slots[hit_cursor:hit_cursor + n].clone()
                 hit_cursor += n
                 req.pic_owned_hit_slots[(start, end)] = slots
                 req.pic_inflight_tokens += n
@@ -213,10 +208,10 @@ def pic_alloc_for_extend(batch, requirements):
         for miss in storage.misses:
             start, end = miss.start, miss.end
             n = end - start
-            private = (private_pool[private_cursor:private_cursor + n].clone()
-                       if miss.private else private_pool[:0])
+            private = (request_miss_slots[private_cursor:private_cursor + n].clone()
+                       if miss.private else request_miss_slots[:0])
             if miss.public:
-                public = public_pool[public_cursor:public_cursor + n].clone()
+                public = pic_publish_slots[public_cursor:public_cursor + n].clone()
                 public_cursor += n
             else:
                 public = None
@@ -229,7 +224,7 @@ def pic_alloc_for_extend(batch, requirements):
                 public._pic_xfer_indices_cpu = async_d2h(public)
             req.pic_miss_segment_slots[(start, end)] = (private, public, state)
             if miss.temporary_tokens:
-                req.pic_segment_workspace[(start, end)] = temporary_pool[temporary_cursor:temporary_cursor + miss.temporary_tokens].clone()
+                req.pic_segment_workspace[(start, end)] = workspace_slots[temporary_cursor:temporary_cursor + miss.temporary_tokens].clone()
                 temporary_cursor += miss.temporary_tokens
             req.pic_inflight_tokens += private.numel() + (n if public is not None else 0) + miss.temporary_tokens
             req.pic_inflight_mamba += int(state is not None)
@@ -247,10 +242,10 @@ def pic_alloc_for_extend(batch, requirements):
                 positions = storage.forward_positions.to(device=device, dtype=torch.int64)
                 chunks.append(batch.req_to_token_pool.req_to_token[req_idx, positions])
         out_cache_loc = (
-            torch.cat(chunks).to(dtype=private_pool.dtype) if chunks else private_pool[:0]
+            torch.cat(chunks).to(dtype=request_miss_slots.dtype) if chunks else request_miss_slots[:0]
         )
     else:
-        out_cache_loc = private_pool
+        out_cache_loc = request_miss_slots
 
     tree_cache.add_inflight(total_private + total_public + total_hit + total_temporary, total_mamba)
     return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu

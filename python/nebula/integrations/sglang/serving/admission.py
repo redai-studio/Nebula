@@ -7,7 +7,7 @@ from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.runtime_context import get_parallel, get_server_args
 
 from nebula.integrations.sglang.execution.segment_plan import (
-    cache_only_compile_spans, cold_recompute_tokens, scores_independent_hits, segment_forward_rows,
+    cache_only_compile_spans, cold_recompute_tokens, scores_independent_hits, scoring_suffix_start, segment_forward_rows,
 )
 from nebula.integrations.sglang.cache.allocation import resolve_request_storage
 from nebula.integrations.sglang.serving.segments import segment_dummy_ids
@@ -36,18 +36,18 @@ class NebulaPrefillAdder(PrefillAdder):
         cold_seams = cold_recompute_tokens(
             req, pic.algorithm, has_state=getattr(pool, "mamba_allocator", None) is not None
         )
-        scoring = scores_independent_hits(req, settings)
+        score_start = scoring_suffix_start(req) if scores_independent_hits(req, settings) else None
         extra_compile_rows = sum(
             end - start + len(segment_dummy_ids(dummy_ids, role, local=True))
             for (start, end), role in cache_only_compile_spans(req)
         )
-        if not dummy_ids and not scoring and not any(cold_seams.values()):
+        if not dummy_ids and score_start is None and not any(cold_seams.values()):
             return extra_compile_rows
         misses = set(req.pic_miss_segments)
         physical_rows = sum(
             len(positions) + len(dummy)
             for _, _, _, _, positions, dummy in segment_forward_rows(
-                req, misses, cold_seams, scoring=scoring, dummy_ids=dummy_ids
+                req, misses, cold_seams, score_start=score_start, dummy_ids=dummy_ids
             )
         )
         # Native admission already bills logical misses and recomputed hit seams.

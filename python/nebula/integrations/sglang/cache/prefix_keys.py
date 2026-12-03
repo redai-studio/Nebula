@@ -171,6 +171,9 @@ def scope_request_tokens(req, algorithm, *, dummy_ids=(), contextual_only=False)
     scopes = []
     if not contextual_only:
         recipe = repr((algorithm.name, algorithm.settings)).encode()
+        # Older selector checkpoints could publish independently compiled KV.
+        namespace = (b'Nebula-prefix-v2\0' if getattr(algorithm, "requires_global_scoring_prefix", False)
+                     else b'Nebula-prefix-v1\0')
         roles = resolve_segment_roles(req)
         for i, (start,end) in enumerate(req.pic_segments):
             if not req.pic_segment_cacheable[i]:
@@ -178,8 +181,31 @@ def scope_request_tokens(req, algorithm, *, dummy_ids=(), contextual_only=False)
             if not 0 <= start < end <= len(origin):
                 raise ValueError('local span is outside the request')
             dummy = segment_dummy_ids(dummy_ids, roles[i], local=True)
-            context = (b'Nebula-prefix-v1\0' + recipe + roles[i].encode()
+            context = (namespace + recipe + roles[i].encode()
                        + bytes([i == len(req.pic_segments)-1]) + array('q',dummy).tobytes())
             scopes.append((start,end,segment_hash(origin[start:end],context=context)))
     req.origin_input_ids = ScopedTokens(origin, scopes)
     req.full_untruncated_fill_ids = ScopedTokens(getattr(req,'full_untruncated_fill_ids',origin), scopes)
+
+
+def selector_radix_end(req, up_to, settings, dummy_ids):
+    """Stop before the first independently compiled document lacking selector correction."""
+    borrowed = getattr(req, "uni_radix_prefix_len", 0)
+    if up_to <= borrowed:
+        return up_to
+    scored = getattr(req, "pic_global_scoring_len", 0)
+    hits = {(start, end) for start, end, key in req.pic_hit_segments
+            if key != RADIX_PREFIX_SEG0_HASH}
+    for index, ((start, end), local) in enumerate(zip(req.pic_segments, req.pic_segment_cacheable, strict=True)):
+        if start >= up_to:
+            break
+        if not local or end <= borrowed or start == end:
+            continue
+        # At position zero, a cold segment without dummy tokens has its full causal context.
+        if start == 0 and (start, end) in req.pic_miss_segments and (
+            not dummy_ids or not segment_dummy_ids(dummy_ids, resolve_segment_roles(req)[index], local=True)
+        ):
+            continue
+        if (start, end) not in hits or (settings.has_recompute_budget and end > scored):
+            return max(start, borrowed)
+    return up_to

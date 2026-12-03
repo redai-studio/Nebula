@@ -314,6 +314,13 @@ def test_dispatch_rejects_incomplete_cold_holey_mixed_and_hybrid_cases():
         pc._pic_restored_prefix = None
         pc.pic_hit_segments = [(0, 5, RADIX_PREFIX_SEG0_HASH)]
         assert _is_restored_native_suffix(runner, NS(reqs=[pc]), fb, settings)
+        # A selector uses native GQA only for a borrowed radix prefix with a contiguous query.
+        token = NS(correction_kind="token", position_correction=True, recompute_positions=False)
+        assert _is_restored_native_suffix(runner, NS(reqs=[pc]), fb, token)
+        assert not _is_restored_native_suffix(runner, batch, fb, token)  # private PIC hit
+        fb.pic_token_selection = object()
+        assert not _is_restored_native_suffix(runner, NS(reqs=[pc]), fb, token)
+        fb.pic_token_selection = None
         batch.reqs.append(pc)
         fb.extend_prefix_lens_cpu.append(5); fb.extend_seq_lens_cpu.append(3)
         fb.seq_lens_cpu = torch.tensor([8, 8])

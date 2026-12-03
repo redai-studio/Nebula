@@ -179,14 +179,31 @@ class NebulaSchedulerMixin:
 
             cache = getattr(self.tree_cache, "pic", self.tree_cache)
             settings = cache.algorithm.settings
-            if (not self.enable_overlap
-                    or not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
-                    or settings.recompute_positions
-                    or settings.correction_kind not in (None, "range")
-                    or any(start < req.prefix_len for start, _ in req.pic_miss_segments)):
+            if not self.enable_overlap or not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
                 return
             allocator = self.token_to_kv_pool_allocator
             raw_pool = allocator.get_kvcache()
+            if settings.recompute_positions:
+                # Never expose an owned seam before forward. The borrowed radix
+                # prefix stays at its original positions throughout recomputation.
+                if (type(raw_pool) is MHATokenToKVPool and cache.algorithm.name == "epic"
+                        and raw_pool.layer_transfer_counter is None and not self.enable_staging
+                        and not req.pending_bootstrap and not req.host_hit_length
+                        and getattr(req, "uni_used_radix", False)):
+                    end = req.uni_radix_prefix_len
+                    if (req.start_send_idx < end <= min(req.prefix_len, req.kv.cache_protected_len)
+                            and end % allocator.page_size == 0
+                            and (0, end) in req.pic_borrowed_hit_slots
+                            and not req.pic_hit_seam_positions.get((0, end))
+                            and (parallel := get_parallel()).tp_size == parallel.pp_size == parallel.attn_cp_size == 1
+                            and not parallel.dcp_enabled and self.forward_stream.query()):
+                        # The sender reads only already-completed device writes;
+                        # normal final send resumes at the updated start_send_idx.
+                        self.send_kv_chunk(req, last_chunk=False, end_idx=end)
+                return
+            if (settings.correction_kind not in (None, "range")
+                    or any(start < req.prefix_len for start, _ in req.pic_miss_segments)):
+                return
             pool = getattr(raw_pool, "full_kv_pool", None)
             if settings.position_correction:
                 # Restore raw KV before early transfer; HiCache MHA waits for the batch consumer.

@@ -28,6 +28,78 @@ def test_local_global_identity_controls_real_radix_match_and_insert_dedup():
     assert matched_slots(cache, local) == list(range(100, 106))
 
 
+@pytest.mark.parametrize("algorithm_name", ["a3", "cacheblend"])
+@pytest.mark.parametrize(
+    "warm_docs,scored,native,prefix_len",
+    [
+        (0, False, False, 2),  # cold compile only
+        (1, True, False, 4),   # a corrected hit followed by a cold document
+        (2, True, False, 9),   # completed selector, followed by query and decode
+        (2, False, False, 2),  # copied hits without completion of the selector
+        (0, False, True, 9),   # native causal prefill and decode
+    ],
+    ids=["cold", "mixed", "corrected", "uncorrected", "native"],
+)
+def test_checkpoint_publishes_only_completed_request_prefix(
+    algorithm_name, warm_docs, scored, native, prefix_len
+):
+    from nebula.algorithms import get_algorithm
+    from nebula.integrations.sglang.cache.prefix_keys import scope_request_tokens
+    from sglang.srt.mem_cache.common import release_kv_cache
+    from sglang.test.test_utils import published_topology
+    from .test_fixed_partition import caches, req_for
+
+    with published_topology(device="cpu") as args:
+        args._mamba_cache_chunk_size = 1
+        algorithm = get_algorithm(algorithm_name)
+        uni, freed, _ = caches(kv=64, algorithm=algorithm)
+        uni.pic.mamba_allocator = None
+        req = req_for(list(range(11, 20)))
+        # The prompt ends at position 8; the last KV row was produced by decode.
+        req.origin_input_ids = req.origin_input_ids[:8]
+        req.pic_segments = [(0, 2), (2, 4), (4, 6), (6, 8)]
+        req.pic_segment_cacheable = [False, not native, not native, False]
+        req.pic_segment_roles = ["system", "chunk", "chunk", "query"]
+        scope_request_tokens(req, algorithm)
+        docs = [] if native else req.pic_segments[1:3]
+        req.pic_hit_segments = [(s, e, uni.pic.segment_key(req, (s, e))) for s, e in docs[:warm_docs]]
+        req.pic_miss_segments = [span for span in req.pic_segments if span not in docs[:warm_docs]]
+        req._pic_independent_compile_spans = set(docs[warm_docs:])
+        req.pic_global_scoring_len = len(req.origin_input_ids) if scored else 0
+        for start, end in docs[warm_docs:]:
+            private = uni.req_to_token_pool.req_to_token[0, start:end]
+            public = torch.arange(start + 200, end + 200)
+            req.pic_miss_segment_slots[start, end] = (private, public, None)
+            req.pic_inflight_tokens += private.numel() + public.numel()
+        uni.pic.add_inflight(req.pic_inflight_tokens, 0)
+
+        key = RadixKey(req.full_untruncated_fill_ids)
+        release_kv_cache(req, uni, checkpoint=True)
+        assert matched_slots(uni.radix, key) == list(range(100, 100 + prefix_len))
+        assert sorted(i for slots in freed for i in slots.tolist()) == list(range(100 + prefix_len, 109))
+        for span in docs[warm_docs:]:
+            assert uni.pic.segment_key(req, span) in uni.pic._entries
+
+
+@pytest.mark.parametrize("algorithm_name,legacy_match", [("a3", 2), ("cacheblend", 2), ("hypic", 6)])
+def test_old_selector_cache_identity_matches_only_global_tokens(algorithm_name, legacy_match):
+    from types import SimpleNamespace
+    from nebula.algorithms import get_algorithm
+    from nebula.integrations.sglang.cache.prefix_keys import scope_request_tokens
+    from nebula.integrations.sglang.serving.segments import segment_hash
+
+    algorithm = get_algorithm(algorithm_name)
+    ids = list(range(6))
+    req = SimpleNamespace(origin_input_ids=ids, pic_segments=[(0, 2), (2, 4), (4, 6)],
+                          pic_segment_roles=["system", "chunk", "query"],
+                          pic_segment_cacheable=[False, True, False])
+    scope_request_tokens(req, algorithm)
+    recipe = repr((algorithm.name, algorithm.settings)).encode()
+    old_chunk = segment_hash(ids[2:4], context=b"Nebula-prefix-v1\0" + recipe + b"chunk\0")
+    old_key = RadixKey(ScopedTokens(ids, [(2, 4, old_chunk)]))
+    assert old_key.match(RadixKey(req.origin_input_ids)) == legacy_match
+
+
 def test_different_local_scope_forks_at_its_start_and_keeps_global_prefix():
     a = RadixKey(ScopedTokens([1, 2, 3, 4, 5], [(2, 4, b'a'*16)]))
     b = RadixKey(ScopedTokens([1, 2, 3, 4, 5], [(2, 4, b'b'*16)]))

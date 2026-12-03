@@ -12,7 +12,7 @@ import torch
 from nebula.integrations.sglang.serving.segments import segment_dummy_ids
 
 from nebula.integrations.sglang.execution.segment_plan import (
-    cache_only_compile_spans, cold_recompute_tokens, cold_seam_length, independent_hit_segments, segment_forward_rows,
+    cache_only_compile_spans, cold_recompute_tokens, cold_seam_length, independent_hit_segments, scoring_suffix_start, segment_forward_rows,
 )
 
 
@@ -154,18 +154,19 @@ def build_segment_forward(batch, forward_batch, *, score_hits=False):
                 segment_dummy_ids(dummy_ids, role, local=True),
                 local=True, cache_only=True)
 
-        scoring = score_hits and bool(independent_hit_segments(req))
+        score_start = scoring_suffix_start(req) if score_hits and independent_hit_segments(req) else None
         for span, role, local, kind, real_positions, dummy in segment_forward_rows(
-            req, misses, cold_seams, scoring=scoring, dummy_ids=dummy_ids
+            req, misses, cold_seams, score_start=score_start, dummy_ids=dummy_ids
         ):
             add(span, role, kind, tuple(real_positions), dummy, local=local)
 
-        if scoring:
-            original_positions = range(logical_length)
+        if score_start is not None:
+            original_positions = range(score_start, logical_length)
         else:
             original_positions = {p for span in misses for p in range(*span)}
             original_positions.update(p for selected in seams.values() for p in selected)
-        expected = logical_length if scoring else forward_batch.extend_seq_lens_cpu[request_index]
+        expected = (logical_length - score_start if score_start is not None
+                    else forward_batch.extend_seq_lens_cpu[request_index])
         assert len(original_positions) == expected and covered.issuperset(original_positions), (
             'PIC real rows disagree with scheduler'
         )

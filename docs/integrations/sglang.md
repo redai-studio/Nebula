@@ -172,9 +172,7 @@ Radix owns request-level, real-position KV and usable recurrent checkpoints; PIC
 They share physical pools but must not adopt the same slots as independent owners.
 Pure scatter requests borrow pinned PIC slots; a request whose output is adopted by radix needs independently owned slots for PIC hits.
 Read-only radix prefixes remain borrowed.
-Token selectors write a dense shadow prefix, so they allocate private prefix slots and clear the borrowed-prefix length for native duplicate reclamation and abort.
-The original radix slots remain pinned, immutable prefix inputs.
-Exact radix prefixes stay frozen during token selection.
+A³ and CacheBlend publish a contiguous request prefix to radix after native causal computation or the configured PIC correction. Publication stops before the first cold document compiled without its original causal context, or an independent hit still awaiting correction. Cold document snapshots remain eligible for PICache. On a radix hit, scoring reads the pinned prefix KV and computes only the suffix.
 
 Selected-token layers use native attention and FFN boundaries, including the attention TP reduction before post-attention normalization.
 Storage allocation copies the public hits used by native MLA graph execution.

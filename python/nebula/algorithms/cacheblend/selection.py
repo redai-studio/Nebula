@@ -25,6 +25,8 @@ class CheckpointSelector(FullAttentionPIC):
     """Shared candidate and ranking rules for content-based selection."""
 
     __slots__ = ()
+    # Radix must publish only native causal KV or the completed selector result.
+    requires_global_scoring_prefix = True
 
     def cold_recompute_prefix_tokens(self, segment_length: int) -> int:
         return 0
