@@ -23,7 +23,7 @@
     "repository": "https://github.com/redai-studio/sglang.git",
     "upstream": "v0.5.22",
     "base_commit": "baa9befa381511cd4d56f83980951e5a45fffc6d",
-    "branch": "pic/nebula-independent-thread",
+    "branch": "pic/nebula-sglang-v0.5.22",
     "commit": "3b29d3e4e5d2fd294cd7ee3d33266846fa6622f3"
   },
   "dynamo": {

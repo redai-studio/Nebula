@@ -47,7 +47,7 @@ python3 tools/install.py
 source .venv/bin/activate-nebula
 ```
 
-The installer installs the [locked dependencies](requirements/runtime.txt) into a Python 3.12 environment, builds the [SGLang](https://github.com/redai-studio/sglang) and [Dynamo](https://github.com/redai-studio/dynamo/tree/pic/nebula-dynamo-v1.6.0) forks pinned in [versions.json](requirements/versions.json), and installs Nebula.
+The installer installs the [locked dependencies](requirements/runtime.txt) into a Python 3.12 environment, builds the [SGLang](https://github.com/redai-studio/sglang/tree/pic/nebula-sglang-v0.5.22) and [Dynamo](https://github.com/redai-studio/dynamo/tree/pic/nebula-dynamo-v1.6.0) forks pinned in [versions.json](requirements/versions.json), and installs Nebula.
 
 ### Usage
 
