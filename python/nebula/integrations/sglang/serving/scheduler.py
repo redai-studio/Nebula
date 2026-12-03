@@ -188,7 +188,9 @@ class NebulaSchedulerMixin:
                 if ((type(raw_pool) is MHATokenToKVPool and raw_pool.kv_cache_layout == "nhd"
                          and not raw_pool.is_quantized_kv_cache)
                         or (type(raw_pool) is MLATokenToKVPool
-                            and raw_pool.layer_transfer_counter is None and not req.host_hit_length
+                            and not req.host_hit_length
+                            and (raw_pool.layer_transfer_counter is None
+                                 or not settings.dummy_tokens and settings.dummy_content is None)
                             and getattr(self, "_war_barrier_enabled", False))):
                     req._pic_early_send = super().maybe_send_cached_prefix_chunk
                     runner = getattr(getattr(self, "tp_worker", None), "model_runner", None)

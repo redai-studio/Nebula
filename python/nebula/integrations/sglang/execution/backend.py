@@ -78,6 +78,29 @@ def _is_native_mla_suffix(batch, forward_batch):
     return True
 
 
+def _mla_prefix_device_ready(pool, batch):
+    if pool.layer_transfer_counter is None:
+        return True
+    from sglang.srt.runtime_context import get_parallel
+    from nebula.integrations.sglang.cache.uni_cache import UniCache
+
+    # Only the worker sees the current batch's consumer. Older asynchronous
+    # radix and PIC loads share the same controller and retain their ACKs.
+    cache = getattr(batch, "tree_cache", None)
+    if (type(cache) is not UniCache or get_parallel().tp_size != 1
+            or cache.radix.linker is not None or cache.radix.buffer_pipeline is not None):
+        return False
+    cc = cache.cache_controller
+    return (cc is not None and cc is cache.pic._hicache_controller
+            and cc.layer_done_counter is pool.layer_transfer_counter
+            and batch.hicache_consumer_index == -1 and cc.layer_done_counter.consumer_index == -1
+            and not cc.load_queue and not cc.ack_load_queue and not cache.radix.ongoing_load_back
+            and not cache.pic._early_loads
+            and all(getattr(req, "is_pic_combine", False)
+                    and not req.host_hit_length and not getattr(req, "_pic_loading_hit_spans", ())
+                    for req in batch.reqs))
+
+
 def _restore_early_prefix(model_runner, batch, settings):
     """Restore owned prefix KV under this worker's HiCache consumer, then send."""
     callbacks = [(req, req.__dict__.pop("_pic_early_send", None)) for req in batch.reqs]
@@ -93,7 +116,7 @@ def _restore_early_prefix(model_runner, batch, settings):
     pool = allocator.get_kvcache()
     pool = getattr(pool, "full_kv_pool", pool)
     mla = type(pool) is MLATokenToKVPool
-    mla_ready = (mla and pool.layer_transfer_counter is None
+    mla_ready = (mla and _mla_prefix_device_ready(pool, batch)
                  and pool.kv_lora_rank == 512 and pool.qk_rope_head_dim == 64
                  and pool.store_dtype == pool.dtype in (torch.bfloat16, torch.float16)
                  and not getattr(pool, "requires_physical_write_loc", False)
@@ -224,7 +247,7 @@ def _is_restored_native_suffix(model_runner, batch, forward_batch, settings):
     mha = (not prefill.use_mla and type(pool) is MHATokenToKVPool
            and pool.kv_cache_layout == "nhd" and not pool.is_quantized_kv_cache)
     mla = (prefill.use_mla and type(pool) is MLATokenToKVPool
-           and pool.layer_transfer_counter is None and pool.kv_lora_rank == 512
+           and _mla_prefix_device_ready(pool, batch) and pool.kv_lora_rank == 512
            and pool.qk_rope_head_dim == 64 and pool.store_dtype == pool.dtype in (torch.bfloat16, torch.float16)
            and not settings.dummy_tokens and settings.dummy_content is None
            and not any(req.host_hit_length for req in batch.reqs))

@@ -131,10 +131,13 @@ def test_existing_gqa_fixture_omits_only_this_allocation_ready_range(settings):
             assert meta.pic_max_seqlen_k == 19  # Copy filtering must not drop attention context.
 
 
-@pytest.mark.parametrize("settings", [HYPICSetting(position_correction=True, recompute_tokens=0),
-    EPICSetting(recompute_tokens=0, dummy_tokens=4),
-    EPICSetting(recompute_tokens=0, dummy_content="custom canonical context")])
-def test_mla_prefix_restores_latent_and_rotary_bytes_before_one_send(settings):
+@pytest.mark.parametrize(("settings", "with_hicache"), [
+    (HYPICSetting(position_correction=True, recompute_tokens=0), False),
+    (EPICSetting(recompute_tokens=0, dummy_tokens=4), False),
+    (EPICSetting(recompute_tokens=0, dummy_content="custom canonical context"), False),
+    (EPICSetting(recompute_tokens=0, dummy_tokens=0), True),
+])
+def test_mla_prefix_restores_latent_and_rotary_bytes_before_one_send(settings, with_hicache):
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
     from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
     from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
@@ -178,8 +181,30 @@ def test_mla_prefix_restores_latent_and_rotary_bytes_before_one_send(settings):
     batch = NS(reqs=[req])
     fb = NS(extend_prefix_lens_cpu=[7], extend_seq_lens_cpu=[2], seq_lens_cpu=torch.tensor([9]),
             return_logprob=False, pic_segment_forward=None)
-    with patch("sglang.srt.runtime_context.get_parallel", return_value=NS(pp_size=1, dcp_enabled=False)):
+    if with_hicache:
+        from nebula.integrations.sglang.cache.uni_cache import UniCache
+        cache = batch.tree_cache = object.__new__(UniCache)
+        counter = pool.layer_transfer_counter = NS(consumer_index=-1, wait_until=lambda layer: None)
+        cc = cache.cache_controller = NS(layer_done_counter=counter, load_queue=[], ack_load_queue=[])
+        cache.pic = NS(_hicache_controller=cc, _early_loads={})
+        cache.radix = NS(linker=None, buffer_pipeline=None, ongoing_load_back={})
+        batch.hicache_consumer_index = -1
+        req.is_pic_combine = True
+    with patch("sglang.srt.runtime_context.get_parallel", return_value=NS(pp_size=1, tp_size=1, dcp_enabled=False)):
         assert not _is_restored_native_suffix(runner, batch, fb, settings)
+        if with_hicache:
+            for obj, name, pending in (
+                (batch, "hicache_consumer_index", object()), (counter, "consumer_index", 0),
+                (cc, "load_queue", [object()]), (cc, "ack_load_queue", [object()]),
+                (cache.radix, "ongoing_load_back", {1: object()}),
+                (cache.pic, "_early_loads", {-1: object()}),
+                (req, "_pic_loading_hit_spans", {(3, 7)}),
+            ):
+                with patch.object(obj, name, pending, create=True):
+                    req._pic_early_send = send
+                    _restore_early_prefix(runner, batch, settings)
+                    assert not sends and not hasattr(req, "_pic_restored_prefix")
+            req._pic_early_send = send
         _restore_early_prefix(runner, batch, settings)
         assert _is_restored_native_suffix(runner, batch, fb, settings) is (
             not settings.dummy_tokens and settings.dummy_content is None)
