@@ -203,6 +203,7 @@ class PICache(BasePrefixCache):
 
         self._active_kv_reqs = {}
         self._entries: Dict[bytes, SegmentEntry] = {}
+        self._pic_hit_progress = None
         # host-LRU over SegmentEntry (spec §4.5): membership = host-resident AND
         # device-absent (host_value set, full_kv_slots None). Appended on demote
         # (oldest at front), popped on host-full. A B4 load-back rebind sets
@@ -240,6 +241,56 @@ class PICache(BasePrefixCache):
 
         if enable_metrics:
             self.init_metrics_collector()
+
+    def _pic_publish_ready(self, entry, ready_event=None) -> bool:
+        progress = self.__dict__.get("_pic_hit_progress")
+        if progress is None or self._entries.get(entry.seg_hash) is not entry:
+            return False
+        if any(en is entry and kind in ("load", "early_load")
+               for en, kind, _ in self._pic_pending.values()):
+            return False  # Enqueue-rebound device slots still have an H2D writer.
+        return progress.publish(entry, ready_event=ready_event)
+
+    def _pic_pin_snapshot(self):
+        progress = self.__dict__.get("_pic_hit_progress")
+        return None if progress is None else progress.pin_snapshot()
+
+    def _pic_entry_pinned(self, entry, pins=None) -> bool:
+        if pins is not None:
+            return entry.lock_ref > 0 or id(entry) in pins
+        progress = self.__dict__.get("_pic_hit_progress")
+        return entry.lock_ref > 0 or (
+            progress is not None and progress.pin_count(entry) > 0
+        )
+
+    def _pic_retire_ready(self, entry) -> bool:
+        progress = self.__dict__.get("_pic_hit_progress")
+        # retire rejects both active DMA leases and unapplied native accesses.
+        return progress is None or progress.retire(entry)
+
+    def _pic_drain_hit_touches(self) -> None:
+        progress = self.__dict__.get("_pic_hit_progress")
+        if progress is None or self.__dict__.get("_pic_draining_hit_touches", False):
+            return
+        self._pic_draining_hit_touches = True
+        try:
+            touches = progress.drain_touches()
+            for entry, sequence in touches:
+                if self._entries.get(entry.seg_hash) is not entry:
+                    continue
+                entry.last_access_time = max(entry.last_access_time, sequence)
+                self._pic_inc_hit_count(entry)
+            if touches:
+                progress.ack_touches(touches[-1][1])
+            for entry in progress.released_entries():
+                if self._entries.get(entry.seg_hash) is not entry:
+                    continue
+                if entry.transient and entry.lock_ref == 0:
+                    self._drop_entry(entry)
+                else:
+                    self._pic_publish_ready(entry)
+        finally:
+            self._pic_draining_hit_touches = False
 
     def _next_sentinel(self) -> int:
         s = self._pic_sentinel
@@ -378,6 +429,7 @@ class PICache(BasePrefixCache):
         return True
 
     def on_hicache_ack(self, ack_id: int) -> None:
+        self._pic_drain_hit_touches()
         # A synchronous demote leaves exactly one delivery on the shared queue.
         if ack_id in self.__dict__.get("_pic_synced_write_acks", ()):
             self._pic_synced_write_acks.remove(ack_id)
@@ -398,7 +450,7 @@ class PICache(BasePrefixCache):
             # from an incomplete host copy). B5's demote write-back is the sole
             # kind=="write" producer (B3 write-through deliberately does not
             # register), so this finalize only fires for a demote.
-            if entry.lock_ref > 0:
+            if self._pic_entry_pinned(entry) or not self._pic_retire_ready(entry):
                 # Re-locked while the demote write was in flight. Between demote
                 # (device still resident: full_kv_slots set) and this ack, a new
                 # request matched the segment as a DEVICE hit (match_prefix skips
@@ -410,6 +462,7 @@ class PICache(BasePrefixCache):
                 # _demote_or_drop will free device once lock_ref hits 0). So: leave
                 # device resident, do NOT free, do NOT join host-LRU. Sentinel is
                 # already popped above.
+                self._pic_publish_ready(entry)
                 return
             self._free_device_slots(pinned)
             entry.full_kv_slots = None
@@ -429,6 +482,11 @@ class PICache(BasePrefixCache):
         # The segment stays device-resident (write-through is a copy); do NOT free.
         # Popping it above is the whole effect: the entry drops out of evict()'s
         # in-flight exclusion and becomes freely evictable again.
+        if (self.__dict__.get("_pic_hit_progress") is not None
+                and entry.transient and entry.lock_ref == 0):
+            self._drop_entry(entry)
+            return
+        self._pic_publish_ready(entry)
 
     def _free_device_slots(self, pinned) -> None:
         # Free the device source slots (KV + mamba) pinned for a demote write-back
@@ -548,6 +606,7 @@ class PICache(BasePrefixCache):
 
     def prepare_lru_writes(self) -> None:
         """Back up K cold locally computed positions; backed/pending positions count."""
+        self._pic_drain_hit_touches()
         if (
             self._hicache_controller is None
             or self._hicache_controller.write_policy != "write_through_lru"
@@ -559,10 +618,11 @@ class PICache(BasePrefixCache):
             for entry, kind, _ in self._pic_pending.values()
             if kind != "wt_backup"
         }
+        pins = self._pic_pin_snapshot()
         candidates = [
             entry
             for entry in self._entries.values()
-            if entry.lock_ref == 0
+            if not self._pic_entry_pinned(entry, pins)
             and entry.full_kv_slots is not None
             and not entry.is_replica
             and id(entry) not in inflight
@@ -1014,6 +1074,9 @@ class PICache(BasePrefixCache):
         return self.mamba_allocator is not None
 
     def reset(self) -> None:
+        progress = self.__dict__.get("_pic_hit_progress")
+        if progress is not None:
+            progress.clear()  # Reject an active DMA before any pool/index clear.
         # `Scheduler.flush_cache` calls this immediately before clearing the
         # backing KV allocator and HybridReqToTokenPool/MambaPool wholesale.
         # Freeing thousands of segment entries one by one would repeatedly
@@ -1044,11 +1107,12 @@ class PICache(BasePrefixCache):
 
     def _device_entries(self, *, protected=False):
         # Request locks and in-flight DMA pins partition resident device capacity.
+        pins = self._pic_pin_snapshot()
         inflight = {id(entry) for entry, _, _ in self._pic_pending.values()}
         return (
             entry for entry in self._entries.values()
             if entry.full_kv_slots is not None
-            and (entry.lock_ref > 0 or id(entry) in inflight) == protected
+            and (self._pic_entry_pinned(entry, pins) or id(entry) in inflight) == protected
         )
 
     def evictable_size(self) -> int:
@@ -1175,6 +1239,7 @@ class PICache(BasePrefixCache):
         )
 
     def _match_segment(self, seg_hash: bytes, token_ids: torch.Tensor) -> Optional[SegmentEntry]:
+        self._pic_drain_hit_touches()
         entry = self._entries.get(seg_hash)
         if entry is None:
             return None
@@ -1248,9 +1313,11 @@ class PICache(BasePrefixCache):
         # Host backup is dormant unless hierarchical; reuse counts remain active.
         if retained:
             self._pic_inc_hit_count(entry)
+        self._pic_publish_ready(entry)
         return entry
 
     def inject_received_segment(self, seg_hash, token_ids, full_kv_slots, mamba_state_slot):
+        self._pic_drain_hit_touches()
         existing = self._entries.get(seg_hash)
         if existing is not None:
             existing.lock_ref += 1
@@ -1381,6 +1448,7 @@ class PICache(BasePrefixCache):
 
         Publication holds follow the execution-provided storage lifetime contract.
         """
+        self._pic_drain_hit_touches()
         # Native result processing has joined the forward stream before publication.
         self.release_segment_workspace(req)
         miss_segments: List = list(getattr(req, "pic_miss_segments", []) or [])
@@ -1559,6 +1627,7 @@ class PICache(BasePrefixCache):
         """Read-only: last_access_time of the entry this cache would evict next
         (the LRU-oldest unlocked entry), or None if nothing is evictable.
         Used by UniCache global-LRU to pick the globally-oldest side."""
+        self._pic_drain_hit_touches()
         ages = [
             e.last_access_time for e in self._device_entries()
             if not params.host_backed_only or self._device_eviction_is_host_backed(e)
@@ -1583,25 +1652,28 @@ class PICache(BasePrefixCache):
         Excludes a segment with an in-flight host_xfer (host->peer scatter WRITE):
         its host slots must not be reclaimed mid-DMA (inv-7). Same _pic_pending
         in-flight idiom as evict()."""
+        self._pic_drain_hit_touches()
         inflight = {id(en) for (en, _kind, _p) in self._pic_pending.values()}
         if params.device_backed_only or getattr(
             self, "_host_device_evict_first", False
         ):
+            pins = self._pic_pin_snapshot()
             backed_ages = [
                 e.last_access_time
                 for e in self._entries.values()
                 if id(e) not in inflight
-                and e.lock_ref == 0
+                and not self._pic_entry_pinned(e, pins)
                 and self._host_entry_is_device_backed(e)
             ]
             if backed_ages:
                 return min(backed_ages)
             if params.device_backed_only:
                 return None
+        pins = self._pic_pin_snapshot()
         ages = [
             e.last_access_time
             for e in self._host_lru
-            if self._host_only(e) and id(e) not in inflight and e.lock_ref == 0
+            if self._host_only(e) and id(e) not in inflight and not self._pic_entry_pinned(e, pins)
         ]
         return min(ages) if ages else None
 
@@ -1636,6 +1708,8 @@ class PICache(BasePrefixCache):
         The ordinary pass lazily discards stale members (rebound by B4 load-back,
         or already host-dropped). Both passes keep pending transfers and locks.
         """
+        self._pic_drain_hit_touches()
+        pins = self._pic_pin_snapshot()
         inflight = {id(en) for (en, _kind, _p) in self._pic_pending.values()}
         if device_backed_only:
             return min(
@@ -1644,7 +1718,7 @@ class PICache(BasePrefixCache):
                     for e in self._entries.values()
                     if self._host_entry_is_device_backed(e)
                     and id(e) not in inflight
-                    and e.lock_ref == 0
+                    and not self._pic_entry_pinned(e, pins)
                 ),
                 key=lambda e: e.last_access_time,
                 default=None,
@@ -1656,7 +1730,7 @@ class PICache(BasePrefixCache):
             e = self._host_lru.pop(0)
             if not self._host_only(e):
                 continue  # stale: rebound/dropped -> discard permanently
-            if id(e) in inflight or e.lock_ref > 0:
+            if id(e) in inflight or self._pic_entry_pinned(e, pins):
                 # pinned -> keep on the LRU. host_xfer: WRITE in flight (inv-7).
                 # lock_ref>0: a hit-hold (scatter-hit shortcut) or any in-use pin;
                 # host eviction must respect lock_ref exactly as device evict()
@@ -1699,6 +1773,10 @@ class PICache(BasePrefixCache):
         victim = self._host_lru_pop_victim(device_backed_only=device_backed_only)
         if victim is None:
             return None
+        if not self._pic_retire_ready(victim):
+            if self._host_only(victim):
+                self._host_lru_add(victim)
+            return None
         kv_tokens = (
             int(victim.host_value.numel()) if victim.host_value is not None else 0
         )
@@ -1712,6 +1790,8 @@ class PICache(BasePrefixCache):
                 self._emit_residency(victim.seg_token_hash, "remove", victim.is_replica)
             self.__dict__.get("_pic_combine_hit_hashes", set()).discard(victim.seg_hash)
             self._entries.pop(victim.seg_hash, None)
+        else:
+            self._pic_publish_ready(victim)
         return kv_tokens, mamba_slots
 
     def evict_host(self, params: EvictParams) -> EvictResult:
@@ -1810,8 +1890,14 @@ class PICache(BasePrefixCache):
         nothing to back up: a write_through segment whose insert-time backup lost
         the host-pool race, or a write_through_selective segment never reused).
         Returns (tokens, 1) freed this call."""
-        n_tokens = int(e.full_kv_slots.numel())
-        self.token_to_kv_pool_allocator.free(e.full_kv_slots)
+        active_only = e.transient and self.__dict__.get("_pic_hit_progress") is not None
+        if active_only and any(en is e for en, _, _ in self._pic_pending.values()):
+            return 0, 0
+        if not self._pic_retire_ready(e):
+            return 0, 0
+        n_tokens = int(e.full_kv_slots.numel()) if e.full_kv_slots is not None else 0
+        if e.full_kv_slots is not None:
+            self.token_to_kv_pool_allocator.free(e.full_kv_slots)
         # mamba_allocator is None for non-hybrid models (e.g. DeepSeek); such
         # entries also always have mamba_state_slot=None (nothing to free).
         freed_mamba = 0
@@ -1820,6 +1906,9 @@ class PICache(BasePrefixCache):
                 [e.mamba_state_slot], dtype=torch.int64, device=e.full_kv_slots.device
             ))
             freed_mamba = 1
+        if active_only and (e.host_value is not None or e.mamba_host_value is not None):
+            self._pic_host_free(e.host_value, e.mamba_host_value)
+            e.host_value = e.mamba_host_value = None
         if e.seg_token_hash is not None and not e.transient:
             self._emit_residency(e.seg_token_hash, "remove", e.is_replica)
         self.__dict__.get("_pic_combine_hit_hashes", set()).discard(e.seg_hash)
@@ -1835,6 +1924,8 @@ class PICache(BasePrefixCache):
         controller.write then SYNC-drain the ack (native writing_check(write_back=True)
         mirror) -> device freed this call, returns (tokens, 1). No host copy +
         write_through(_selective) -> drop (native _evict_regular)."""
+        if not self._pic_retire_ready(e):
+            return 0, 0
         if not self._should_back_to_host(e):
             # Dormant (OFF path, bit-identical to pre-tier) OR a replica: DROP —
             # free device, keep no host copy. A transfer-injected replica is never
@@ -1856,12 +1947,14 @@ class PICache(BasePrefixCache):
                 self._emit_residency(
                     e.seg_token_hash, "store", e.is_replica, tier="host"
                 )
+            self._pic_publish_ready(e)
             return n_tokens, 1
         if self._hicache_controller.write_policy == "write_back":
             # Allocation retries use the count returned here before the scheduler
             # can drain backup acks. Wait for these slots to become reusable.
             n_tokens = int(e.full_kv_slots.numel())
             if not self._demote_write_back(e):
+                self._pic_publish_ready(e)
                 return 0, 0  # host full: nothing backed up, device stays resident.
             self._pic_writing_check_sync()
             return n_tokens, 1
@@ -1888,6 +1981,7 @@ class PICache(BasePrefixCache):
                     self.__dict__.setdefault("_pic_synced_write_acks", set()).add(sentinel)
 
     def evict(self, params: EvictParams) -> EvictResult:
+        self._pic_drain_hit_touches()
         start_time = time.perf_counter()
         need_tokens = params.num_tokens
         need_mamba = params.mamba_num

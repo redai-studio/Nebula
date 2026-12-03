@@ -47,7 +47,7 @@ python3 tools/install.py
 source .venv/bin/activate-nebula
 ```
 
-安装入口在 Python 3.12 环境中安装[锁定的依赖](requirements/runtime.txt)，构建 [versions.json](requirements/versions.json) 指定的 [SGLang](https://github.com/redai-studio/sglang/tree/pic/nebula-sglang-v0.5.22) 和 [Dynamo](https://github.com/redai-studio/dynamo/tree/pic/nebula-dynamo-v1.6.0) fork，并安装 Nebula。
+安装入口在 Python 3.12 环境中安装[锁定的依赖](requirements/runtime.txt)，构建 [versions.json](requirements/versions.json) 指定的 [SGLang](https://github.com/redai-studio/sglang) 和 [Dynamo](https://github.com/redai-studio/dynamo/tree/pic/nebula-dynamo-v1.6.0) fork，并安装 Nebula。
 
 ### 使用
 

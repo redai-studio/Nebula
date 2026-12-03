@@ -76,6 +76,11 @@ class NebulaSchedulerMixin:
                 async_d2h(pool.req_index_to_mamba_index_mapping[idx]) if state else None,
             )
 
+    def _pic_init_hit_progress(self):
+        from nebula.integrations.sglang.transfer.hit_progress import configure_hit_progress
+
+        configure_hit_progress(self)
+
     def _pic_prefill_control_intake(self, batch):
         from sglang.srt.disaggregation.utils import DisaggregationMode
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -277,6 +282,10 @@ class NebulaSchedulerMixin:
                     logger.warning("pic hit-retire failed rid=%s: %s", req.rid, e)
 
     def _pic_drain(self):
+        progress = getattr(self, "_pic_hit_progress", None)
+        if progress is not None:
+            progress.drain_local()
+            getattr(self.tree_cache, "pic", self.tree_cache)._pic_drain_hit_touches()
         # PIC Scatter: every-tick hook.
         #  - try_push_pending: worker side — fire any scatter seg whose combine
         #    dst handle has now arrived (non-blocking).
@@ -880,6 +889,9 @@ class NebulaSchedulerMixin:
         return scatter_hashes
 
     def _pic_add_cache_residency(self, ret):
+        progress = getattr(self, "_pic_hit_progress", None)
+        if progress is not None:
+            ret["pic_hit_progress"] = progress.stats()
         # PIC scatter directory: report true residency (evicted segments drop
         # out) so the router's /pic_scatter/cached_segments rebuild is accurate.
         resident_fn = getattr(self.tree_cache, "resident_seg_token_hashes", None)

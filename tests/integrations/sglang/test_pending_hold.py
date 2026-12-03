@@ -123,7 +123,7 @@ def test_timeout_drop_releases_pending_hold(monkeypatch):
     assert sched._pic_push_pending == []
 
 
-def test_prealloc_reads_shared_dma_info_once(monkeypatch, home_rank):
+def test_prealloc_reuses_registered_dma_info(monkeypatch, home_rank):
     monkeypatch.delenv("PIC_SKIP_TRANSFER", raising=False)
     calls = {"meta": 0, "kv": 0, "state": 0, "dim": 0}
 
@@ -154,8 +154,13 @@ def test_prealloc_reads_shared_dma_info_once(monkeypatch, home_rank):
         ),
     )
     agent = types.SimpleNamespace(get_agent_metadata=counted("meta", b"metadata"))
+    kv_args = types.SimpleNamespace(
+        gpu_id=3, kv_data_ptrs=[11], kv_item_lens=[12], num_draft_entries=0,
+        state_types=[sx.StateType.MAMBA], state_data_ptrs=[[13]],
+        state_item_lens=[[14]], state_dim_per_tensor=[[15]],
+    )
     monkeypatch.setattr(
-        sx, "_get_manager", lambda _: types.SimpleNamespace(agent=agent, kv_args=types.SimpleNamespace(gpu_id=3))
+        sx, "_get_manager", lambda _: types.SimpleNamespace(agent=agent, kv_args=kv_args)
     )
     kv_slots = iter([sx.torch.tensor([31, 32]), sx.torch.tensor([33, 34])])
     monkeypatch.setattr(sx, "alloc_token_slots", lambda *_: next(kv_slots))
@@ -184,7 +189,7 @@ def test_prealloc_reads_shared_dma_info_once(monkeypatch, home_rank):
     )
     sx.prealloc_and_push_handles(scheduler, req)
 
-    assert calls == {"meta": 1, "kv": 1, "state": 1, "dim": 1}
+    assert calls == {"meta": 1, "kv": 0, "state": 0, "dim": 0}
     assert all(h["dst_gpu_id"] == 3 for h in dispatched[0][1] if not h.get("skip_transfer"))
     handles = dispatched[0][1]
     assert len(handles) == 3
@@ -275,9 +280,9 @@ def test_prealloc_reads_shared_dma_info_once(monkeypatch, home_rank):
 
     monkeypatch.setattr(sx, "alloc_token_slots", count_slots)
     monkeypatch.setattr(
-        sx, "_get_manager", lambda _: types.SimpleNamespace(agent=agent, kv_args=types.SimpleNamespace(gpu_id=0))
+        sx, "_get_manager", lambda _: types.SimpleNamespace(agent=agent, kv_args=kv_args)
     )
-    monkeypatch.setattr(kv_pool, "get_contiguous_buf_infos", fail_metadata)
+    kv_args.kv_data_ptrs = [object()]
     scheduler.tree_cache._entries = {}
     pending_before = set(getattr(scheduler, "_pic_scatter_pending", {}))
     descriptor_fail_req = types.SimpleNamespace(
@@ -323,7 +328,8 @@ def test_prealloc_failure_releases_source_waiting_for_handle(monkeypatch):
     )
     monkeypatch.setattr(sx, "_get_manager", lambda _: types.SimpleNamespace(
         agent=types.SimpleNamespace(get_agent_metadata=lambda: b"metadata"),
-        kv_args=types.SimpleNamespace(gpu_id=0)))
+        kv_args=types.SimpleNamespace(gpu_id=0, kv_data_ptrs=[1], kv_item_lens=[1],
+            num_draft_entries=0, state_types=[])))
     monkeypatch.setattr(sx, "get_parallel", lambda: types.SimpleNamespace(attn_tp_rank=0))
 
     def oom(*args):
@@ -375,7 +381,9 @@ def test_prealloc_existing_remote_entry_respects_skip_transfer(
     monkeypatch.setattr(
         sx, "_get_manager", lambda _: types.SimpleNamespace(
             agent=types.SimpleNamespace(get_agent_metadata=lambda: b"metadata"),
-            kv_args=types.SimpleNamespace(gpu_id=0),
+            kv_args=types.SimpleNamespace(gpu_id=0, kv_data_ptrs=[11], kv_item_lens=[12],
+                num_draft_entries=0, state_types=[sx.StateType.MAMBA],
+                state_data_ptrs=[[13]], state_item_lens=[[14]], state_dim_per_tensor=[[15]]),
         )
     )
     kv_slots = iter([sx.torch.tensor([31, 32]), sx.torch.tensor([33, 34])])
@@ -536,7 +544,8 @@ def test_inline_hit_keeps_remote_leg_and_allocation_failure_notifies_source(monk
     monkeypatch.setattr(sx, "get_parallel", lambda: types.SimpleNamespace(attn_tp_rank=0))
     monkeypatch.setattr(sx, "_get_manager", lambda _: types.SimpleNamespace(
         agent=types.SimpleNamespace(get_agent_metadata=lambda: b"metadata"),
-        kv_args=types.SimpleNamespace(gpu_id=0)))
+        kv_args=types.SimpleNamespace(gpu_id=0, kv_data_ptrs=[11], kv_item_lens=[12],
+            num_draft_entries=0, state_types=[])))
     dispatched = []
     monkeypatch.setattr(sx, "_dispatch_envelope", lambda _, worker, handles: dispatched.append((worker, handles)))
 

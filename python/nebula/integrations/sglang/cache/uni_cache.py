@@ -125,11 +125,17 @@ class UniCache(BasePrefixCache):
             raise AttributeError(name)
         return getattr(self.pic, name)
 
+    def _pic_drain_hit_touches(self):
+        drain = getattr(self.pic, "_pic_drain_hit_touches", None)
+        if drain is not None:
+            drain()
+
     # --- hicache tick hooks: enable_hierarchical_cache-gated, radix-only ---
     # __getattr__ defaults to self.pic, so each must be forwarded to self.radix
     # by hand or the scheduler's per-tick calls (scheduler.py:3137/3348/3429) +
     # drain-idle reads (:3998-4002) would resolve to PICache -> AttributeError.
     def check_hicache_events(self):
+        self._pic_drain_hit_touches()
         # Pump deferred PIC host-backup writes ONCE per step (batched start_writing)
         # BEFORE radix.writing_check drains their acks, so PIC writes leave the
         # per-request finish path. No-op when the tier is off (controller None).
@@ -286,8 +292,9 @@ class UniCache(BasePrefixCache):
         if self.pic._early_loads:
             # Administrative flush clears both source and destination pools.
             self.pic._hicache_controller.l2_transfer_engine.host_to_device_stream.synchronize()
-        self.radix.reset()
+        # PIC rejects active DMA leases before either index is cleared.
         self.pic.reset()
+        self.radix.reset()
 
     def pin_combine_prefix(self, req):
         """Pin confirmed device FULL KV before this combine waits on PIC arrivals."""
@@ -358,6 +365,7 @@ class UniCache(BasePrefixCache):
         self.radix.unlock(lock)
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        self._pic_drain_hit_touches()
         req = params.req
         if req is None or getattr(req, "pic_segments", None) is None:
             return self.pic.match_prefix(params)
@@ -759,6 +767,7 @@ class UniCache(BasePrefixCache):
         ))
 
     def _checkpoint_radix(self, req, *, up_to, **kwargs):
+        self._pic_drain_hit_touches()
         if not self._fixed_partition:
             self.radix.checkpoint(req, up_to=up_to, **kwargs)
             return True
@@ -837,6 +846,7 @@ class UniCache(BasePrefixCache):
         return [pc, pic]
 
     def evict(self, params: EvictParams) -> EvictResult:
+        self._pic_drain_hit_touches()
         # DEVICE tier: arbitrate with the device evict/peek primitives.
         if getattr(self, "_backed_evict_first", False) and not params.host_backed_only:
             # Exhaust backups across BOTH indices before the ordinary policy.
@@ -859,6 +869,7 @@ class UniCache(BasePrefixCache):
         )
 
     def evict_host(self, params: EvictParams) -> EvictResult:
+        self._pic_drain_hit_touches()
         # HOST tier: same policy arbitration (spec §3.8), driven by the host
         # evict/peek primitives (P0.2). One implementation, two tiers — the only
         # difference is the (evict_fn, peek_fn) selectors. Ages returned by

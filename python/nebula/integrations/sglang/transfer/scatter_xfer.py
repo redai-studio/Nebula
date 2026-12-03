@@ -36,6 +36,26 @@ def _get_manager(scheduler):
     return mgr
 
 
+def _dst_buf_info(kv_args):
+    """Use the registered target buffers, excluding draft KV and other state."""
+    kv_end = len(kv_args.kv_data_ptrs) - kv_args.num_draft_entries
+    state_index = next(
+        (i for i, kind in enumerate(kv_args.state_types) if kind == StateType.MAMBA),
+        None,
+    )
+    st_ptrs = kv_args.state_data_ptrs[state_index] if state_index is not None else []
+    st_item = kv_args.state_item_lens[state_index] if state_index is not None else []
+    st_dim = kv_args.state_dim_per_tensor[state_index] if state_index is not None else None
+    return {
+        "dst_gpu_id": int(kv_args.gpu_id),
+        "dst_kv_ptrs": [int(x) for x in kv_args.kv_data_ptrs[:kv_end]],
+        "dst_kv_item_len": [int(x) for x in kv_args.kv_item_lens[:kv_end]],
+        "dst_state_data_ptrs": [int(x) for x in st_ptrs],
+        "dst_state_item_lens": [int(x) for x in st_item],
+        "dst_state_dim_per_tensor": [int(x) for x in st_dim] if st_dim is not None else None,
+    }
+
+
 def _alloc_dst(
     scheduler,
     room,
@@ -277,29 +297,7 @@ def prealloc_and_push_handles(scheduler, req):
                     _get_manager(scheduler).agent.get_agent_metadata()
                 ).decode()
             if dst_buf_info is None:
-                kv_pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
-                kv_ptrs, _kvlen, kv_item = kv_pool.get_contiguous_buf_infos()
-                if hasattr(kv_pool, "get_state_buf_infos"):
-                    st_ptrs, _stlen, st_item = kv_pool.get_state_buf_infos()
-                else:
-                    st_ptrs, _stlen, st_item = [], [], []
-                st_dim = (
-                    kv_pool.get_state_dim_per_tensor()
-                    if hasattr(kv_pool, "get_state_dim_per_tensor")
-                    else None
-                )
-                # M-2: buf-info arrays may be numpy → np.int64 elements break
-                # json.dumps; normalize the pool-static values once per request.
-                dst_buf_info = {
-                    "dst_gpu_id": int(_get_manager(scheduler).kv_args.gpu_id),
-                    "dst_kv_ptrs": [int(x) for x in kv_ptrs],
-                    "dst_kv_item_len": [int(x) for x in kv_item],
-                    "dst_state_data_ptrs": [int(x) for x in st_ptrs],
-                    "dst_state_item_lens": [int(x) for x in st_item],
-                    "dst_state_dim_per_tensor": (
-                        [int(x) for x in st_dim] if st_dim is not None else None
-                    ),
-                }
+                dst_buf_info = _dst_buf_info(_get_manager(scheduler).kv_args)
             handle = _alloc_dst(
                 scheduler,
                 room,

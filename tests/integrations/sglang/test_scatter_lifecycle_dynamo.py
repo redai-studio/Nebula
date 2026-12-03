@@ -1718,7 +1718,8 @@ def test_transactional_prealloc_dispatches_no_partial_handles(monkeypatch, remot
 
     monkeypatch.setattr(sx, "_get_manager", lambda _scheduler: types.SimpleNamespace(
         agent=types.SimpleNamespace(get_agent_metadata=lambda: b"meta"),
-        kv_args=types.SimpleNamespace(gpu_id=0),
+        kv_args=types.SimpleNamespace(gpu_id=0, kv_data_ptrs=[], kv_item_lens=[],
+            num_draft_entries=0, state_types=[]),
     ))
     monkeypatch.setattr(sx, "_alloc_dst", alloc)
     monkeypatch.setattr(sx, "_drop_pending_segment", drop, raising=False)
@@ -1812,7 +1813,8 @@ def test_remote_prealloc_tags_handles_from_native_parallel_context(monkeypatch, 
     )
     monkeypatch.setattr(sx, "_get_manager", lambda _: types.SimpleNamespace(
         agent=types.SimpleNamespace(get_agent_metadata=lambda: b"metadata"),
-        kv_args=types.SimpleNamespace(gpu_id=home_tp_rank),
+        kv_args=types.SimpleNamespace(gpu_id=home_tp_rank, kv_data_ptrs=[0x1000],
+            kv_item_lens=[8], num_draft_entries=0, state_types=[]),
     ))
     monkeypatch.setattr(
         sx, "_alloc_dst", lambda _scheduler, room, seg_index, *_args: dict(

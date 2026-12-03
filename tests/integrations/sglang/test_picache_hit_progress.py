@@ -1,0 +1,314 @@
+"""Cache ownership remains authoritative while ready hits hold native DMA leases."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from nebula.integrations.sglang.cache.picache import (
+    PICache, SegmentEntry, release_segment_lock,
+)
+from .test_picache_write_back_evict import _make_picache
+
+
+class _Progress:
+    """Test double for native hit leases and access notifications.
+
+    Stores owned entry identities, pins and ordered native clock values; cache
+    tests exercise real allocator reclamation and the existing policy functions.
+    """
+
+    def __init__(self):
+        self.entries = {}
+        self.pins = {}
+        self.touches = []
+        self.dirty = {}
+        self.released = []
+        self.gate_busy = False
+        self.snapshot_calls = 0
+
+    def publish(self, entry, ready_event=None):
+        self.entries[entry.seg_hash] = entry
+        return True
+
+    def pin_count(self, entry):
+        return self.pins.get(id(entry), 0)
+
+    def pin_snapshot(self):
+        self.snapshot_calls += 1
+        return frozenset(identity for identity, count in self.pins.items() if count)
+
+    def retire(self, entry):
+        if self.pin_count(entry) or id(entry) in self.dirty or self.gate_busy:
+            return False
+        if self.entries.get(entry.seg_hash) is entry:
+            del self.entries[entry.seg_hash]
+        return True
+
+    def drain_touches(self):
+        touches, self.touches = self.touches, []
+        return touches
+
+    def ack_touches(self, last_seq):
+        self.dirty = {key: seq for key, seq in self.dirty.items() if seq > last_seq}
+
+    def released_entries(self):
+        released, self.released = self.released, []
+        return released
+
+    def clear(self):
+        if any(self.pins.values()):
+            raise RuntimeError("active DMA lease")
+        self.entries.clear()
+        self.dirty.clear()
+
+    def acquire(self, key, sequence):
+        entry = self.entries[key]
+        self.pins[id(entry)] = self.pin_count(entry) + 1
+        self.touches.append((entry, sequence))
+        self.dirty[id(entry)] = sequence
+        return entry
+
+    def release(self, entry):
+        assert self.pin_count(entry) > 0
+        self.pins[id(entry)] -= 1
+        self.released.append(entry)
+
+
+def _cache():
+    cache = _make_picache()
+    cache._hicache_controller = None
+    cache._pic_hit_progress = _Progress()
+    cache._inflight_mamba_slots = cache._inflight_full_tokens = 0
+    return cache
+
+
+def _entry(cache, key, age=1, *, host=False, transient=False):
+    entry = SegmentEntry(
+        seg_hash=key,
+        full_kv_slots=None if host else torch.tensor([10, 11]),
+        token_ids=torch.tensor([1, 2]),
+        last_access_time=age,
+        hit_count=1,
+        host_value=torch.tensor([100, 101]) if host else None,
+        transient=transient,
+    )
+    cache._entries[key] = entry
+    if host:
+        cache._host_lru_add(entry)
+    cache._pic_publish_ready(entry)
+    return entry
+
+
+def test_ready_device_pin_prevents_reclamation_and_counts_protection():
+    cache = _cache()
+    source = _entry(cache, b"source", age=1)
+    _entry(cache, b"other", age=2)
+    lease = cache._pic_hit_progress.acquire(b"source", 3)
+    result = cache.evict(EvictParams(num_tokens=2))
+    assert result.num_tokens_evicted == 2
+    assert list(cache._entries) == [b"source"]
+    assert cache.protected_size() == 2
+    assert cache.evictable_size() == 0
+    cache._pic_hit_progress.release(lease)
+    assert cache.evict(EvictParams(num_tokens=2)).num_tokens_evicted == 2
+    assert source.seg_hash not in cache._entries
+
+
+@pytest.mark.parametrize('method,first,second', [
+    ('evictable_size', 3, 2), ('protected_size', 2, 3),
+    ('mamba_evictable_size', 0, 1), ('mamba_protected_size', 1, 0),
+])
+def test_size_scan_reads_one_fresh_snapshot_without_per_entry_queries(monkeypatch, method, first, second):
+    cache = _cache()
+    source = _entry(cache, b'source')
+    source.mamba_state_slot = 1
+    other = _entry(cache, b'other')
+    other.full_kv_slots = torch.tensor([20, 21, 22])
+    progress = cache._pic_hit_progress
+    progress.pins[id(source)] = 1
+
+    def unexpected_query(entry):
+        raise AssertionError('entry scan must use the bulk pin snapshot')
+
+    monkeypatch.setattr(progress, 'pin_count', unexpected_query)
+    assert getattr(cache, method)() == first
+    assert progress.snapshot_calls == 1
+    progress.pins = {id(other): 1}
+    assert getattr(cache, method)() == second
+    assert progress.snapshot_calls == 2
+
+
+@pytest.mark.parametrize("newer_python_touch", [False, True])
+def test_native_touch_preserves_sequence_and_runs_access_side_effects(newer_python_touch):
+    cache = _cache()
+    source = _entry(cache, b"source", age=1)
+    other = _entry(cache, b"other", age=10)
+    lease = cache._pic_hit_progress.acquire(b"source", 11)
+    cache._pic_hit_progress.release(lease)
+    if newer_python_touch:
+        source.last_access_time = 20
+    result = cache.evict(EvictParams(num_tokens=2))
+    assert result.num_tokens_evicted == 2
+    assert source.seg_hash in cache._entries
+    assert other.seg_hash not in cache._entries
+    assert source.hit_count == 2
+    assert source.last_access_time == (20 if newer_python_touch else 11)
+
+
+def test_host_pin_prevents_host_eviction_until_dma_finishes():
+    cache = _cache()
+    host = _entry(cache, b"host", host=True)
+    cache._hicache_controller = SimpleNamespace(
+        write_policy="write_back",
+        evict_host=lambda slots, backup_only: None)
+    lease = cache._pic_hit_progress.acquire(b"host", 2)
+    assert cache.evict_host(EvictParams(num_tokens=2)).num_tokens_evicted == 0
+    assert host.host_value.tolist() == [100, 101]
+    cache._pic_hit_progress.release(lease)
+    assert cache.evict_host(EvictParams(num_tokens=2)).num_tokens_evicted == 2
+    assert not cache._entries
+
+
+def test_transient_last_python_unlock_waits_for_native_dma_then_drops():
+    cache = _cache()
+    source = _entry(cache, b"active", transient=True)
+    source.lock_ref = 1
+    lease = cache._pic_hit_progress.acquire(b"active", 2)
+    release_segment_lock(cache, source)
+    assert source.seg_hash in cache._entries
+    assert not cache.token_to_kv_pool_allocator.freed
+    cache._pic_hit_progress.release(lease)
+    cache._pic_drain_hit_touches()
+    assert not cache._entries
+    assert len(cache.token_to_kv_pool_allocator.freed) == 1
+
+
+def test_host_only_transient_is_reclaimed_after_native_dma_finishes():
+    cache = _cache()
+    source = _entry(cache, b"active-host", host=True, transient=True)
+    source.lock_ref = 1
+    freed_host = []
+    cache._hicache_controller = SimpleNamespace(
+        write_policy="write_back",
+        evict_host=lambda slots, backup_only: freed_host.append(slots.tolist()))
+    lease = cache._pic_hit_progress.acquire(b"active-host", 2)
+    release_segment_lock(cache, source)
+    assert source.seg_hash in cache._entries
+    cache._pic_hit_progress.release(lease)
+    cache._pic_drain_hit_touches()
+    assert not cache._entries
+    assert not cache.token_to_kv_pool_allocator.freed
+    assert freed_host == [[100, 101]]
+
+
+def test_loading_device_is_published_only_after_load_ack():
+    cache = _cache()
+    source = SegmentEntry(b"loading", torch.tensor([10, 11]), torch.tensor([1, 2]))
+    cache._entries[source.seg_hash] = source
+    cache._pic_pending[-1000] = (source, "load", None)
+    cache._pic_publish_ready(source)
+    assert not cache._pic_hit_progress.entries
+    cache.on_hicache_ack(-1000)
+    assert cache._pic_hit_progress.acquire(b"loading", 2) is source
+
+
+def test_early_reload_keeps_published_host_source_until_ack(monkeypatch):
+    cache = _cache()
+    entry = _entry(cache, b"host-reload", host=True)
+    progress = cache._pic_hit_progress
+    published = []
+    monkeypatch.setattr(progress, "publish", lambda e, **_: published.append(e.full_kv_slots))
+    entry.full_kv_slots = torch.tensor([10, 11])
+    entry.lock_ref = 1
+    cache._pic_pending[-1000] = (entry, "early_load", None)
+    assert not cache._pic_publish_ready(entry)
+    lease = progress.acquire(entry.seg_hash, 2)
+    assert not published
+    progress.release(lease)
+    cache.on_hicache_ack(-1000)
+    assert len(published) == 1 and published[0] is entry.full_kv_slots
+
+
+def test_demote_ack_preserves_device_source_borrowed_by_native_dma():
+    cache = _cache()
+    source = _entry(cache, b"source")
+    source.host_value = torch.tensor([100, 101])
+    cache._hicache_controller = SimpleNamespace(write_policy="write_back")
+    cache._pic_pending[-1000] = (source, "write", (source.full_kv_slots, None))
+    lease = cache._pic_hit_progress.acquire(b"source", 2)
+    cache.on_hicache_ack(-1000)
+    assert source.full_kv_slots.tolist() == [10, 11]
+    assert not cache.token_to_kv_pool_allocator.freed
+    cache._pic_hit_progress.release(lease)
+    assert cache.evict(EvictParams(num_tokens=2)).num_tokens_evicted == 2
+    assert source.full_kv_slots is None
+    assert source.host_value.tolist() == [100, 101]
+    assert len(cache.token_to_kv_pool_allocator.freed) == 1
+
+
+def test_transient_waits_for_backup_ack_after_native_dma_finishes():
+    cache = _cache()
+    source = _entry(cache, b"active", transient=True)
+    source.lock_ref = 1
+    lease = cache._pic_hit_progress.acquire(b"active", 2)
+    cache._pic_hit_progress.release(lease)
+    cache._pic_pending[-1000] = (source, "wt_backup", None)
+    source.host_value = torch.tensor([100, 101])
+    freed_host = []
+    cache._hicache_controller = SimpleNamespace(
+        write_policy="write_back",
+        evict_host=lambda slots, backup_only: freed_host.append(slots.tolist()))
+    cache._pic_drain_hit_touches()
+    release_segment_lock(cache, source)
+    assert source.seg_hash in cache._entries
+    assert not cache.token_to_kv_pool_allocator.freed
+    cache.on_hicache_ack(-1000)
+    assert not cache._entries
+    assert len(cache.token_to_kv_pool_allocator.freed) == 1
+    assert freed_host == [[100, 101]]
+
+
+def test_reset_rejects_active_native_dma_before_clearing_cache():
+    cache = _cache()
+    source = _entry(cache, b"source")
+    cache._pic_hit_progress.acquire(b"source", 2)
+    with pytest.raises(RuntimeError, match="active DMA"):
+        cache.reset()
+    assert cache._entries[source.seg_hash] is source
+
+
+def test_late_pin_after_candidate_selection_blocks_actual_free():
+    cache = _cache()
+    source = _entry(cache, b"source", age=1)
+    lease = []
+
+    class Policy:
+        @staticmethod
+        def get_priority(entry):
+            if entry is source and not lease:
+                lease.append(cache._pic_hit_progress.acquire(b"source", 3))
+            return entry.last_access_time
+
+    cache.eviction_strategy = Policy()
+    assert cache.evict(EvictParams(num_tokens=2)).num_tokens_evicted == 0
+    assert source.seg_hash in cache._entries
+    assert not cache.token_to_kv_pool_allocator.freed
+
+
+def test_unapplied_touch_after_candidate_selection_blocks_stale_eviction():
+    cache = _cache()
+    source = _entry(cache, b"source", age=1)
+
+    class Policy:
+        @staticmethod
+        def get_priority(entry):
+            lease = cache._pic_hit_progress.acquire(b"source", 3)
+            cache._pic_hit_progress.release(lease)
+            return entry.last_access_time
+
+    cache.eviction_strategy = Policy()
+    assert cache.evict(EvictParams(num_tokens=2)).num_tokens_evicted == 0
+    assert source.seg_hash in cache._entries
+    assert not cache.token_to_kv_pool_allocator.freed

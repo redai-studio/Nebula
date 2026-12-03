@@ -492,9 +492,12 @@ class PicWorkerMixin:
         """
         hashes: set[int] = set()
         tiers: dict[int, str] = {}
+        hit_progress = []
         try:
             states = await self.engine.tokenizer_manager.get_internal_state()
             for state in states:
+                if "pic_hit_progress" in state:
+                    hit_progress.append(state["pic_hit_progress"])
                 residency = state.get("pic_cache_residency", {})
                 hashes.update(int(h) for h in residency.get("text_hashes", []))
                 # device wins any cross-DP-rank collision (mirrors _entry_tier /
@@ -507,7 +510,7 @@ class PicWorkerMixin:
         except Exception as e:
             logger.warning("pic_resident_segments failed: %s", e)
         # json.dumps coerces int keys to strings, matching the Rust hash.to_string() lookup.
-        yield {"hashes": sorted(hashes), "tiers": tiers}
+        yield {"hashes": sorted(hashes), "tiers": tiers, "hit_progress": hit_progress}
 
     def _register_pic_scatter_routes(self, runtime: DistributedRuntime) -> None:
         """PIC C2/C3: wire the scheduler out-callback (envelope -> peer RPC,

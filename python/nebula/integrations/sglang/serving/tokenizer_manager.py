@@ -75,7 +75,14 @@ class PicIPCHandoff:
         self.admitted = False
 
     async def send(self, manager, tokenized_obj):
-        send_future = asyncio.ensure_future(manager._send_one_request(tokenized_obj))
+        async def handoff():
+            ingress = getattr(manager, "_pic_hit_ingress", None)
+            if self.dispatch_only and ingress is not None:
+                if await ingress.try_submit(tokenized_obj):
+                    return
+            await manager._send_one_request(tokenized_obj)
+
+        send_future = asyncio.ensure_future(handoff())
         while not send_future.done():
             try:
                 await asyncio.shield(send_future)
@@ -126,5 +133,7 @@ class PicTokenizerControlMixin:
         # The peer ACK follows local IPC acceptance, not a scheduler response.
         from sglang.srt.managers.io_struct import PicScatterHandleOutput
         self.auto_create_handle_loop()
-        await self._async_dispatch_to_scheduler(obj)
+        ingress = getattr(self, "_pic_hit_ingress", None)
+        if ingress is None or not await ingress.send_handle(obj):
+            await self._async_dispatch_to_scheduler(obj)
         return PicScatterHandleOutput(ok=True)

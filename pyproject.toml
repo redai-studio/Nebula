@@ -20,6 +20,9 @@ nebula = "nebula.integrations.dynamo.configuration:router_modes"
 where = ["python"]
 include = ["nebula*"]
 
+[tool.setuptools.package-data]
+"nebula.integrations.sglang.transfer" = ["native/*.cpp", "native/*.h", "native/vendor/*.h"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests/unit", "tests/integrations/sglang", "tests/integrations/dynamo"]
 addopts = "--import-mode=importlib"
