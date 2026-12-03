@@ -344,7 +344,7 @@ def test_gqa_paged_read_preserves_independent_query_groups(positions, device):
     assert backend.flash_attn_with_kvcache.call_count == 1
     if device == "cuda":
         from sgl_kernel.flash_attn import flash_attn_varlen_func
-        selected = slots[meta.pic_k_gather_index]
+        selected = slots if meta.pic_k_gather_index is None else slots[meta.pic_k_gather_index]
         dense = flash_attn_varlen_func(q=q, k=kbuf[selected], v=vbuf[selected],
             cu_seqlens_q=meta.pic_cu_seqlens_q, cu_seqlens_k=meta.pic_cu_seqlens_k,
             max_seqlen_q=meta.pic_max_seqlen_q, max_seqlen_k=meta.pic_max_seqlen_k,
@@ -785,6 +785,51 @@ def test_selected_prefix_partition_reconstructs_each_query_visibility():
             assert combined.tolist() == contexts[key][:pos + 1].tolist()
 
 
+@pytest.mark.parametrize("case", ["eligible", "fp16_model", "fp16_kv", "swa", "mamba"])
+def test_warm_selector_defers_only_eligible_fallback_metadata(case):
+    from nebula.algorithms.cacheblend import CacheBlendSetting
+
+    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    backend.use_mla, backend.has_swa = False, case == "swa"
+    backend.page_size, backend.fa_impl_ver = 1, 3
+    backend.kv_cache_dtype = torch.float16 if case == "fp16_kv" else torch.bfloat16
+    backend._model_runner = SimpleNamespace(dtype=(
+        torch.float16 if case == "fp16_model" else torch.bfloat16))
+    slots = torch.arange(256)
+    batch = init_metadata(backend, slots,
+        [link((0, 255), range(48, 255, 7), "chunk"), link((255, 256), (255,), "query")],
+        settings=CacheBlendSetting())
+    backend.req_to_token_pool.mamba_allocator = object() if case == "mamba" else None
+    batch.pic_token_selection = SimpleNamespace(layer_id=-1)
+    # Exercise the CUDA metadata decision with CPU tensors, without allocating a GPU.
+    batch.seq_lens = SimpleNamespace(is_cuda=True, device=slots.device)
+    backend.init_forward_metadata(batch)
+    meta = backend.pic_forward_metadata
+    assert meta.pic_selected_prefix is not None
+    assert (meta.pic_cu_seqlens_q is None) == (case == "eligible")
+
+    if case == "eligible":
+        expected = meta.pic_selected_prefix
+        buffers = torch.zeros(256, 2, 8, dtype=torch.bfloat16)
+        store = Mock()
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_kv_buffer=lambda _: (buffers, buffers), set_kv_buffer=store)
+        backend.flash_attn_with_kvcache = Mock(side_effect=lambda **kw: torch.zeros_like(kw["q"]))
+        layer = SimpleNamespace(layer_id=0, sliding_window_size=-1, tp_q_head_num=4,
+            head_dim=8, v_head_dim=8, scaling=0.5, logit_cap=0, k_scale=None, v_scale=None)
+        count = batch.pic_segment_forward.input_ids.numel()
+        q = torch.zeros(count, 32, dtype=torch.bfloat16)
+        kv = torch.zeros(count, 16, dtype=torch.bfloat16)
+        # A CPU query cannot use the selected fast path; materialize the original layout.
+        result = backend._forward_extend_pic_gqa(q, kv, kv, layer, batch, True)
+        assert result.shape == q.shape
+        assert store.call_count == 1
+        assert backend.flash_attn_with_kvcache.call_count == 1
+        assert meta.pic_cu_seqlens_q is not None
+        assert torch.equal(meta.pic_selected_prefix.real_rows, expected.real_rows)
+        assert torch.equal(meta.pic_selected_prefix.prefix_table, expected.prefix_table)
+
+
 @pytest.mark.parametrize("case", ["eligible", "alias", "dummy", "swa", "score"])
 def test_mixed_selector_preserves_local_public_and_global_private_contexts(case):
     from nebula.algorithms.cacheblend import CacheBlendSetting
@@ -825,3 +870,165 @@ def test_mixed_selector_preserves_local_public_and_global_private_contexts(case)
     keep = [p for p in range(100) if p not in chosen]
     assert sorted(meta.pic_hit_priv.tolist()) == keep + private.tolist()
     assert sorted(meta.pic_hit_pub.tolist()) == sorted([200+p for p in keep] + public.tolist())
+
+
+@pytest.mark.parametrize("case", [
+    "eligible", "small_q", "small_k", "multiple_contexts", "cacheblend", "epic",
+    "cacheblend_no_fine", "cacheblend_splits",
+    "fp16", "head_dim", "query_heads", "kv_heads", "softcap", "sm80",
+    "compile", "score", "mamba", "local",
+])
+def test_large_a3_fp8_dispatch_keeps_unvalidated_layouts_native(case):
+    from nebula.algorithms.a3 import A3Algorithm, A3Setting
+    from nebula.algorithms.cacheblend import CacheBlendAlgorithm, CacheBlendSetting
+    from nebula.algorithms.epic import EPICAlgorithm, EPICSetting
+
+    q_rows, k_rows = (1023 if case == "small_q" else 1024), (8191 if case == "small_k" else 8192)
+    q_heads, kv_heads = (16 if case == "query_heads" else 32), (8 if case == "kv_heads" else 4)
+    head_dim = 64 if case == "head_dim" else 128
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    algorithm = CacheBlendAlgorithm(CacheBlendSetting()) if case.startswith("cacheblend") else {
+        "epic": EPICAlgorithm(EPICSetting())}.get(case, A3Algorithm(A3Setting()))
+    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    backend.num_splits = 2 if case == "cacheblend_splits" else 0
+    backend._pic_tail_fine_supported = case in ("cacheblend", "cacheblend_splits")
+    backend._pic_row_cutoff = Mock(name="row_cutoff")
+    backend.req_to_token_pool = SimpleNamespace(mamba_allocator=object() if case == "mamba" else None)
+    buffers = torch.empty((1, kv_heads, head_dim), dtype=dtype)
+    backend.token_to_kv_pool = SimpleNamespace(get_kv_buffer=lambda layer: (buffers, buffers))
+    backend.flash_attn_varlen_func = Mock(name="native_varlen")
+    backend.flash_attn_with_kvcache = Mock(name="native_paged")
+    backend.pic_forward_metadata = FlashAttentionPICMetadata(
+        pic_selected_prefix=SimpleNamespace(prefix_table=torch.empty(
+            (2 if case == "multiple_contexts" else 1, k_rows), dtype=torch.int32)),
+        pic_gqa_page_table=torch.zeros((1, 1), dtype=torch.int32),
+        pic_local_kv_slots=torch.zeros(1, dtype=torch.long) if case == "local" else None,
+    )
+    layer = SimpleNamespace(layer_id=2, head_dim=head_dim, v_head_dim=head_dim,
+                            tp_q_head_num=q_heads, tp_k_head_num=kv_heads,
+                            sliding_window_size=-1, logit_cap=1.0 if case == "softcap" else 0.0)
+    batch = SimpleNamespace(pic_algorithm=algorithm, pic_token_selection=SimpleNamespace(layer_id=1),
+        pic_segment_forward=SimpleNamespace(works=[SimpleNamespace(kind=case if case in ("compile", "score") else "link")]))
+    # Only dispatch metadata is simulated. The attention recorder executes no CUDA arithmetic.
+    q = Mock(shape=(q_rows, q_heads * head_dim), dtype=dtype, is_cuda=True, device="cpu")
+    q.view.return_value = torch.empty((q_rows, q_heads, head_dim), dtype=dtype)
+    with patch("torch.cuda.get_device_capability", return_value=(8 if case == "sm80" else 9, 0)), patch(
+        "nebula.integrations.sglang.attention.selected_prefix.attend_selected_prefix",
+        return_value=q.view.return_value,
+    ) as attend:
+        backend._forward_extend_pic_gqa(q, None, None, layer, batch, save_kv_cache=False)
+    selected = attend.call_args.kwargs["varlen_flash"]
+    assert selected is (backend.flash_attn_varlen_func if case in ("eligible", "cacheblend") else None)
+    if selected is not None:
+        assert attend.call_args.kwargs["row_cutoff"] is (backend._pic_row_cutoff if case == "cacheblend" else None)
+
+
+@pytest.mark.parametrize("available,splits", [(False, 0), (True, 0), (True, 2)])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_native_tail_fine_preserves_prefix_and_merge(available, splits, fp8):
+    import sys
+    from nebula.integrations.sglang.attention.selected_prefix import build_selected_prefix, attend_selected_prefix
+
+    positions = tuple(range(14, 714, 10))
+    plan = build_selected_prefix([(i, i+1, 0, p+1) for i, p in enumerate(positions)],
+                                 {0: torch.arange(2, 1026)})
+    q = torch.zeros((len(positions), 32, 128), dtype=torch.bfloat16)
+    pool = torch.zeros((1026, 4, 128), dtype=q.dtype)
+    prefix, prefix_lse = torch.ones_like(q), torch.zeros((32, len(q)))
+    tail, tail_lse = torch.full_like(q, 2), torch.ones((32, len(q)))
+    def baseline(*, q, causal, **kwargs):
+        if not causal:
+            return prefix, prefix_lse
+        return torch.full(q.shape, 2, dtype=torch.bfloat16), torch.ones((32, len(q)))
+    flash = Mock(side_effect=baseline)
+    varlen = Mock(side_effect=baseline) if fp8 else None
+    quant = Mock(side_effect=lambda tensor: (tensor.to(torch.float8_e4m3fn), torch.tensor([.5])))
+    native = Mock(return_value=(tail, tail_lse, None, None))
+    namespace = SimpleNamespace(fwd=SimpleNamespace(default=native)) if available else SimpleNamespace()
+    merge = Mock(return_value=(prefix, None))
+    uses_native = available and splits in (0, 1)
+    with patch.object(torch.ops, "sgl_kernel", namespace), patch("sgl_kernel.merge_state_v2", merge), patch.dict(
+        sys.modules, {"sglang.kernels.ops.quantization.fp8_kernel": SimpleNamespace(scaled_fp8_quant=quant)},
+    ):
+        attend_selected_prefix(flash, plan, q, pool, pool, SimpleNamespace(scaling=.125, logit_cap=0),
+                               splits, None, tail_fine=available, varlen_flash=varlen)
+        prepared = plan.fp8_tail[0] if fp8 and uses_native else plan.tail_mask
+        prepared_table = plan.fp8_tail[1] if fp8 and uses_native else plan.tail_table
+        attend_selected_prefix(flash, plan, q, pool, pool, SimpleNamespace(scaling=.125, logit_cap=0),
+                               splits, None, tail_fine=available, varlen_flash=varlen)
+    called = varlen if fp8 else flash
+    assert called.call_count == (2 if uses_native else 4)
+    if fp8:
+        assert called.call_args_list[0].kwargs["q"].shape == q.shape
+    else:
+        assert called.call_args_list[0].kwargs["q"] is q
+    assert not called.call_args_list[0].kwargs["causal"]
+    assert merge.call_args.args[0] is prefix
+    assert torch.equal(merge.call_args.args[1], prefix_lse.T)
+    assert torch.equal(merge.call_args.args[2], tail)
+    assert torch.equal(merge.call_args.args[3], tail_lse.T)
+    assert (plan.fp8_tail[0] if fp8 and uses_native else plan.tail_mask) is prepared
+    if not uses_native:
+        assert prepared is None
+        return
+    call = native.call_args.kwargs
+    assert call["q"].shape == q.shape and call["page_table"] is prepared_table
+    assert call["cu_seqlens_q"] is plan.cu_q and call["seqused_k"] is plan.tail_lengths
+    assert call["cu_seqlens_k"] is None
+    if fp8:
+        assert call["q"].dtype == call["k"].dtype == call["v"].dtype == torch.float8_e4m3fn
+        assert call["k"].shape[0] == plan.prefix_table.numel()
+        for name in ("q_descale", "k_descale", "v_descale"):
+            assert torch.equal(call[name], called.call_args.kwargs[name])
+        for group, length in enumerate(plan.tail_lengths):
+            assert prepared_table[group, :length].tolist() == list(range(int(plan.prefix_lengths[group]), int(plan.prefix_lengths[group] + length)))
+            assert not prepared_table[group, length:].any()
+        assert plan.tail_mask is None and prepared.shape[2] == 5
+        assert prepared.stride(0) * prepared.element_size() % 128 == 0
+        assert flash.call_count == 0 and quant.call_count == 6
+    else:
+        assert call["q"] is q and call["k"].data_ptr() == pool.data_ptr()
+    assert call["pack_gqa"] and call["is_causal"] and call["num_splits"] == 1
+    assert call["max_seqlen_q"] == plan.max_q and call["max_seqlen_k"] == plan.max_tail
+    assert call["sparse_mask_fine"] is prepared
+    for row, position in enumerate(positions):
+        relative = position - positions[0 if row < 64 else 64]
+        for key in (0, relative, relative + 1):
+            local = key % (160 if fp8 else 128)
+            lane, bit = (local // 32, local % 32) if fp8 else ((local % 8) // 2, (local // 8) * 2 + local % 2)
+            visible = (int(prepared[row, key // (160 if fp8 else 128), lane]) >> bit) & 1
+            assert visible == int(key <= relative)
+
+
+@pytest.mark.parametrize("capability", [None, False, True])
+def test_backend_caches_native_sparse_mask_capability_once(capability):
+    query = Mock(return_value=capability)
+    namespace = SimpleNamespace() if capability is None else SimpleNamespace(
+        supports_fa3_sparse_mask=SimpleNamespace(default=query))
+    def native_init(self, *args, **kwargs):
+        self.fa_impl_ver = 3
+    with patch.object(torch.ops, "sgl_kernel", namespace), patch.object(
+        NativeFlashAttentionBackend, "__init__", native_init,
+    ):
+        backend = FlashAttentionBackend(SimpleNamespace())
+        assert backend._pic_tail_fine_supported is (capability is True)
+        assert backend._pic_tail_fine_supported is (capability is True)
+    assert query.call_count == int(capability is not None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FP8 kernels")
+def test_indexed_fp8_matches_native_with_strided_rows_and_zero_scale():
+    from nebula.integrations.sglang.attention.indexed_fp8 import prepare_fp8_qkv, _native_fp8_qkv
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("indexed long-attention path targets SM90")
+    for q_rows, count, dtype in ((7, 13, torch.int32), (11, 17, torch.int64)):
+        # Q is a view into fused QKV. K and V also have padding between physical rows.
+        q = torch.randn(q_rows, 40, 128, dtype=torch.bfloat16, device="cuda")[:, :32]
+        keys = torch.zeros(23, 5, 128, dtype=q.dtype, device=q.device)[:, :4]
+        values = torch.randn(23, 5, 128, dtype=q.dtype, device=q.device)[:, :4]
+        slots = (torch.arange(count, device=q.device, dtype=dtype) * 7 % 23) - 1
+        actual, scales = prepare_fp8_qkv(q, keys, values, slots)
+        expected, reference_scales = _native_fp8_qkv(q, keys, values, slots)
+        for a, b in zip((*actual, *scales), (*expected, *reference_scales)):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))

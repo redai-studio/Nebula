@@ -10,7 +10,7 @@ from nebula.integrations.sglang.attention.flashattention import _pic_rotate
 from nebula.integrations.sglang.execution.native_layer import decompress_kv
 from nebula.integrations.sglang.execution.segment_plan import independent_hit_segments
 from nebula.integrations.sglang.execution.segment_forward import (
-    bind_segment_forward, build_segment_forward, segment_batch_view, select_segment_forward,
+    SegmentForward, bind_segment_forward, build_segment_forward, segment_batch_view, select_segment_forward,
 )
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.model_executor.forward_context import get_attn_backend, get_token_to_kv_pool
@@ -23,6 +23,7 @@ class TokenSelection:
     layer_id: int
     translator: object
     selected: list[list[int]] | None = None
+    compact: tuple[SegmentForward, torch.Tensor] | None = None
 
 
 def enable_token_selection(result, model, *args, **kwargs):
@@ -30,10 +31,56 @@ def enable_token_selection(result, model, *args, **kwargs):
     from sglang.srt.runtime_context import get_server_args
     from nebula.integrations.sglang.server_args import resolve_algorithm
 
-    algorithm = resolve_algorithm(get_server_args())
+    args = get_server_args()
+    algorithm = resolve_algorithm(args)
     if algorithm is not None and algorithm.settings.correction_kind == "token":
-        model.layers[algorithm.settings.check_layers[0]].pic_selection_boundary = True
+        layer = model.layers[algorithm.settings.check_layers[0]]
+        if _can_graph_select_before_ffn(layer, algorithm, args):
+            # Only this layer's startup capture moves the existing named range.
+            finish = layer.attn_boundary.finish
+
+            def finish_attention(hidden_states, forward_batch):
+                return _mark_selection_boundary(finish(hidden_states, forward_batch), forward_batch)
+
+            layer.attn_boundary.finish = finish_attention
+        else:
+            layer.pic_selection_boundary = True
     return result
+
+
+def _can_graph_select_before_ffn(layer, algorithm, args):
+    from nebula.algorithms.a3 import A3Algorithm
+    from nebula.algorithms.cacheblend import CacheBlendAlgorithm
+
+    if type(algorithm) not in (A3Algorithm, CacheBlendAlgorithm) or not (
+        algorithm.settings.has_recompute_budget and algorithm.settings.check_layers == (1,)
+        and args.tp_size == args.pp_size == 1 and args.moe_a2a_backend == "none"
+        and not args.enable_lora and not args.enable_eplb and not args.speculative_algorithm
+        and args.expert_distribution_recorder_mode is None
+    ):
+        return False
+    from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeSparseMoeBlock
+
+    if (type(layer) is not Qwen3MoeDecoderLayer or type(layer.mlp) is not Qwen3MoeSparseMoeBlock
+            or layer.mlp.ep_size != 1):
+        return False
+    # Batch-wide activation quantization would depend on dropped rows.
+    quant = layer.mlp.experts.quant_config
+    return quant is None or (quant.get_name() == "fp8" and quant.weight_block_size == [128, 128])
+
+
+def _mark_selection_boundary(hidden_states, forward_batch):
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph, mark_graph_boundary,
+    )
+
+    if is_in_breakable_cuda_graph():
+        stream = forward_batch.residual_stream
+        output, residual = stream.export(hidden_states)
+        update = stream.pending.update if stream.pending is not None else None
+        output, residual, update = mark_graph_boundary("pic_selection", output, residual, update)
+        hidden_states, forward_batch.residual_stream = ResidualStream.from_handoff(output, residual, update)
+    return hidden_states
 
 
 def forward_token_selection_layer(original, layer, positions, hidden_states, forward_batch, *args, **kwargs):
@@ -41,20 +88,7 @@ def forward_token_selection_layer(original, layer, positions, hidden_states, for
     if selection is None:
         hidden_states = original(layer, positions, hidden_states, forward_batch, *args, **kwargs)
         if getattr(layer, "pic_selection_boundary", False):
-            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-                is_in_breakable_cuda_graph, mark_graph_boundary,
-            )
-
-            if is_in_breakable_cuda_graph():
-                stream = forward_batch.residual_stream
-                output, residual = stream.export(hidden_states)
-                update = stream.pending.update if stream.pending is not None else None
-                output, residual, update = mark_graph_boundary(
-                    "pic_selection", output, residual, update,
-                )
-                hidden_states, forward_batch.residual_stream = ResidualStream.from_handoff(
-                    output, residual, update,
-                )
+            return _mark_selection_boundary(hidden_states, forward_batch)
         return hidden_states
     hidden_states = original(layer, forward_batch.positions, hidden_states, forward_batch, *args, **kwargs)
     if layer.self_attn.attn.layer_id == selection.layer_id:
@@ -186,13 +220,14 @@ def score_token_selection(attn, q, batch, k=None):
 
 
 def finish_token_selection(batch, hidden_states, *, prepare_metadata=True):
-    """Install compact rows only after the full check layer completes."""
+    """Install compact rows after all checkpoint scores and KV are available."""
     selection = batch.pic_token_selection
     if selection.selected is None:
         raise RuntimeError("PIC checkpoint layer did not score its projected rows")
 
     scoring_plan = batch.pic_segment_forward
-    plan, rows = select_segment_forward(scoring_plan, selection.selected)
+    plan, rows = selection.compact or select_segment_forward(scoring_plan, selection.selected)
+    selection.compact = None
     selection.selected = None
 
     stream = batch.residual_stream
@@ -215,8 +250,8 @@ def forward_token_selection_graph(original, runner, batch, static_batch, static_
                                   raw_tokens, shape_key, **kwargs):
     """Join startup-captured token buckets without capturing a request layout.
 
-    Replay the full bucket through the check layer, use the ordinary selector
-    handoff, then resume the compact bucket after that same layer. Attention
+    Replay the full bucket to the checkpoint boundary, use the ordinary selector
+    handoff, then resume the compact bucket at the same boundary. Attention
     keeps its native eager breaks in both ranges. Existing captured activation
     addresses carry the handoff; capture-pool lifetime still governs memory.
     """

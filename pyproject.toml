@@ -21,6 +21,7 @@ where = ["python"]
 include = ["nebula*"]
 
 [tool.setuptools.package-data]
+"nebula.integrations.sglang.attention" = ["csrc/CMakeLists.txt", "csrc/*.cc", "csrc/*.cu", "csrc/*.patch", "csrc/LICENSE-*", "csrc/AUTHORS-FA3"]
 "nebula.integrations.sglang.transfer" = ["native/*.cpp", "native/*.h", "native/vendor/*.h"]
 
 [tool.pytest.ini_options]

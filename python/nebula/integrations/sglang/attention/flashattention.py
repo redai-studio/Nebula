@@ -5,6 +5,8 @@ from typing import Optional
 
 import torch
 
+from nebula.algorithms.a3 import A3Algorithm
+from nebula.algorithms.cacheblend import CacheBlendAlgorithm
 from nebula.algorithms.epic import EPICSetting
 
 from sglang.srt.layers.attention.flashattention_backend import (
@@ -133,7 +135,7 @@ def _set_pic_page_table(metadata, lengths, bases, max_seqlen_k, device):
 
 
 class FlashAttentionPICMixin:
-    def _init_segment_metadata(self, forward_batch, metadata, device):
+    def _init_segment_metadata(self, forward_batch, metadata, device, *, complete=False):
         plan = forward_batch.pic_segment_forward
         settings = forward_batch.pic_algorithm.settings
         reqs = forward_batch.pic_reqs
@@ -263,7 +265,20 @@ class FlashAttentionPICMixin:
                 ))):
             from .selected_prefix import build_selected_prefix
 
-            metadata.pic_selected_prefix = build_selected_prefix(groups, contexts)
+            can_cutoff = (isinstance(forward_batch.pic_algorithm, (A3Algorithm, CacheBlendAlgorithm))
+                          and getattr(self, "_pic_row_cutoff", None) is not None and not local_contexts and len(reqs) == 1)
+            metadata.pic_selected_prefix = build_selected_prefix(
+                groups, contexts, enable_row_cutoff=can_cutoff,
+                enable_bf16_cutoff=can_cutoff and isinstance(forward_batch.pic_algorithm, CacheBlendAlgorithm),
+                split_row_cutoff=isinstance(forward_batch.pic_algorithm, A3Algorithm),
+            )
+            if (not complete and not local_contexts and forward_batch.seq_lens.is_cuda
+                    and self.kv_cache_dtype == torch.bfloat16
+                    and getattr(getattr(self, "_model_runner", None), "dtype", None) == torch.bfloat16
+                    and not getattr(self, "has_swa", True)
+                    and getattr(self.req_to_token_pool, "mamba_allocator", None) is None):
+                assert sum(end-start for start, end, _, _ in groups) == plan.input_ids.numel()
+                return
         paged = (not direct_paged and expanded > 4*sum(slots.numel() for slots in contexts.values())
                  and settings.correction_kind != "head")
         # Fragmented queries waste a query tile per run; dense zero rows avoid rereading every prefix.
@@ -296,6 +311,16 @@ class FlashAttentionPICMixin:
                 batch_first=True, padding_value=0,
             )
             metadata.pic_cache_seqlens = torch.tensor(k_lengths, dtype=torch.int32, device='cpu').to(device, non_blocking=True)
+            if (isinstance(settings, EPICSetting) and stable_local and not local_contexts
+                    and len(global_contexts) == 1 and not scoring
+                    and plan.input_ids.numel() >= 1024 and cursor >= 8192
+                    and forward_batch.seq_lens.is_cuda and self.kv_cache_dtype == torch.bfloat16
+                    and getattr(getattr(self, "_model_runner", None), "dtype", None) == torch.bfloat16
+                    and not getattr(self, "has_swa", True)):
+                # The first two layers keep their paged BF16 read. Later layers
+                # can share one dense context, bounded independently per Q run.
+                metadata.pic_cu_seqlens_k = torch.tensor([0] * len(groups) + [cursor], dtype=torch.int32, device='cpu').to(device, non_blocking=True)
+                return  # Keep pic_k_gather_index=None for the shared KV layout.
         if dense:
             metadata.pic_dense_q_index = torch.cat([
                 torch.arange(offsets[key]+length-(end-start), offsets[key]+length, device=device)
@@ -381,12 +406,40 @@ class FlashAttentionPICMixin:
                 variants.append(tuple(groups_runs))
             metadata.pic_redknot_runs = tuple(variants)
 
+    def _can_attend_checkpoint_selected(self, q, keys, values, layer, batch):
+        meta = self.pic_forward_metadata
+        if not (getattr(self, "_pic_row_cutoff", None) is not None and isinstance(batch.pic_algorithm, A3Algorithm)
+                and layer.layer_id == 1 and q.is_cuda and q.shape[0] >= 8192
+                and self.num_splits in (0, 1) and self.page_size == 1 and not self.has_swa
+                and q.dtype == keys.dtype == values.dtype == torch.bfloat16
+                and keys.shape == values.shape and keys.shape[1:] == (4, 128)
+                and keys.stride()[1:] == values.stride()[1:] == (128, 1)
+                and layer.tp_q_head_num == 32 and layer.tp_k_head_num == 4
+                and layer.head_dim == layer.v_head_dim == 128 and layer.logit_cap == 0
+                and layer.sliding_window_size <= 0 and batch.batch_size == 1
+                and getattr(self.req_to_token_pool, "mamba_allocator", None) is None
+                and meta.pic_gqa_page_table is not None and meta.pic_gqa_page_table.shape[0] == 1
+                and meta.pic_gqa_page_table.shape[1] >= q.shape[0] == meta.pic_max_seqlen_q
+                and meta.pic_local_kv_slots is None
+                and all(work.kind == "score" for work in batch.pic_segment_forward.works)
+                and not torch._dynamo.is_compiling()):
+            return False
+        from nebula.integrations.sglang.execution.token_selection import _can_graph_select_before_ffn
+
+        runner = self._model_runner
+        decoder = runner.model.model.layers[layer.layer_id]
+        # Dropped Q rows must not affect retained rows through activation quantization.
+        return (_can_graph_select_before_ffn(decoder, batch.pic_algorithm, runner.server_args)
+                and decoder.self_attn.o_proj.quant_config is decoder.mlp.experts.quant_config)
+
     def _forward_extend_pic_gqa(self, q, k, v, layer, forward_batch, save_kv_cache):
         """Reuse the PIC RoPE plan with ordinary MHA/GQA K/V buffers."""
         selection = getattr(forward_batch, "pic_token_selection", None)
-        if selection is not None and layer.layer_id == selection.layer_id:
+        checkpoint = selection is not None and layer.layer_id == selection.layer_id
+        if checkpoint:
             from nebula.integrations.sglang.execution.token_selection import score_token_selection
 
+            selection.compact = None
             score_token_selection(layer, q.view(-1, layer.tp_q_head_num, layer.head_dim), forward_batch,
                                   k.view(-1, layer.tp_k_head_num, layer.head_dim))
         meta = self.pic_forward_metadata
@@ -399,13 +452,18 @@ class FlashAttentionPICMixin:
                 layer, forward_batch.out_cache_loc, k, v, layer.k_scale, layer.v_scale,
             )
         kbuf, vbuf = pool.get_kv_buffer(layer.layer_id)
-        split = (meta.pic_selected_prefix is not None and layer.sliding_window_size <= 0 and q.is_cuda
-                 and (meta.pic_gqa_page_table is not None or q.dtype == torch.bfloat16))
-        direct_paged = ((meta.pic_gqa_page_table is not None or split)
-                and kbuf.ndim == vbuf.ndim == 3
-                and kbuf.stride(-1) == vbuf.stride(-1) == 1
-                and kbuf.dtype == vbuf.dtype == q.dtype
-                and q.dtype in (torch.float16, torch.bfloat16))
+        while True:
+            split = (meta.pic_selected_prefix is not None and layer.sliding_window_size <= 0 and q.is_cuda
+                     and (meta.pic_gqa_page_table is not None or q.dtype == torch.bfloat16))
+            direct_paged = ((meta.pic_gqa_page_table is not None or split)
+                    and kbuf.ndim == vbuf.ndim == 3
+                    and kbuf.stride(-1) == vbuf.stride(-1) == 1
+                    and kbuf.dtype == vbuf.dtype == q.dtype
+                    and q.dtype in (torch.float16, torch.bfloat16))
+            if ((direct_paged and split) or meta.pic_selected_prefix is None
+                    or meta.pic_cu_seqlens_q is not None):
+                break
+            self._init_segment_metadata(forward_batch, meta, q.device, complete=True)
         local_k = kbuf[meta.pic_local_kv_slots] if meta.pic_local_kv_slots is not None and not direct_paged else None
         local_v = vbuf[meta.pic_local_kv_slots] if meta.pic_local_kv_slots is not None and not direct_paged else None
         fused_rotary = (
@@ -440,15 +498,89 @@ class FlashAttentionPICMixin:
                     fused=fused_rotary, rotary_cache=rotary_cache,
                 ) if forward_batch.pic_algorithm.settings.position_correction else kbuf[meta.pic_hit_pub]
                 pool.set_kv_buffer(layer, meta.pic_hit_priv, hit_k, vbuf[meta.pic_hit_pub])
+        if checkpoint and self._can_attend_checkpoint_selected(q, kbuf, vbuf, layer, forward_batch):
+            from .selected_prefix import _row_cutoff_layout, attend_checkpoint_selected
+            from nebula.integrations.sglang.execution.segment_forward import select_segment_forward
+
+            plan, rows = select_segment_forward(forward_batch.pic_segment_forward, selection.selected)
+            selection.compact = plan, rows
+            if 1024 <= rows.numel() < q.shape[0]:
+                slots = meta.pic_gqa_page_table[0]
+                ends = [p + 1 for work in plan.works for p in work.real_positions]
+                layout = _row_cutoff_layout(ends, slots.numel(), q.device)
+                if layout is not None:
+                    output = attend_checkpoint_selected(self._pic_row_cutoff, q.view(-1, 32, 128),
+                                                        kbuf, vbuf, slots, rows, layout, layer.scaling, out)
+                    return output.reshape(q.shape[0], -1)
         if direct_paged and split:
             from .selected_prefix import attend_selected_prefix
 
+            plan = meta.pic_selected_prefix
+            width = plan.prefix_table.shape[1]
+            long_context = q.shape[0] >= 1024 and width >= 8192
+            mid_or_long = q.shape[0] >= 320 and width >= 2048
+            short_row_cutoff = q.shape[0] < 320 and width < 2048 and plan.row_cutoff is not None
+            warm_mha = (
+                (mid_or_long or short_row_cutoff)
+                and plan.prefix_table.shape[0] == 1
+                and q.dtype == kbuf.dtype == vbuf.dtype == torch.bfloat16
+                and layer.head_dim == layer.v_head_dim == 128 and layer.logit_cap == 0
+                and layer.tp_q_head_num == 32 and layer.tp_k_head_num == 4
+                and torch.cuda.get_device_capability(q.device)[0] == 9
+                and getattr(self.req_to_token_pool, "mamba_allocator", None) is None
+                and meta.pic_local_kv_slots is None
+                and not any(work.kind in ("compile", "score") for work in forward_batch.pic_segment_forward.works)
+            )
             output = attend_selected_prefix(
-                self.flash_attn_with_kvcache, meta.pic_selected_prefix,
+                self.flash_attn_with_kvcache, plan,
                 q.view(-1, layer.tp_q_head_num, layer.head_dim), kbuf, vbuf, layer,
-                self.num_splits, out)
+                self.num_splits, out,
+                varlen_flash=self.flash_attn_varlen_func if (
+                    warm_mha and long_context and (
+                        isinstance(forward_batch.pic_algorithm, A3Algorithm)
+                        or (isinstance(forward_batch.pic_algorithm, CacheBlendAlgorithm)
+                            and getattr(self, "_pic_tail_fine_supported", False) and self.num_splits in (0, 1))
+                    )
+                ) else None,
+                tail_fine=warm_mha and mid_or_long and getattr(self, "_pic_tail_fine_supported", False),
+                row_cutoff=getattr(self, "_pic_row_cutoff", None) if (
+                    warm_mha and selection is not None and layer.layer_id > selection.layer_id
+                ) else None,
+                row_cutoff_fp8=long_context,
+                bitmap_tail=getattr(self, "_pic_bitmap_tail", None) if (
+                    warm_mha and mid_or_long and not long_context
+                    and isinstance(forward_batch.pic_algorithm, A3Algorithm)
+                ) else None,
+            )
             return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
         if direct_paged:
+            settings = forward_batch.pic_algorithm.settings
+            if (isinstance(settings, EPICSetting) and settings.dummy_tokens == 0
+                    and settings.dummy_content is None and layer.layer_id >= 2
+                    and forward_batch.batch_size == 1 and meta.pic_local_kv_slots is None
+                    and meta.pic_k_gather_index is None and q.is_cuda
+                    and q.shape[0] >= 1024 and meta.pic_kv_gather_slots.numel() >= 8192
+                    and q.dtype == kbuf.dtype == vbuf.dtype == torch.bfloat16
+                    and layer.head_dim == layer.v_head_dim == 128 and layer.logit_cap == 0
+                    and layer.tp_q_head_num == 32 and layer.tp_k_head_num == 4
+                    and layer.sliding_window_size <= 0 and not getattr(self, "has_swa", True)
+                    and getattr(self.req_to_token_pool, "mamba_allocator", None) is None
+                    and torch.cuda.get_device_capability(q.device)[0] == 9):
+                from .indexed_fp8 import prepare_fp8_qkv
+
+                (fp8_q, fp8_k, fp8_v), scales = prepare_fp8_qkv(q.view(-1, 32, 128), kbuf, vbuf, meta.pic_kv_gather_slots)
+                batch = meta.pic_cu_seqlens_q.numel() - 1
+                descales = [s.expand(batch, 4) for s in scales]
+                output = self.flash_attn_varlen_func(
+                    q=fp8_q, k=fp8_k, v=fp8_v,
+                    cu_seqlens_q=meta.pic_cu_seqlens_q, cu_seqlens_k=meta.pic_cu_seqlens_k,
+                    seqused_k=meta.pic_cache_seqlens, max_seqlen_q=meta.pic_max_seqlen_q,
+                    max_seqlen_k=meta.pic_kv_gather_slots.numel(),
+                    q_descale=descales[0], k_descale=descales[1], v_descale=descales[2],
+                    softmax_scale=layer.scaling, causal=True, softcap=0.0,
+                    num_splits=self.num_splits, out=out,
+                )
+                return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
             # Eligible local pages remain unchanged; global groups read restored private KV.
             output = self.flash_attn_with_kvcache(
                 q=q.view(-1, layer.tp_q_head_num, layer.head_dim),
@@ -782,6 +914,16 @@ class FlashAttentionPICBackend(FlashAttentionPICMixin, NativeFlashAttentionBacke
     def __init__(self, model_runner, *args, **kwargs):
         super().__init__(model_runner, *args, **kwargs)
         self._model_runner = model_runner
+        capability = getattr(torch.ops.sgl_kernel, "supports_fa3_sparse_mask", None)
+        self._pic_tail_fine_supported = self.fa_impl_ver == 3 and capability is not None and capability.default()
+        self._pic_row_cutoff = None
+        self._pic_bitmap_tail = None
+        if (self.fa_impl_ver == 3 and getattr(getattr(model_runner, "server_args", None), "tp_size", None) == 1
+                and torch.cuda.get_device_capability(model_runner.gpu_id) == (9, 0)):
+            from .selected_prefix import load_bitmap_tail, load_rowcut
+
+            self._pic_row_cutoff = load_rowcut()
+            self._pic_bitmap_tail = load_bitmap_tail()
         self._pic_shared_read_ready = False
         self._pic_shared_read_batch = None
 

@@ -1,0 +1,250 @@
+--- a/hopper/flash.h
++++ b/hopper/flash.h
+@@ -170,5 +170,8 @@
+     // Learnable sink
+     void *__restrict__ sink_ptr;
++#ifdef SGL_FA3_ROWCUT_ONLY
++    const int* row_end;  // exclusive column bound for each actual query row
++#endif
+     int * __restrict__ sparse_mask_fine;
+
+     // sparse mask
+--- a/hopper/flash_fwd_launch_template.h
++++ b/hopper/flash_fwd_launch_template.h
+@@ -135,6 +135,9 @@
+     };
+     // Sparse Mask for Masked MHA (topk-based sparse attention), SM90 only
+     if constexpr (Arch >= 90) {
++#ifdef SGL_FA3_ROWCUT_ONLY
++        mainloop_args.row_end = params.row_end;
++#endif
+         mainloop_args.sparse_mask_fine = params.sparse_mask_fine;
+         mainloop_args.sparse_mask_max_k_blocks = params.sparse_mask_max_k_blocks;
+         mainloop_args.sparse_mask_fine_q_stride = params.sparse_mask_fine_q_stride;
+--- a/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
++++ b/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+@@ -436,6 +436,9 @@
+         int const* const leftpad_k = nullptr;
+         int const* const seqlens_rotary = nullptr;
+         ElementSink const* const ptr_sink = nullptr;
++#ifdef SGL_FA3_ROWCUT_ONLY
++        int const* row_end = nullptr;
++#endif
+         int const* sparse_mask_fine = nullptr;       // [total_q, max_k_blocks, num_int32_per_block] bitmap
+         int sparse_mask_max_k_blocks = 0;            // ceil(max_seqlen_k / kBlockN)
+         int sparse_mask_fine_q_stride = 0;           // = max_k_blocks * num_int32_per_block
+@@ -500,6 +503,9 @@
+         int const* const leftpad_k = nullptr;
+         int const *const seqlens_rotary = nullptr;
+         ElementSink const* const ptr_sink = nullptr;
++#ifdef SGL_FA3_ROWCUT_ONLY
++        int const* row_end = nullptr;
++#endif
+         int const* sparse_mask_fine = nullptr;              // [total_q, max_k_blocks, num_int32_per_block] bitmap
+         int sparse_mask_max_k_blocks = 0;                   // ceil(max_seqlen_k / kBlockN)
+         int sparse_mask_fine_q_stride = 0;                  // = max_k_blocks * num_int32_per_block
+@@ -638,11 +644,25 @@
+                 args.kv_batch_idx,
+                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
+                 args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary, args.ptr_sink,
++#ifdef SGL_FA3_ROWCUT_ONLY
++                args.row_end,
++#endif
+                 args.sparse_mask_fine,
+                 args.sparse_mask_max_k_blocks,
+                 args.sparse_mask_fine_q_stride, args.sparse_mask_fine_k_stride,
+             };
+     }
++
++#ifdef SGL_FA3_ROWCUT_ONLY
++    // A physical M128 tile spans 16 logical query rows under packed GQA8.
++    // Scheduler padding can give either side of the producer/consumer pair an empty tile.
++    CUTLASS_DEVICE static int cutoff_block_end(Params const& params, SeqlenInfo_t const& info, int m_block) {
++        int const first = m_block * (kBlockM / 8);
++        if (first >= info.seqlen_q) { return 0; }
++        int const last = std::min(first + kBlockM / 8, info.seqlen_q) - 1;
++        return cute::ceil_div(params.row_end[info.offset_q + last], int(kBlockN));
++    }
++#endif
+
+     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
+     CUTLASS_DEVICE
+@@ -693,6 +713,9 @@
+             seqlen_info, m_block, bidb, split_idx, params.num_splits,
+             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
+             params.qhead_per_khead_divmod);
++#ifdef SGL_FA3_ROWCUT_ONLY
++        n_block_max = std::min(n_block_max, cutoff_block_end(params, seqlen_info, m_block));
++#endif
+         // It's possible to have n_block_max <= n_block_min. Loading K can cause illegal memory access.
+         if constexpr (Is_causal || Is_local || Varlen || Split) {
+             if (n_block_max <= n_block_min) {
+@@ -1155,6 +1178,9 @@
+             seqlen_info, m_block, bidb, split_idx, params.num_splits,
+             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
+             params.qhead_per_khead_divmod);
++#ifdef SGL_FA3_ROWCUT_ONLY
++        n_block_max = std::min(n_block_max, cutoff_block_end(params, seqlen_info, m_block));
++#endif
+         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
+         if constexpr (Is_causal || Is_local || Varlen || Split) {
+             if (n_block_max <= n_block_min) { return false; }
+@@ -1325,6 +1351,32 @@
+         }
+
+         if constexpr (IntraWGOverlap) {
++#ifdef SGL_FA3_ROWCUT_ONLY
++            // Real row cutoffs use Q's native logical index before any FP8 P-register permutation.
++            // Hoist one bound per distinct score fragment row out of the K loop.
++            auto coords = tiled_mma_qk.get_thread_slice(thread_idx).partition_C(
++                make_identity_tensor(make_shape(Int<kBlockM>{}, Int<kBlockN>{})));
++            auto rc = make_tensor(coords.data(), flash::convert_layout_acc_rowcol(coords.layout()));
++            constexpr int rows = decltype(size<0>(rc))::value;
++            int row_end[rows];
++            #pragma unroll
++            for (int r = 0; r < rows; ++r) {
++                int logical = (m_block * kBlockM + get<0>(rc(r, _0{}))) / 8;
++                row_end[r] = params.row_end[seqlen_info.offset_q + std::min(logical, seqlen_q - 1)];
++            }
++            int const full_blocks = params.row_end[seqlen_info.offset_q + m_idx_min] / kBlockN;
++            auto mask_cutoff = [&](auto &frag, int block) {
++                auto score = make_tensor(frag.data(), flash::convert_layout_acc_rowcol(frag.layout()));
++                #pragma unroll
++                for (int r = 0; r < rows; ++r) {
++                    int const end = row_end[r] - block * kBlockN;
++                    #pragma unroll
++                    for (int c = 0; c < size<1>(rc); ++c) {
++                        if (get<1>(rc(_0{}, c)) >= end) { score(r, c) = -INFINITY; }
++                    }
++                }
++            };
++#endif
+             Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
+             consumer_wait(pipeline_k, smem_pipe_read);
+             if constexpr (!OnlyQv) {
+@@ -1338,6 +1390,9 @@
+                 flash::gemm</*zero_init=*/OnlyQv, /*wg_wait=*/0>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
+             }
+             scoremod_premask_fn(tSrS);
++#ifdef SGL_FA3_ROWCUT_ONLY
++            if (n_block >= full_blocks) { mask_cutoff(tSrS, n_block); }
++#else
+             // Apply mask: use sparse_mask when Has_sparse_mask, otherwise use regular causal/local mask
+             if constexpr (Has_sparse_mask) {
+                 consumer_wait(pipeline_mask, smem_pipe_read);
+@@ -1350,6 +1405,7 @@
+             } else {
+                 mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
+             }
++#endif
+
+             Tensor scores_scale = softmax.template max_get_scale</*Is_first=*/true, /*Check_inf=*/true>(tSrS);
+             // Don't need to store scales to send to WG1 (in the case of LargeHeadDimV) since it's 1.f
+@@ -1416,6 +1472,13 @@
+                 if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
+             };
+
++#ifdef SGL_FA3_ROWCUT_ONLY
++            #pragma unroll 1
++            for (; n_block >= full_blocks; --n_block) { fwd_step(n_block, mask_cutoff, cute::true_type{}); }
++            auto no_mask = [](auto &, int) {};
++            #pragma unroll 1
++            for (; n_block >= n_block_min; --n_block) { fwd_step(n_block, no_mask, cute::false_type{}); }
++#else
+             // When Has_sparse_mask is true, apply sparse_mask for all iterations
+             // (Is_causal and Is_local are both false in this case, so we need a separate branch)
+             if constexpr (Has_sparse_mask) {
+@@ -1467,6 +1530,7 @@
+                     }
+                 }
+             }
++#endif
+             // Tell producers that smem_q is ready
+             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
+             if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
+--- a/hopper/flash_api.cpp
++++ b/hopper/flash_api.cpp
+@@ -348,6 +348,9 @@
+     }
+ }
+
++#ifdef SGL_FA3_ROWCUT_ONLY
++void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream);
++#else
+ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+     // HEADDIM_SWITCH(params.d, [&] {
+     //     run_mha_fwd_<cutlass::half_t, kHeadSize>(params, stream);
+@@ -367,6 +370,8 @@
+         });
+     });
+ }
++
++#endif
+
+ void run_mha_fwd_combine(Flash_fwd_params &params, cudaStream_t stream, bool enable_pdl=false) {
+     #ifndef FLASHATTENTION_DISABLE_SPLIT
+@@ -698,6 +703,9 @@
+         int64_t sm_margin,
+         std::optional<const at::Tensor> &sinks_, // (h)
+         std::optional<at::Tensor> sparse_mask_fine_,  // [total_q, max_k_blocks, num_int32_per_block]
++#ifdef SGL_FA3_ROWCUT_ONLY
++        at::Tensor row_end,
++#endif
+         bool only_qv
+         ) {
+
+@@ -1173,6 +1181,15 @@
+     TORCH_CHECK(!k_new_.has_value(), "This flash attention build does not support appending KV.");
+     #endif
+
++#ifdef SGL_FA3_ROWCUT_ONLY
++    TORCH_CHECK(params.arch == 90 && (params.is_e4m3 || params.is_bf16) && params.d == 128 && params.dv == 128 &&
++                params.h == 32 && params.h_k == 4 && !use_one_mma_wg(params),
++                "fwd_rowcut requires SM90 BF16 or FP8 E4M3 with Q32/K4, D128 and a full M128 tile");
++    TORCH_CHECK(row_end.scalar_type() == at::kInt, "row_end must be int32");
++    CHECK_CONTIGUOUS(row_end);
++    CHECK_SHAPE(row_end, total_q);
++    params.row_end = row_end.data_ptr<int>();
++#endif
+     // Handle sparse mask for Masked MHA (topk-based sparse attention)
+     if (sparse_mask_fine_.has_value()) {
+         auto sparse_mask_fine = sparse_mask_fine_.value();
+@@ -1238,6 +1255,38 @@
+     // return {out, softmax_lse};
+     return {out, softmax_lse, out_accum, softmax_lse_accum};
+ }
++
++#ifdef SGL_FA3_ROWCUT_ONLY
++// All groups share K/V. row_end[q] is an exclusive cutoff relative to that context,
++// nondecreasing within each group; seqused_k[g] is its final cutoff.
++std::tuple<at::Tensor, at::Tensor> mha_fwd_rowcut(
++    at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor cu_q, at::Tensor cu_k,
++    at::Tensor used_k, at::Tensor row_end, std::optional<at::Tensor> q_descale, std::optional<at::Tensor> k_descale,
++    std::optional<at::Tensor> v_descale, int64_t max_seqlen_q, double softmax_scale, int64_t num_splits,
++    std::optional<at::Tensor> out) {
++    TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.sizes() == k.sizes(), "expected varlen Q/K/V");
++    TORCH_CHECK(max_seqlen_q >= 1 && max_seqlen_q <= 64, "at most 64 Q rows per group");
++    TORCH_CHECK(num_splits == 0 || num_splits == 1, "fwd_rowcut supports a single KV partition");
++    bool const fp8 = q.scalar_type() == at::ScalarType::Float8_e4m3fn;
++    TORCH_CHECK(fp8 || q.scalar_type() == at::kBFloat16, "fwd_rowcut accepts BF16 or FP8 E4M3");
++    for (const auto* scale : {&q_descale, &k_descale, &v_descale}) {
++        TORCH_CHECK(scale->has_value() == fp8, "fwd_rowcut requires descales only for FP8");
++        TORCH_CHECK(!fp8 || ((*scale)->device() == q.device() && (*scale)->scalar_type() == at::kFloat),
++                    "fwd_rowcut descales must be FP32 on the Q device");
++    }
++    for (const auto* t : {&k, &v, &cu_q, &cu_k, &used_k, &row_end}) {
++        TORCH_CHECK(t->device() == q.device(), "fwd_rowcut inputs must share one CUDA device");
++    }
++    TORCH_CHECK(!out || out->device() == q.device(), "fwd_rowcut output device mismatch");
++    constexpr auto none = std::nullopt;
++    std::optional<const at::Tensor> sinks;
++    auto results = mha_fwd(q, k, v, none, none, none, out, cu_q, cu_k, none, none, used_k,
++                           max_seqlen_q, k.size(0), none, none, none, none, none, none,
++                           q_descale, k_descale, v_descale, softmax_scale, false, -1, -1, 0,
++                           0., false, none, 1, true, 0, sinks, none, row_end, false);
++    return {std::get<0>(results), std::get<1>(results)};
++}
++#endif
+
+
+ // Get kBlockM and kBlockN for sparse mask preparation

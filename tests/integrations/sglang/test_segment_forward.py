@@ -1,4 +1,5 @@
 """Segment execution keeps compilation local and linking in logical coordinates."""
+from array import array
 from types import SimpleNamespace
 from dataclasses import dataclass
 from unittest.mock import Mock
@@ -48,6 +49,83 @@ def real_rows(plan):
         for offset, position in enumerate(work.real_positions)
     }
     return [by_position[position] for position in sorted(by_position)]
+
+
+def warm_score_request():
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+
+    req, batch, forward = request_and_batch()
+    req.get_fill_ids = lambda: array("q", range(1, 10))
+    req.pic_hit_segments = [(0, 2, RADIX_PREFIX_SEG0_HASH), (2, 6, b"first"), (6, 8, b"second")]
+    req.pic_miss_segments = [(8, 9)]
+    batch.req_to_token_pool.req_to_token = torch.tensor([[8, 4, 3, 0, 1, 7, 5, 2, 6]], dtype=torch.int32)
+    forward.input_ids = torch.tensor([9])
+    forward.extend_seq_lens_cpu = [1]
+    return req, batch, forward
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_scoring_batch_preserves_logical_works_and_private_compile_slots(mixed):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    req, batch, forward = warm_score_request()
+    other, _, _ = warm_score_request()
+    other.kv.req_pool_idx = 1
+    other.pic_hit_segments.pop(0)  # Score the first request from 2 and the second from 0.
+    other.pic_segment_cacheable[0] = False
+    other.pic_miss_segments.insert(0, (0, 2))
+    if mixed:
+        other.pic_hit_segments.pop()
+        other.pic_miss_segments.append((6, 8))
+    batch.reqs.append(other)
+    slots = batch.req_to_token_pool.req_to_token
+    batch.req_to_token_pool.req_to_token = torch.cat([slots, slots + 10])
+    forward.seq_lens_cpu = torch.tensor([9, 9])
+    forward.extend_seq_lens_cpu = [1, 5 if mixed else 3]
+
+    class CheckSlots(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if not mixed:
+                assert func != torch.ops.aten.index.Tensor, "dense scoring must use request slot slices"
+            return func(*args, **(kwargs or {}))
+
+    with CheckSlots():
+        result = build_segment_forward(batch, forward, score_hits=True)
+    compiled = [r._pic_independent_compile_spans for r in batch.reqs]
+    assert compiled == [set(), {(6, 8)} if mixed else set()]
+    assert result.extend_lengths == [7, 15 if mixed else 9]
+    # List-backed requests use the generic row builder, including dummy and public slots.
+    for r in batch.reqs:
+        r.get_fill_ids = lambda: list(range(1, 10))
+    expected = build_segment_forward(batch, forward, score_hits=True)
+    assert result.works == expected.works
+    for field in ("input_ids", "positions", "out_cache_loc"):
+        torch.testing.assert_close(getattr(result, field), getattr(expected, field))
+
+
+def test_scoring_suffix_keeps_full_work_crossing_radix_boundary_and_rejects_holes():
+    req, batch, forward = warm_score_request()
+    radix_key = req.pic_hit_segments[0][2]
+    req.pic_hit_segments[0] = (0, 3, radix_key)
+    plan = build_segment_forward(batch, forward, score_hits=True)
+    assert plan.positions.tolist() == list(range(2, 9))
+    assert plan.works[0].span == (2, 6)
+    assert plan.out_cache_loc.tolist() == [3, 0, 1, 7, 5, 2, 6]
+
+    req.pic_segments[1] = (4, 6)
+    req.pic_hit_segments[1] = (4, 6, b"first")
+    with pytest.raises(AssertionError, match="PIC real rows disagree with scheduler"):
+        build_segment_forward(batch, forward, score_hits=True)
+
+
+def test_warm_scoring_preserves_cache_only_compile_under_radix():
+    req, batch, forward = warm_score_request()
+    req._pic_home_fused_spans = {(0, 2): 17}
+    req.pic_miss_segment_slots[(0, 2)] = (torch.empty(0, dtype=torch.int64), torch.tensor([80, 81]), None)
+    plan = build_segment_forward(batch, forward, score_hits=True)
+    assert [work.kind for work in plan.works] == ["compile", "score", "score", "score"]
+    assert plan.works[0].cache_only and req._pic_independent_compile_spans == {(0, 2)}
+    assert plan.out_cache_loc.tolist() == [80, 81, 3, 0, 1, 7, 5, 2, 6]
 
 
 def test_dummy_rows_do_not_change_request_or_logical_kv_map():

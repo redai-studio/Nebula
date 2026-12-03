@@ -9,6 +9,7 @@ source .venv/bin/activate-nebula
 
 The installer reads fork source URLs, exact commits and toolchain versions from [versions.json](../../requirements/versions.json), installs [the runtime lock](../../requirements/runtime.txt), and builds the paired SGLang and Dynamo sources with Nebula in one environment.
 It keeps those checkouts under `.venv/src` and activates the CUDA/NIXL library and plugin paths.
+Standard FA3 attention uses the pinned SGLang kernel wheel. The installer builds Nebula's SM90 row-cutoff and BF16 bitmap tail operators separately from the pinned FA3 and CUTLASS sources.
 The `nebula` entry point registers engine hooks, while existing `PIC_*` settings, CLI names and wire fields retain their meanings.
 This is a versioned integration, not a zero-patch plugin for arbitrary upstream wheels.
 

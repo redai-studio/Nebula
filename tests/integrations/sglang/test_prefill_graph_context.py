@@ -131,3 +131,53 @@ def test_selection_marks_only_configured_layer(monkeypatch):
     assert model.layers[1].pic_selection_boundary
     assert not hasattr(model.layers[0], "pic_selection_boundary")
     assert not hasattr(model.layers[2], "pic_selection_boundary")
+
+
+def test_qwen_checkpoint_graph_handoff_precedes_ffn(monkeypatch):
+    import torch
+    import nebula.integrations.sglang.execution.token_selection as selection
+    import nebula.integrations.sglang.server_args as flags
+    import sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph as graphs
+    import sglang.srt.runtime_context as runtime
+    from nebula.algorithms.a3 import A3Algorithm
+    from sglang.srt.layers.layer_boundary import PLAIN_ADD
+    from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeSparseMoeBlock
+
+    layer = Qwen3MoeDecoderLayer.__new__(Qwen3MoeDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.mlp = Qwen3MoeSparseMoeBlock.__new__(Qwen3MoeSparseMoeBlock)
+    torch.nn.Module.__init__(layer.mlp)
+    layer.mlp.ep_size = 1
+    layer.mlp.experts = SimpleNamespace(quant_config=SimpleNamespace(
+        get_name=lambda: "fp8", weight_block_size=[128, 128]))
+    args = SimpleNamespace(tp_size=1, pp_size=1, moe_a2a_backend="none", enable_lora=False, enable_eplb=False,
+                           speculative_algorithm=None, expert_distribution_recorder_mode=None)
+    monkeypatch.setattr(runtime, "get_server_args", lambda: args)
+    monkeypatch.setattr(flags, "resolve_algorithm", lambda _: A3Algorithm())
+    monkeypatch.setattr(graphs, "is_in_breakable_cuda_graph", lambda: True)
+
+    hidden, residual = torch.arange(3), torch.arange(3) + 5
+    batch = SimpleNamespace(residual_stream=selection.ResidualStream(residual))
+    calls = []
+    def finish(h, b):
+        calls.append("attention-finish")
+        return b.residual_stream.record(h, PLAIN_ADD)
+    layer.attn_boundary = SimpleNamespace(finish=finish)
+    selection.enable_token_selection(None, SimpleNamespace(layers=[None, layer]))
+
+    def mark(name, h, r, update):
+        calls.append(name)
+        assert h is hidden and r is residual and update is PLAIN_ADD
+        return h, r, update
+    monkeypatch.setattr(graphs, "mark_graph_boundary", mark)
+    def original(layer, positions, h, b):
+        calls.append("score-and-write-kv")
+        h = layer.attn_boundary.finish(h, b)
+        saved_hidden, saved_residual = b.residual_stream.export(h)
+        assert saved_hidden is hidden and saved_residual is residual
+        calls.append("ffn-prepare")
+        return h
+
+    result = selection.forward_token_selection_layer(original, layer, None, hidden, batch)
+    assert result is hidden
+    assert calls == ["score-and-write-kv", "attention-finish", "pic_selection", "ffn-prepare"]

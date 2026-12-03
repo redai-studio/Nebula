@@ -141,6 +141,7 @@ def main(argv=None):
 
     install_services(versions["services"], venv / "bin", dry_run=dry)
     run(["uv", "pip", "sync", "--python", python, "--no-build",
+         "--reinstall-package", "sglang-kernel",
          "--index-strategy", "unsafe-best-match", lock], dry_run=dry)
     for name, destination in (("sglang", sglang), ("dynamo", dynamo)):
         checkout(versions[name], destination, dry_run=dry)
@@ -162,6 +163,25 @@ def main(argv=None):
     uv = venv / "bin/uv"
     run([uv, "pip", "install", "--python", python, "--no-deps", "--no-build-isolation",
          "--reinstall", "-e", sglang / "python"], env=env, dry_run=dry)
+
+    native_paths = run([python, "-c", "import json, sysconfig, torch; print(json.dumps([torch.utils.cmake_prefix_path, sysconfig.get_path('platlib')]))"],
+                       env=env, dry_run=dry, capture=True)
+    torch_cmake, platlib = json.loads(native_paths) if not dry else (
+        str(venv / "lib" / ("python" + runtime["python"]) / "site-packages/torch/share/cmake"),
+        str(venv / "lib" / ("python" + runtime["python"]) / "site-packages"))
+    attention_source = ROOT / "python/nebula/integrations/sglang/attention/csrc"
+    attention_patches = (attention_source / "fa3-rowcut.patch").read_bytes() + (attention_source / "fa3-packgqa-mask.patch").read_bytes()
+    native_build = venv / "build/pic_attention" / hashlib.sha256(attention_patches).hexdigest()[:16]
+    run(["cmake", "-S", attention_source, "-B", native_build, "-G", "Ninja",
+         "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_PREFIX_PATH={torch_cmake}",
+         f"-DCMAKE_CUDA_COMPILER={Path(cuda_home) / 'bin/nvcc' if cuda_home else 'nvcc'}"],
+        env=env, dry_run=dry)
+    components = ("nebula_rowcut", "nebula_bitmap")
+    run(["cmake", "--build", native_build, "--target", *components, "--parallel",
+         env.get("CMAKE_BUILD_PARALLEL_LEVEL", "2")], env=env, dry_run=dry)
+    for component in components:
+        run(["cmake", "--install", native_build, "--component", component, "--prefix", platlib],
+            env=env, dry_run=dry)
 
     patches = {
         "nebula-core": ROOT / "crates/nebula-core",
@@ -194,6 +214,9 @@ def main(argv=None):
     run([uv, "pip", "check", "--python", python], env=env, dry_run=dry)
     run([python, "-c", ("import ctypes, torch, sglang, nixl, dynamo._core; "
          "from importlib.metadata import entry_points; "
+         "import sgl_kernel.flash_attn; "
+         "from nebula.integrations.sglang.attention.selected_prefix import load_bitmap_tail, load_rowcut; "
+         "assert callable(load_rowcut()) and callable(load_bitmap_tail()); "
          "assert torch.version.cuda.startswith('13.0'); "
          "assert hasattr(dynamo._core, 'EventPublisher'); "
          "entry_points(group='sglang.srt.plugins')['nebula'].load(); "

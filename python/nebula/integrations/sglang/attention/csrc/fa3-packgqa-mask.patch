@@ -1,0 +1,57 @@
+--- a/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
++++ b/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+@@ -295,7 +295,7 @@
+         take<0, 2>(SmemLayoutMask{}),
+         Shape<Int<kBlockM>, Int<kNumInt32PerBlock>>{},
+         _1{}));
+-    using TMA_Mask = std::conditional_t<Has_sparse_mask && Use_TMA_KV, TMA_Mask_, std::nullptr_t>;
++    using TMA_Mask = std::conditional_t<Has_sparse_mask && Use_TMA_KV && !PackGQA, TMA_Mask_, std::nullptr_t>;
+ 
+     // Set the bytes transferred in this TMA transaction (may involve multiple issues)
+     static constexpr uint32_t TmaTransactionBytesQ = static_cast<uint32_t>(size(SmemLayoutQ{}) * cutlass::sizeof_bits_v<Element> / 8);
+@@ -304,8 +304,8 @@
+     static constexpr uint32_t TmaTransactionBytesQv = static_cast<uint32_t>(size(SmemLayoutQv{}) * cutlass::sizeof_bits_v<Element> / 8);
+     static constexpr uint32_t TmaTransactionBytesMask = static_cast<uint32_t>(kBlockM * kNumInt32PerBlock * sizeof(int));
+ 
+-    // Whether to use TMA for loading mask (same condition as K/V TMA)
+-    static constexpr bool Use_TMA_Mask = Use_TMA_KV && Has_sparse_mask;
++    // Packed Q broadcasts bitmap rows through cp.async; K/V may still use TMA.
++    static constexpr bool Use_TMA_Mask = Use_TMA_KV && Has_sparse_mask && !PackGQA;
+ 
+     using PipelineTmaAsync = std::conditional_t<CUTE_STATIC_V(size(ClusterShape{})) == 1, typename cutlass::PipelineTmaAsyncNoCluster<kStages>, typename cutlass::PipelineTmaAsync<kStages>>;
+     // For mask, we don't need cluster multicast, so always use PipelineTmaAsyncNoCluster
+@@ -562,9 +562,9 @@
+                 return nullptr;
+             }
+         }();
+-        // Create TMA descriptor for mask if Has_sparse_mask and Use_TMA_KV
++        // Direct TMA mask loads require unpacked Q rows.
+         TMA_Mask tma_load_Mask = [&] {
+-            if constexpr (Has_sparse_mask && Use_TMA_KV) {
++            if constexpr (Has_sparse_mask && Use_TMA_KV && !PackGQA) {
+                 // Mask shape: (total_q, max_k_blocks * num_int32_per_block)
+                 // total_q is the first dimension, sparse_mask_fine_q_stride is the row stride
+                 auto shape_Mask = make_shape(
+@@ -877,7 +877,7 @@
+ 
+                 int const* src_base_common = params.sparse_mask_fine +
+                                                 n_block * params.sparse_mask_fine_k_stride +
+-                                                (seqlen_info.offset_q + m_block * kBlockM) * params.sparse_mask_fine_q_stride;
++                                                seqlen_info.offset_q * params.sparse_mask_fine_q_stride;
+ 
+                 constexpr int total_elems = kBlockM * kNumInt32PerBlock;
+ 
+@@ -889,11 +889,11 @@
+                     int const row_offset = i / kNumInt32PerBlock;
+                     int const word_idx   = i % kNumInt32PerBlock;
+ 
+-                    int const row_logic = block_row_start + row_offset;
++                    int const row_logic = PackGQA ? params.qhead_per_khead_divmod.divide(block_row_start + row_offset) : block_row_start + row_offset;
+                     bool const valid = (row_logic < seqlen_info.seqlen_q);
+ 
+                     int const* src = src_base_common +
+-                                        row_offset * params.sparse_mask_fine_q_stride +
++                                        row_logic * params.sparse_mask_fine_q_stride +
+                                         word_idx;
+ 
+                     flash::cp_async_ca_zfill(stage_smem_base + i, src, valid);

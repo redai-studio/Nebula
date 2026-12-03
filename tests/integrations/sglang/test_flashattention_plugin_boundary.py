@@ -6,9 +6,10 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import nebula
+from nebula.algorithms.epic import EPICSetting
 
 
 NATIVE_ROOT = Path(importlib.util.find_spec("sglang").origin).parent
@@ -42,7 +43,10 @@ class NativeBackend:
         return args, kwargs
 
 
-namespace = {"dataclass": dataclass, "field": field, "NativeFlashAttentionBackend": NativeBackend}
+namespace = {
+    "dataclass": dataclass, "field": field, "EPICSetting": EPICSetting,
+    "NativeFlashAttentionBackend": NativeBackend,
+}
 exec(
     compile(
         ast.Module(
@@ -64,6 +68,206 @@ Backend = namespace["FlashAttentionPICBackend"]
 
 
 class FlashAttentionPluginBoundaryTest(unittest.TestCase):
+    def test_selected_row_cutoffs_share_kv_across_groups(self):
+        import torch
+        from nebula.integrations.sglang.attention.selected_prefix import build_selected_prefix
+
+        slots = torch.arange(8192)
+        groups = [(0, 62, 0, 64), (62, 64, 0, 660), (64, 1025, 0, 7641)]
+        ends, cu_q, cu_k, used = build_selected_prefix(groups, {0: slots}, enable_row_cutoff=True).row_cutoff
+        self.assertEqual(ends.tolist(), [*range(3, 65), 659, 660, *range(6681, 7642)])
+        self.assertEqual(cu_q.tolist(), [*range(0, 1025, 64), 1025])
+        self.assertEqual(cu_k.tolist(), [0] * 17 + [8192])
+        self.assertEqual(used.tolist(), ends[cu_q[1:].long() - 1].tolist())
+        self.assertTrue(all(t.dtype == torch.int32 and t.is_contiguous() for t in (ends, cu_q, cu_k, used)))
+        for candidates, contexts in ((groups[:1], {0: slots}), (groups, {0: slots, 1: slots}),
+                                    (groups, {0: slots[:8000]}), ([(0, 1024, 0, 1800), (1024, 1025, 0, 1100)], {0: slots})):
+            self.assertIsNone(build_selected_prefix(candidates, contexts, enable_row_cutoff=True).row_cutoff)
+        self.assertIsNone(build_selected_prefix(groups, {0: slots}).row_cutoff)
+
+    def test_dual_cutoff_preserves_both_softmax_partitions(self):
+        import sys
+        import torch
+        from nebula.integrations.sglang.attention.selected_prefix import _attend_row_cutoff, _row_cutoff_layout
+
+        # Two discontinuous Q groups. The first group starts at zero and has an empty prefix.
+        layout = _row_cutoff_layout([1, 3, 6, 8], 8, "cpu", split_counts=[2, 2])
+        self.assertEqual([t.tolist() for t in layout], [
+            [0, 0, 5, 5, 1, 3, 1, 3], [0, 2, 4, 6, 8], [0, 0, 0, 5, 8], [0, 5, 3, 3]])
+        q = torch.arange(4, dtype=torch.bfloat16).view(4, 1, 1)
+        slots = torch.arange(8)
+        kv = slots.to(q.dtype).view(8, 1, 1)
+        empty = torch.tensor([True, True, False, False])
+        partials = torch.arange(8, dtype=q.dtype).view(8, 1, 1)
+        lse = torch.arange(8, dtype=torch.float32).view(1, 8)
+        op = Mock(return_value=(partials, lse))
+        merge = Mock(side_effect=lambda prefix, lp, tail, lt: (prefix + tail, None))
+        target = torch.empty_like(q)
+        extension = SimpleNamespace(merge_state_v2=merge)
+        with patch("nebula.integrations.sglang.attention.indexed_fp8.prepare_fp8_qkv",
+                   return_value=((q, kv, kv), [torch.ones(1)] * 3)), patch.dict(sys.modules, {"sgl_kernel": extension}):
+            result = _attend_row_cutoff(op, q, kv, kv, slots, layout, 0.125, target, empty)
+        self.assertIs(result, target)
+        torch.testing.assert_close(op.call_args.args[0], q.repeat(2, 1, 1))
+        self.assertIs(op.call_args.args[1], kv)
+        self.assertIs(op.call_args.args[2], kv)
+        prefix, lp, tail, lt = merge.call_args.args
+        self.assertEqual(prefix.flatten().tolist(), [0, 0, 2, 3])
+        self.assertEqual(lp.flatten().tolist(), [float("-inf"), float("-inf"), 2, 3])
+        self.assertEqual(lt.flatten().tolist(), [4, 5, 6, 7])
+        torch.testing.assert_close(result, prefix + tail)
+
+    def test_selected_row_cutoff_dispatch_preserves_output_tail(self):
+        import sys
+        import torch
+        from nebula.integrations.sglang.attention.selected_prefix import attend_selected_prefix, build_selected_prefix
+
+        plan = build_selected_prefix([(0, 1024, 0, 8192)], {0: torch.arange(8192)}, enable_row_cutoff=True)
+        q = torch.empty((1024, 32, 128), dtype=torch.bfloat16)
+        kv = torch.empty((8192, 4, 128), dtype=q.dtype)
+        storage = torch.zeros((1025, 32, 128), dtype=q.dtype)
+        scales = tuple(torch.tensor([v]) for v in (1., 2., 3.))
+        layer = SimpleNamespace(scaling=0.125, logit_cap=0.)
+        kernel = Mock(side_effect=lambda *args: (args[-1].fill_(1), None))
+        varlen = Mock(side_effect=lambda **kw: (torch.zeros_like(kw["q"]), torch.zeros((32, len(kw["q"])))))
+        native = SimpleNamespace(merge_state_v2=lambda left, *args: (left, None))
+        with patch("nebula.integrations.sglang.attention.indexed_fp8.prepare_fp8_qkv",
+                   return_value=((q, kv, kv), scales)) as prepare, patch.dict(sys.modules, {"sgl_kernel": native}):
+            out = storage[:-1]
+            self.assertIs(attend_selected_prefix(None, plan, q, kv, kv, layer, 0, out,
+                                                 row_cutoff=kernel, row_cutoff_fp8=True), out)
+            self.assertTrue(torch.all(out == 1) and torch.all(storage[-1] == 0))
+            self.assertTrue(torch.equal(prepare.call_args.args[3], plan.prefix_table.flatten().long()))
+            ends, cq, ck, used = plan.row_cutoff
+            passed = kernel.call_args.args
+            self.assertTrue(all(actual is expected for actual, expected in zip(passed[:7], (q, kv, kv, cq, ck, used, ends))))
+            self.assertEqual(passed[7].shape, (16, 4))
+            self.assertEqual(passed[10:13], (64, layer.scaling, 1))
+            varlen.assert_not_called()
+            strided_q = torch.empty((1024, 32, 129), dtype=q.dtype)[:, :, :128]
+            for queries, target, splits, op in ((q, out, 2, kernel), (q, out, 0, None),
+                                                (strided_q, out, 0, kernel), (q, strided_q, 0, kernel)):
+                attend_selected_prefix(None, plan, queries, kv, kv, layer, splits, target, varlen_flash=varlen, row_cutoff=op)
+            self.assertEqual(varlen.call_count, 8)
+            kernel.assert_called_once()
+
+    def test_bf16_selected_rows_use_physical_slot_order_without_bitmap_or_descales(self):
+        import torch
+        from nebula.integrations.sglang.attention.selected_prefix import attend_selected_prefix, build_selected_prefix
+
+        for rows, width in ((153, 984), (320, 2048)):
+            with self.subTest(rows=rows, width=width):
+                slots = torch.arange(width - 1, -1, -1)
+                groups = [(0, rows, 0, width)]
+                plan = build_selected_prefix(groups, {0: slots}, enable_bf16_cutoff=True)
+                self.assertIsNone(build_selected_prefix(groups, {0: slots}, enable_row_cutoff=True).row_cutoff)
+                self.assertIsNone(build_selected_prefix(groups, {0: slots, 1: slots}, enable_bf16_cutoff=True).row_cutoff)
+                q = torch.empty((rows, 32, 128), dtype=torch.bfloat16)
+                keys = torch.arange(width, dtype=q.dtype)[:, None, None].expand(-1, 4, 128).contiguous()
+                values = -keys
+                storage = torch.zeros((rows + 1, 32, 128), dtype=q.dtype)
+                out = storage[:-1]
+                kernel = Mock(side_effect=lambda *args: (args[-1].fill_(1), None))
+                result = attend_selected_prefix(None, plan, q, keys, values, SimpleNamespace(scaling=0.125), 1, out,
+                                                row_cutoff=kernel)
+                self.assertIs(result, out)
+                self.assertTrue(torch.all(out == 1) and torch.all(storage[-1] == 0))
+                args = kernel.call_args.args
+                self.assertIs(args[0], q)
+                self.assertTrue(torch.equal(args[1], keys[slots]) and torch.equal(args[2], values[slots]))
+                self.assertEqual(args[6].tolist(), list(range(width - rows + 1, width + 1)))
+                self.assertEqual(args[7:10], (None, None, None))
+        for rows, width in ((319, 2048), (320, 2047), (1024, 8192)):
+            self.assertIsNone(build_selected_prefix([(0, rows, 0, width)], {0: torch.arange(width)},
+                                                    enable_bf16_cutoff=True).row_cutoff)
+
+    def test_stock_fa3_preserves_selected_positions_in_padded_fallback(self):
+        import sys
+        import torch
+        from nebula.integrations.sglang.attention.selected_prefix import attend_selected_prefix, build_selected_prefix
+
+        slots = torch.arange(6)
+        plan = build_selected_prefix([(0, 1, 0, 2), (1, 2, 0, 4)], {0: slots}, split_row_cutoff=True)
+        q = torch.tensor([1., 2.], dtype=torch.bfloat16).view(2, 1, 1)
+        kv = slots.to(q.dtype).view(6, 1, 1)
+        flash = Mock(side_effect=lambda **kwargs: (kwargs["q"], torch.zeros(1, len(kwargs["q"]))))
+        merge = Mock(side_effect=lambda prefix, lp, tail, lt: (prefix + tail, None))
+        with patch.dict(sys.modules, {"sgl_kernel": SimpleNamespace(merge_state_v2=merge)}):
+            output = attend_selected_prefix(
+                flash, plan, q, kv, kv, SimpleNamespace(scaling=1., logit_cap=0.), 1, None,
+            )
+        prefix, tail = (call.kwargs for call in flash.call_args_list)
+        self.assertFalse(prefix["causal"])
+        self.assertTrue(tail["causal"])
+        self.assertEqual(tail["q"].flatten().tolist(), [1., 0., 2.])
+        self.assertEqual(tail["page_table"].tolist(), [[1, 2, 3]])
+        torch.testing.assert_close(output, 2 * q)
+
+    def test_bf16_bitmap_tail_keeps_stock_prefix_and_exact_query_bounds(self):
+        import sys
+        import torch
+        from nebula.integrations.sglang.attention.selected_prefix import attend_selected_prefix, build_selected_prefix
+
+        slots = torch.tensor([5, 3, 4, 1, 0, 2])
+        plan = build_selected_prefix([(0, 1, 0, 2), (1, 2, 0, 4)], {0: slots}, split_row_cutoff=True)
+        q = torch.tensor([1., 2.], dtype=torch.bfloat16).view(2, 1, 1)
+        kv = torch.arange(6, dtype=q.dtype).view(6, 1, 1)
+        lse = torch.zeros(1, 2)
+        flash = Mock(return_value=(q, lse))
+        bitmap = Mock(return_value=(q, lse))
+        merge = Mock(side_effect=lambda prefix, lp, tail, lt: (prefix + tail, None))
+        with patch.dict(sys.modules, {"sgl_kernel": SimpleNamespace(merge_state_v2=merge)}):
+            output = attend_selected_prefix(
+                flash, plan, q, kv, kv, SimpleNamespace(scaling=1., logit_cap=0.), 1, None,
+                bitmap_tail=bitmap,
+            )
+        flash.assert_called_once()
+        self.assertFalse(flash.call_args.kwargs["causal"])
+        bitmap.assert_called_once()
+        query, keys, values, cu_q, used, table, mask, max_q, max_k, scale = bitmap.call_args.args
+        self.assertIs(query, q)
+        torch.testing.assert_close(keys, kv.unsqueeze(1))
+        torch.testing.assert_close(values, kv.unsqueeze(1))
+        self.assertEqual(cu_q.tolist(), [0, 2])
+        self.assertEqual(used.tolist(), [3])
+        self.assertEqual(table.tolist(), [[3, 4, 1]])
+        self.assertEqual(mask[:, 0].tolist(), [[1, 0, 0, 0], [3, 1, 0, 0]])
+        self.assertEqual((max_q, max_k, scale), (2, 3, 1.))
+        torch.testing.assert_close(output, 2 * q)
+
+    def test_checkpoint_row_cutoff_quantizes_selected_queries_and_writes_static_output(self):
+        import torch
+        from nebula.integrations.sglang.attention.selected_prefix import _row_cutoff_layout, attend_checkpoint_selected
+
+        # Two Q groups share one complete context, including the cached prefix.
+        slots = torch.arange(79, -1, -1)
+        q = torch.arange(70, dtype=torch.bfloat16)[:, None, None].expand(-1, 32, 128)
+        rows = torch.arange(70)[torch.arange(70) % 14 != 0]
+        keys = torch.empty((len(slots), 4, 128), dtype=q.dtype)
+        values = torch.empty_like(keys)
+        ends = (rows + 11).tolist()
+        layout = _row_cutoff_layout(ends, len(slots), q.device)
+        scales = [torch.tensor(1.)] * 3
+        storage = torch.full((len(q) + 1, 32, 128), -3., dtype=q.dtype)
+        out = storage[:-1]
+        kernel = Mock(side_effect=lambda *args: (args[0] + 1, None))
+        with patch("nebula.integrations.sglang.attention.indexed_fp8.prepare_fp8_qkv",
+                   side_effect=lambda packed, k, v, indices: ((packed, k, v), scales)) as prepare:
+            result = attend_checkpoint_selected(kernel, q, keys, values, slots, rows, layout, 0.125, out)
+        self.assertIs(result, out)
+        packed, k, v, indices = prepare.call_args.args
+        torch.testing.assert_close(packed, q[rows])
+        self.assertIs(k, keys)
+        self.assertIs(v, values)
+        torch.testing.assert_close(indices, slots)
+        cu_q, cu_k, used, actual_ends = kernel.call_args.args[3:7]
+        self.assertEqual((cu_q.tolist(), cu_k.tolist(), used.tolist(), actual_ends.tolist()),
+                         ([0, 64, 65], [0, 0, 80], [ends[63], ends[64]], ends))
+        expected = torch.zeros_like(q)
+        expected[rows] = q[rows] + 1
+        torch.testing.assert_close(out, expected)
+        self.assertTrue((storage[-1] == -3).all())
+
     def test_native_metadata_stays_independent_in_allocation_paths(self):
         native = named(NATIVE, "FlashAttentionBackend")
         factories = [
@@ -158,13 +362,13 @@ class FlashAttentionPluginBoundaryTest(unittest.TestCase):
                                 pic_algorithm=SimpleNamespace(settings=SimpleNamespace(correction_kind=kind)))
                             with self.subTest(graph_backend=graph_backend, captured_metadata=captured_metadata,
                                               mla=mla, tbo=tbo, kind=kind):
-                                self.assertEqual(backend.can_run_prefill_cuda_graph(batch),
-                                    not (graph_backend == "full" or captured_metadata or kind == "head"
-                                         or kind == "token" and (mla or graph_backend != "breakable")
-                                         or mla and (graph_backend == "tc_piecewise" or tbo)))
+                                expected = not (graph_backend == "full" or captured_metadata or kind == "head"
+                                                or kind == "token" and (mla or graph_backend != "breakable")
+                                                or mla and (graph_backend == "tc_piecewise" or tbo))
+                                self.assertEqual(backend.can_run_prefill_cuda_graph(batch), expected)
                                 if kind == "token":
                                     batch.pic_token_selection = object()
-                                    self.assertFalse(backend.can_run_prefill_cuda_graph(batch))
+                                    self.assertEqual(backend.can_run_prefill_cuda_graph(batch), expected)
                 self.assertTrue(backend.can_run_prefill_cuda_graph(SimpleNamespace()))
 
     def test_graph_capture_and_replay_release_the_eager_plan(self):
@@ -188,6 +392,55 @@ class FlashAttentionPluginBoundaryTest(unittest.TestCase):
             backend.num_splits = splits
             self.assertEqual(backend._pic_attention("q", ["k"], ["v"], layer, meta), "output")
             self.assertEqual(backend.flash_attn_varlen_func.call_args.kwargs["num_splits"], splits)
+
+    def test_epic_fp8_keeps_first_two_layers_and_one_causal_late_call(self):
+        class EPICSetting:
+            dummy_tokens, dummy_content = 0, None
+
+        q = MagicMock(shape=(1024, 4096), dtype="bf16", is_cuda=True)
+        q.view.return_value = MagicMock(shape=(1024, 32, 128))
+        kbuf = MagicMock(ndim=3, dtype="bf16", is_cuda=True)
+        kbuf.stride.return_value = 1
+        kbuf.__getitem__.return_value = MagicMock(shape=(8192, 4, 128))
+        fp8 = tuple(MagicMock() for _ in range(3))
+        prepare = Mock(return_value=(fp8, tuple(MagicMock() for _ in range(3))))
+        backend = Backend.__new__(Backend)
+        backend.num_splits, backend.has_swa = 1, False
+        backend.req_to_token_pool = SimpleNamespace()
+        backend.token_to_kv_pool = SimpleNamespace(get_kv_buffer=lambda _: (kbuf, kbuf))
+        backend.flash_attn_with_kvcache = Mock()
+        backend.flash_attn_varlen_func = Mock()
+        meta = backend.pic_forward_metadata = namespace["FlashAttentionPICMetadata"]()
+        meta.pic_gqa_page_table, meta.pic_cu_seqlens_q = object(), Mock()
+        meta.pic_cu_seqlens_q.numel.return_value = 4
+        meta.pic_cu_seqlens_k, meta.pic_cache_seqlens = object(), object()
+        meta.pic_max_seqlen_q = 512
+        meta.pic_kv_gather_slots = Mock()
+        meta.pic_kv_gather_slots.numel.return_value = 8192
+        batch = SimpleNamespace(batch_size=1, pic_algorithm=SimpleNamespace(settings=EPICSetting()))
+        layer = SimpleNamespace(layer_id=0, head_dim=128, v_head_dim=128,
+            tp_q_head_num=32, tp_k_head_num=4, logit_cap=0, sliding_window_size=-1, scaling=0.125)
+        torch = SimpleNamespace(bfloat16="bf16", float16="fp16", float32="fp32",
+            cuda=SimpleNamespace(get_device_capability=lambda _: (9, 0)))
+        package = "nebula.integrations.sglang.attention"
+        with patch.dict(namespace, torch=torch, EPICSetting=EPICSetting, __package__=package), patch.dict(
+            "sys.modules", {package + ".indexed_fp8": SimpleNamespace(prepare_fp8_qkv=prepare)}
+        ):
+            for layer_id in (0, 1, 2):
+                layer.layer_id = layer_id
+                backend._forward_extend_pic_gqa(q, None, None, layer, batch, False)
+            self.assertEqual(backend.flash_attn_with_kvcache.call_count, 2)
+            self.assertEqual(backend.flash_attn_varlen_func.call_count, 1)
+            prepare.assert_called_once_with(q.view.return_value, kbuf, kbuf, meta.pic_kv_gather_slots)
+            args = backend.flash_attn_varlen_func.call_args.kwargs
+            self.assertEqual((args["q"], args["k"], args["v"]), fp8)
+            self.assertTrue(args["causal"])
+            self.assertIs(args["cu_seqlens_k"], meta.pic_cu_seqlens_k)
+            self.assertIs(args["seqused_k"], meta.pic_cache_seqlens)
+            self.assertEqual(args["num_splits"], 1)
+            batch.pic_algorithm.settings.dummy_tokens = 4
+            backend._forward_extend_pic_gqa(q, None, None, layer, batch, False)
+            self.assertEqual(backend.flash_attn_varlen_func.call_count, 1)
 
 
     def test_pic_shared_read_snapshot_guards_and_preparation(self):

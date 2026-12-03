@@ -13,6 +13,7 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "tools" / "install.py"
+ATTENTION_SOURCE = Path("python/nebula/integrations/sglang/attention/csrc")
 
 
 @pytest.fixture
@@ -118,6 +119,17 @@ def test_dry_run_shows_pinned_builds_without_creating_environment(tmp_path):
     assert "maturin" in result.stdout and "--release" in result.stdout
     assert "[patch.crates-io]" in result.stdout and "nebula-dynamo = { path =" in result.stdout
     assert "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=" in result.stdout
+    assert "--reinstall-package sglang-kernel" in result.stdout
+    assert str(ROOT / ATTENTION_SOURCE) in result.stdout
+    assert str(target / "build/pic_attention") in result.stdout
+    assert "--target nebula_rowcut nebula_bitmap --parallel" in result.stdout
+    assert "--component nebula_rowcut --prefix" in result.stdout
+    assert "--component nebula_bitmap --prefix" in result.stdout
+    assert "import sgl_kernel.flash_attn" in result.stdout
+    assert "load_rowcut()" in result.stdout
+    assert "load_bitmap_tail()" in result.stdout
+    assert "SGL_KERNEL_ENABLE_FA3" not in result.stdout
+    assert "sgl_kernel.rowcut_ops" not in result.stdout
     assert "etcd-v3.5.34-linux-amd64.tar.gz" in result.stdout
     assert "nats-server-v2.14.8-linux-amd64.tar.gz" in result.stdout
 
@@ -218,6 +230,8 @@ def test_installer_exports_native_paths_for_builds_and_activated_workers(install
         if command[0] == "nvcc":
             return "Cuda compilation tools, release 13.0, V13.0.88"
         if kwargs.get("capture"):
+            if "sysconfig.get_path" in str(command[-1]):
+                return json.dumps([str(target / "torch/share/cmake"), str(target / "site-packages")])
             return json.dumps(paths)
         if Path(command[0]).name == "maturin":
             wheels = command[command.index("--out") + 1]
@@ -234,6 +248,10 @@ def test_installer_exports_native_paths_for_builds_and_activated_workers(install
     monkeypatch.setattr(installer, "checkout", lambda *a, **kw: None)
     project = tmp_path / "project"
     (project / "requirements").mkdir(parents=True)
+    (project / ATTENTION_SOURCE).mkdir(parents=True)
+    for patch_name in ("fa3-rowcut.patch", "fa3-packgqa-mask.patch"):
+        path = ATTENTION_SOURCE / patch_name
+        (project / path).write_bytes((ROOT / path).read_bytes())
     versions = json.loads((ROOT / "requirements/versions.json").read_text())
     versions["services"] = service_downloads
     (project / "requirements/versions.json").write_text(json.dumps(versions))

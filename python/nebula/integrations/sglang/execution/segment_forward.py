@@ -5,6 +5,7 @@ and use separately owned temporary slots, never request-level or published KV.
 """
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass, replace
 
 import torch
@@ -100,6 +101,55 @@ def linear_segment_slots(req):
     return sorted(spans, key=lambda span: span[:2])
 
 
+def _dense_score_forward(batch, forward_batch, logical_lengths, dummy_ids):
+    """Build a warm scoring suffix from the request's native ID and slot buffers."""
+    device = forward_batch.input_ids.device
+    pool = batch.req_to_token_pool
+    works, ranges, ids = [], [], []
+    row = 0
+    for index, (req, length) in enumerate(zip(batch.reqs, logical_lengths)):
+        if not independent_hit_segments(req) or cache_only_compile_spans(req):
+            return None
+        start = scoring_suffix_start(req)
+        if not 0 <= start < length <= pool.req_to_token.shape[1]:
+            return None
+        cursor = start
+        seams = cold_recompute_tokens(req, getattr(forward_batch, "pic_algorithm", None),
+            has_state=getattr(pool, "mamba_allocator", None) is not None)
+        for span, role, local, kind, real, _ in segment_forward_rows(
+            req, set(req.pic_miss_segments), seams, score_start=start, dummy_ids=dummy_ids,
+        ):
+            if kind != "score" or span[0] != cursor or span[1] <= cursor or real != range(*span):
+                return None
+            end = row + len(real)
+            works.append(SegmentWork(index, span, role, local, kind, row, row, end, tuple(real)))
+            row, cursor = end, span[1]
+        if cursor != length:
+            return None
+        fill = req.get_fill_ids()
+        if not isinstance(fill, array) or fill.typecode != "q" or len(fill) < length:
+            return None
+        # SGLang owns a fresh int64 array for this request's fill IDs.
+        ids.append(torch.frombuffer(fill, dtype=torch.int64, count=length - start,
+                                    offset=start * fill.itemsize))
+        ranges.append((req.kv.req_pool_idx, start, length))
+    if not ranges or len(ranges) != len(batch.reqs):
+        return None
+    positions = [torch.arange(start, end, device=device, dtype=torch.int64) for _, start, end in ranges]
+    locations = [pool.req_to_token[slot, start:end] for slot, start, end in ranges]
+    lengths = [end - start for _, start, end in ranges]
+    for req in batch.reqs:
+        req._pic_independent_compile_spans = set()
+    if len(ranges) == 1:
+        input_ids, pos = ids[0], positions[0]
+        out = locations[0].to(dtype=forward_batch.out_cache_loc.dtype, copy=True)
+    else:
+        input_ids, pos = torch.cat(ids), torch.cat(positions)
+        out = torch.cat(locations).to(forward_batch.out_cache_loc.dtype)
+    return SegmentForward(input_ids.to(device=device, dtype=forward_batch.input_ids.dtype,
+                                       non_blocking=True), pos, out, lengths, works)
+
+
 def build_segment_forward(batch, forward_batch, *, score_hits=False):
     """Compile misses locally; optionally score a dense link view before selection."""
     device = forward_batch.input_ids.device
@@ -107,6 +157,10 @@ def build_segment_forward(batch, forward_batch, *, score_hits=False):
     dummy_ids = cache.dummy_token_ids
     tokens, positions, locations, works, lengths = [], [], [], [], []
     logical_lengths = forward_batch.seq_lens_cpu.tolist()
+    if score_hits:
+        plan = _dense_score_forward(batch, forward_batch, logical_lengths, dummy_ids)
+        if plan is not None:
+            return plan
     for request_index, (req, logical_length) in enumerate(zip(batch.reqs, logical_lengths)):
         base = len(tokens)
         req._pic_independent_compile_spans = set()
