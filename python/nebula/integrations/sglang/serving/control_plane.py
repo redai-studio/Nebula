@@ -17,6 +17,17 @@ def dispatch_handle_envelope(scheduler, target_instance_id, handles):
     log_pic_perf("envelope_post", handles[0].get("room", ""), n=len(handles), sync=0)
 
 
+def mark_remote_handles(scheduler, messages):
+    pending = getattr(scheduler, "_pic_scatter_pending", {})
+    for message in messages:
+        if isinstance(message, PicScatterEnvelopeOut):
+            for handle in message.handles:
+                if "dst_kv_indices" in handle and not handle.get("skip_transfer"):
+                    info = pending.get((handle["room"], handle["seg_index"]))
+                    if info is not None:
+                        info["_pic_sent_to_rpc"] = True
+
+
 def emit_pic_compute_done_once(scheduler, req):
     # An exact home-takeover fence can own source wire metadata before its Req arrives.
     if isinstance(req, dict):

@@ -54,11 +54,61 @@ def test_control_intake_runs_before_native_forward_once(monkeypatch):
     assert native.Scheduler.__dict__["run_batch"] is not original
     scheduler = native.Scheduler.__new__(native.Scheduler)
     scheduler._pic_prefill_control_intake = lambda batch: events.append(("intake", batch))
+    scheduler._pic_prepare_pd_transfer_indices = lambda batch: events.append(("indices", batch))
     batch, proxy = object(), object()
     for args, kwargs in (((), {}), ((proxy,), {}), ((), {"pp_proxy_tensors": proxy})):
         events.clear()
         assert scheduler.run_batch(batch, *args, **kwargs) is result
-        assert events == [("intake", batch), ("forward", batch, args, kwargs)]
+        assert events == [("intake", batch), ("indices", batch), ("forward", batch, args, kwargs)]
+
+
+@pytest.mark.parametrize("case", [
+    "ordinary", "combine", "mamba", "scatter", "partial", "retracted",
+    "dynamic_kv", "dynamic_state", "extra_state", "sparse", "checksum",
+    "no_host_ordinary", "no_host_mamba_combine",
+])
+def test_final_pd_indices_only_snapshot_stable_rows(monkeypatch, case):
+    import torch
+    from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+    from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from nebula.integrations.sglang.cache.uni_cache import UniCache
+    from nebula.integrations.sglang.serving import scheduler
+
+    monkeypatch.setattr(scheduler, "get_parallel", lambda: NS(pp_size=1, attn_cp_size=1, dcp_size=1, tp_size=2))
+    monkeypatch.setattr("sglang.srt.utils.common.async_d2h", torch.clone)
+    req = NS(kv=NS(req_pool_idx=1), is_pic_combine=case in ("combine", "no_host_mamba_combine"),
+             pic_scatter_single_seg=case == "scatter", pending_bootstrap=False,
+             is_retracted=False, retracted_stain=case == "retracted", finished=lambda: False,
+             to_finish=None, discard_output_reason=None, inflight_middle_chunks=0,
+             extend_batch_idx=1, extend_end=2 if case == "partial" else 3, origin_input_ids=[1, 2, 3],
+             _pic_pd_transfer_indices="stale")
+    pool = NS(req_to_token=torch.tensor([[0, 0, 0], [29, 8, 73]]),
+              req_index_to_mamba_index_mapping=torch.tensor([7, 19]),
+              mamba_translate_is_fusable=True, mamba_v2p_table=object() if case == "dynamic_state" else None)
+    state_types = [StateType.MAMBA] if case in ("mamba", "dynamic_state", "no_host_mamba_combine") else []
+    if case == "extra_state":
+        state_types.append(StateType.SWA)
+    translation = (lambda self, x: x + 1) if case == "dynamic_kv" else BaseTokenToKVPoolAllocator.translate_kv_indices_for_transfer
+    alloc = type("Allocator", (), {"translate_kv_indices_for_transfer": translation})()
+    owner = NS(disaggregation_mode=DisaggregationMode.PREFILL, device="cuda",
+               tree_cache=object.__new__(UniCache), enable_overlap=True, is_generation=True,
+               kv_checksum_computer=object() if case == "checksum" else None,
+               req_to_token_pool=pool, token_to_kv_pool_allocator=alloc,
+               disagg_prefill_bootstrap_queue=NS(kv_manager=NS(kv_args=NS(state_types=state_types))))
+    owner.tree_cache.pic = NS(_hicache_controller=None if case.startswith("no_host_") else object())
+    batch = NS(reqs=[req], forward_mode=ForwardMode.EXTEND, spec_algorithm=NS(is_none=lambda: True),
+               is_dllm=lambda: False, model_config=NS(is_encoder_decoder=False),
+               hisparse_coordinator=object() if case == "sparse" else None)
+    scheduler.NebulaSchedulerMixin._pic_prepare_pd_transfer_indices(owner, batch)
+    if case not in ("ordinary", "combine", "mamba", "no_host_mamba_combine"):
+        assert not hasattr(req, "_pic_pd_transfer_indices")
+        return
+    kv, state = req._pic_pd_transfer_indices
+    pool.req_to_token.fill_(0)
+    assert kv.tolist() == [29, 8, 73]
+    assert state.item() == 19 if state_types else state is None
 
 
 @pytest.fixture

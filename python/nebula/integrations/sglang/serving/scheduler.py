@@ -25,10 +25,57 @@ logger = logging.getLogger(__name__)
 
 def run_batch(original, self, batch, *args, **kwargs):
     self._pic_prefill_control_intake(batch)
+    self._pic_prepare_pd_transfer_indices(batch)
     return original(self, batch, *args, **kwargs)
 
 
 class NebulaSchedulerMixin:
+    def _pic_prepare_pd_transfer_indices(self, batch):
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.utils.common import async_d2h
+        from nebula.integrations.sglang.cache.uni_cache import UniCache
+
+        if self.disaggregation_mode != DisaggregationMode.PREFILL or batch.forward_mode != ForwardMode.EXTEND:
+            return
+        for req in batch.reqs:
+            req.__dict__.pop("_pic_pd_transfer_indices", None)
+        if (type(self.tree_cache) is not UniCache or not self.enable_overlap
+                or not self.is_generation or self.device != "cuda"
+                or not batch.spec_algorithm.is_none() or batch.is_dllm()
+                or batch.model_config.is_encoder_decoder or batch.hisparse_coordinator is not None
+                or self.kv_checksum_computer is not None):
+            return
+        parallel = get_parallel()
+        pool = self.req_to_token_pool
+        allocator = self.token_to_kv_pool_allocator
+        if (parallel.pp_size != 1 or parallel.attn_cp_size != 1 or parallel.dcp_size != 1
+                or type(allocator).translate_kv_indices_for_transfer
+                is not BaseTokenToKVPoolAllocator.translate_kv_indices_for_transfer):
+            return
+        state = self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
+        if state and (state != [StateType.MAMBA] or not getattr(pool, "mamba_translate_is_fusable", False)
+                      or pool.mamba_v2p_table is not None):
+            return
+        host_enabled = self.tree_cache.pic._hicache_controller is not None
+        for req in batch.reqs:
+            if not host_enabled and not (state and getattr(req, "is_pic_combine", False)):
+                continue
+            if (getattr(req, "pic_scatter_single_seg", False) or req.pending_bootstrap
+                    or req.is_retracted or req.retracted_stain or req.finished() or req.to_finish is not None
+                    or req.discard_output_reason is not None or req.inflight_middle_chunks
+                    or req.extend_batch_idx != 1 or req.extend_end != len(req.origin_input_ids)):
+                continue
+            idx = req.kv.req_pool_idx
+            # Native forward waits on this schedule stream. Its result copy_done
+            # fences these snapshots before the final PD send can read the row.
+            req._pic_pd_transfer_indices = (
+                async_d2h(pool.req_to_token[idx, :req.extend_end]),
+                async_d2h(pool.req_index_to_mamba_index_mapping[idx]) if state else None,
+            )
+
     def _pic_prefill_control_intake(self, batch):
         from sglang.srt.disaggregation.utils import DisaggregationMode
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -115,6 +162,9 @@ class NebulaSchedulerMixin:
             )
 
     def maybe_send_cached_prefix_chunk(self, req):
+        if getattr(req, "_pic_loading_hit_spans", ()):
+            # The ordinary post-forward PD send owns these layer-fenced slots.
+            return
         if getattr(req, "pic_owned_hit_slots", None):
             import torch
             from sglang.srt.environ import envs
@@ -286,6 +336,9 @@ class NebulaSchedulerMixin:
             and _attn_tp_gt1(self)
         )
 
+        pic = getattr(self.tree_cache, "pic", None)
+        idle_ack = getattr(pic, "_pic_idle_load_ack", None)
+        idle_busy = idle_ack is not None and not idle_ack.finish_event.query()
         if pic_tp_lockstep:
             import torch
 
@@ -298,30 +351,73 @@ class NebulaSchedulerMixin:
                 for entry in (self.__dict__.get("_pic_combine_parked") or [])
                 if entry["req"].bootstrap_room is not None
             }
-            active = torch.tensor([bool(mine or local_rooms)], dtype=torch.int32, device="cpu")
+            has_host = pic is not None and pic._hicache_controller is not None
+            reserved = {}
+            reserve_error = None
+            if has_host:
+                try:
+                    reserved = pic.reserve_home_hits(self)
+                except Exception as exc:
+                    reserve_error = exc
+            active = torch.tensor([bool(mine or local_rooms or reserve_error), idle_busy],
+                                  dtype=torch.int32, device="cpu")
             dist.all_reduce(active, op=dist.ReduceOp.MAX, group=self.attn_tp_cpu_group)
+            has_rooms_or_control, idle_busy = active.tolist()
             gathered = [([], set())]
-            if active.item():
+            if has_rooms_or_control:
                 gathered = [None] * dist.get_world_size(self.attn_tp_cpu_group)
-                dist.all_gather_object(gathered, (mine, local_rooms), group=self.attn_tp_cpu_group)
-            rooms = sorted(set.intersection(*(rank_rooms for _, rank_rooms in gathered)))
+                payload = (mine, local_rooms)
+                if has_host:
+                    # All shards must restore the same span and state components.
+                    layouts = {(key, len(reload.kv), reload.state is not None)
+                               for key, reload in reserved.items()}
+                    payload += (layouts, reserve_error is not None)
+                dist.all_gather_object(gathered, payload, group=self.attn_tp_cpu_group)
+            rooms = sorted(set.intersection(*(payload[1] for payload in gathered)))
+            common_keys = []
+            if has_host and has_rooms_or_control:
+                if any(payload[3] for payload in gathered):
+                    pic.finish_tp_home_hits(reserved, (), self.attn_tp_cpu_group)
+                    raise RuntimeError("PIC early reload reservation failed on a TP shard") from reserve_error
+                common_keys = sorted(key for key, _, _ in
+                                     set.intersection(*(payload[2] for payload in gathered)))
             if get_parallel().attn_tp_rank == 0:
-                out_q = rest + [env for rank_envs, _ in gathered for env in rank_envs]
+                out_q = rest + [env for payload in gathered for env in payload[0]]
             else:
                 # scatter envelopes escape only from rank 0 (union above);
                 # non-rank-0 keeps just its residency deltas (a no-op send anyway).
                 out_q = rest
 
+        if idle_ack is not None:
+            from nebula.integrations.sglang.serving.admission import _reap_idle_host_load
+
+            _reap_idle_host_load(pic, peers_ready=not idle_busy)
         if out_q:
             self.ipc_channels.send_to_tokenizer.send_output(
                 PicControlBatchOut(items=out_q)
             )
+            # Only envelopes handed to the independently running RPC sender qualify.
+            if coalescing and getattr(self.tree_cache, "_hicache_controller", None) is not None:
+                from nebula.integrations.sglang.serving.control_plane import mark_remote_handles
+
+                mark_remote_handles(self, out_q)
 
         # Room intersection and handle envelopes share the same unconditional TP vote.
         if pic_tp_lockstep:
             from nebula.integrations.sglang.transfer.scatter_xfer import _release_combines_lockstep
 
-            _release_combines_lockstep(self, rooms)
+            waiting = _release_combines_lockstep(self, rooms)
+            if has_host:
+                from nebula.integrations.sglang.serving.control_plane import mark_remote_handles
+
+                # Rank zero sent all envelopes before the lockstep room vote;
+                # each rank owns only its local shard's destination handles.
+                mark_remote_handles(self, mine)
+                remaining = [key for key in common_keys if key[0] in waiting]
+                pic.finish_tp_home_hits(reserved, remaining, self.attn_tp_cpu_group)
+        elif coalescing and getattr(pic, "_home_reload_intent", None):
+            # drain_transfers already handled arrivals and released ready rooms.
+            pic.submit_parked_home_hits(self)
 
         if not coalescing:
             self._pic_retire_cached_hits()
@@ -363,17 +459,32 @@ class NebulaSchedulerMixin:
             and not getattr(req, "inflight_middle_chunks", 0)
         )
 
-    def _pic_scatter_hit(self, req: Req):
-        if not self._pic_scatter_fresh(req):
-            return False
+    def _pic_scatter_hit(self, req: Req, *, agree_tp=False):
         from sglang.srt.mem_cache.unified_cache.components.base import (
             get_and_increase_time_counter,
         )
 
-        seg_hash = self.tree_cache.segment_key(req, (0, len(req.origin_input_ids)))
         # Raw lookup deliberately serves host-only entries in place via
         # scatter_xfer._fire_write; prefix matching would promote them to device.
-        entry = self.tree_cache._entries.get(seg_hash)
+        entry = None
+        if self._pic_scatter_fresh(req):
+            seg_hash = self.tree_cache.segment_key(req, (0, len(req.origin_input_ids)))
+            entry = self.tree_cache._entries.get(seg_hash)
+        if agree_tp:
+            import torch
+            import torch.distributed as dist
+
+            # Ingress is broadcast to every shard. Vote before taking a hit
+            # hold or choosing between retirement and a model forward.
+            count = torch.tensor(int(entry is not None), dtype=torch.int32, device="cpu")
+            dist.all_reduce(count, op=dist.ReduceOp.SUM, group=self.attn_tp_cpu_group)
+            hits = count.item()
+            if hits != dist.get_world_size(self.attn_tp_cpu_group):
+                if hits:
+                    # The scatter request has one local span, independent of
+                    # the original combine's segment number. Bypass radix too.
+                    req.__dict__.setdefault("_pic_recompute_segments", set()).add(0)
+                return False
         if entry is None:
             return False
         entry.lock_ref += 1  # hit-hold until tick-driven retire
@@ -596,8 +707,12 @@ class NebulaSchedulerMixin:
         # PIC Scatter: 单段子请求做普通本地 prefill，绕过 PD bootstrap（不发真 decode）。
         # ponytail: scatter 子请求与原生 PD 请求互斥（前者带 single_seg），不影响后者路由。
         if getattr(req, "pic_scatter_single_seg", False):
-            if not is_retracted and self._pic_scatter_hit(req):
-                return True
+            if not is_retracted:
+                from nebula.integrations.sglang.transfer.scatter_xfer import _attn_tp_gt1
+
+                agree_tp = self.disaggregation_mode == DisaggregationMode.PREFILL and _attn_tp_gt1(self)
+                if self._pic_scatter_hit(req, agree_tp=agree_tp):
+                    return True
             req.time_stats.set_wait_queue_entry_time()
             self.waiting_queue.append(req)
             return True

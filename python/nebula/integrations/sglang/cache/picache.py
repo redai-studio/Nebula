@@ -50,6 +50,17 @@ def pic_global_segments(req):
 
 
 @dataclass
+class _HostReload:
+    entry: SegmentEntry
+    kv: torch.Tensor
+    state: Optional[torch.Tensor]
+    state_slot: Optional[int]
+    layers: Any = None
+    completion: Any = None
+    safe_to_free: bool = True
+
+
+@dataclass
 class SegmentEntry:
     """One cached segment's footprint.
 
@@ -188,6 +199,7 @@ class PICache(BasePrefixCache):
         # never use it. _pic_pending maps sentinel -> (entry, kind, pinned_device_slots).
         self._pic_pending: Dict[int, tuple] = {}
         self._pic_sentinel = -1000
+        self._early_loads = {}
 
         self._active_kv_reqs = {}
         self._entries: Dict[bytes, SegmentEntry] = {}
@@ -371,7 +383,13 @@ class PICache(BasePrefixCache):
             self._pic_synced_write_acks.remove(ack_id)
             return
         entry, kind, pinned = self._pic_pending.pop(ack_id)
-        if kind == "write":
+        if kind in ("load", "early_load"):
+            self._early_loads.pop(ack_id, None)
+        if kind == "early_load":
+            if entry.seg_token_hash is not None:
+                self._emit_residency(entry.seg_token_hash, "store", entry.is_replica, tier="device")
+            release_segment_lock(self, entry)
+        elif kind == "write":
             # ONLY safe point to free the device source of a demote write-back
             # (spec §4.3): DMA done, source slot can be reclaimed. Then finalize
             # the entry to host-only (device-absent) and add it to the host-LRU —
@@ -563,6 +581,294 @@ class PICache(BasePrefixCache):
             return
         self._hicache_controller.start_writing()
 
+    def _parked_host_hits(self, scheduler):
+        pending = getattr(scheduler, "_pic_scatter_pending", {})
+        for parked in getattr(scheduler, "_pic_combine_parked", ()):
+            req = parked["req"]
+            holds = req._pic_combine_hold_hashes
+            if parked.get("aborted") or not holds:
+                continue
+            if not any(
+                (info := pending.get((item["room"], item["seg_index"])))
+                and info.get("_pic_sent_to_rpc") and info["combine_hold_hashes"] is holds
+                and not info.get("aborted") and not info.get("terminal_error")
+                for item in req.pic_combine
+            ):
+                continue
+            for key in dict.fromkeys(holds):
+                entry = self._entries.get(key)
+                if entry is not None and entry.lock_ref > 0 and self._host_only(entry):
+                    yield req, entry
+
+    def stage_home_hits(self):
+        from sglang.srt.runtime_context import get_parallel
+
+        self.__dict__.pop("_home_reload_intent", None)
+        scheduler_ref = getattr(self, "_pic_scheduler", None)
+        adder_ref = getattr(self, "_pic_prefill_adder", None)
+        scheduler = scheduler_ref() if scheduler_ref is not None else None
+        adder = adder_ref() if adder_ref is not None else None
+        if scheduler is None or adder is None or not adder.can_run_list:
+            return
+        if scheduler.device != "cuda" or adder.is_hybrid_swa or not getattr(
+            scheduler, "_pic_combine_parked", ()
+        ):
+            return
+        parallel = get_parallel()
+        if any(size != 1 for size in (parallel.pp_size, parallel.dp_size, parallel.attn_cp_size)):
+            return
+        if ((parallel.tp_size == 1 and not scheduler._pic_scatter_coalescing_enabled())
+                or parallel.dcp_size != 1):
+            return
+
+        # The admitted batch has not launched. Only snapshot its spare budget;
+        # allocation and H2D belong after its forward and result copy submissions.
+        candidates = {(req.bootstrap_room, entry.seg_hash): entry
+                      for req, entry in self._parked_host_hits(scheduler)}
+        if candidates:
+            has_state = any(e.mamba_host_value is not None for e in candidates.values())
+            tokens, slots = self._host_reload_budget(adder, has_state)
+            # prepare_for_extend will charge this batch's immediate allocation
+            # before the next drain. Only its remaining headroom is still owed.
+            headroom = max(0, adder.memory_budget.total_offset - adder.memory_budget.current_offset)
+            self._home_reload_intent = (set(candidates), tokens, slots,
+                                        adder._mamba_slot_cost, headroom)
+
+    def _host_reload_budget(self, adder, has_state):
+        allocator = self._hicache_controller.mem_pool_device_allocator
+        full = getattr(allocator, "full_attn_allocator", allocator)
+        budget = adder.memory_budget
+        headroom = max(budget.current_offset, budget.total_offset)
+        tokens = min(full.available_size() - headroom, budget.remaining_current,
+                     budget.remaining_total)
+        slots = 0
+        if has_state:
+            allocator = self.mamba_allocator
+            physical = getattr(allocator, "_multi_ended_allocator", allocator)
+            slots = physical.available_size() - sum(
+                adder._pic_request_mamba_slots(req) for req in adder.can_run_list
+            )
+        return tokens, slots
+
+    def _reserve_host_hit(self, entry, tokens, slots, state_cost, headroom):
+        allocator = self._hicache_controller.mem_pool_device_allocator
+        full = getattr(allocator, "full_attn_allocator", allocator)
+        n_tokens = entry.host_value.numel()
+        has_state = entry.mamba_host_value is not None
+        cost = n_tokens + (state_cost if has_state else 0)
+        if (n_tokens % full.page_size or cost > min(tokens, full.available_size() - headroom)
+                or (has_state and slots < 1)):
+            return None
+        kv = state = None
+        try:
+            state_slot = None
+            if has_state:
+                physical = getattr(self.mamba_allocator, "_multi_ended_allocator", self.mamba_allocator)
+                if physical.available_size() < 1:
+                    return None
+                state = self.mamba_allocator.alloc(1)
+                if state is None:
+                    return None
+                state_slot = int(state.item())
+            # Mamba allocation can change the actual FULL capacity.
+            if full.available_size() - headroom < n_tokens:
+                return None
+            kv = full.alloc(n_tokens)
+            if kv is None:
+                return None
+            result = _HostReload(entry, kv, state, state_slot)
+            kv = state = None
+            return result
+        finally:
+            if kv is not None:
+                full.free(kv)
+            if state is not None:
+                self.mamba_allocator.free(state)
+
+    def _copy_host_hit(self, reload):
+        from sglang.srt.managers.cache_controller import CacheOperation, LayerLoadingEvent
+        from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+
+        cc = self._hicache_controller
+        host = reload.entry.host_value
+        sides = ([PoolTransfer(name=PoolName.MAMBA, device_indices=reload.state,
+                               host_indices=host.new_tensor([reload.entry.mamba_host_value]))]
+                 if reload.state is not None else None)
+        op = CacheOperation(host, reload.kv, node_id=-1, pool_transfers=sides)
+        transfers = cc._l2_load_transfers(*cc._move_op_indices(op))
+        stream = cc.l2_transfer_engine.host_to_device_stream
+        if cc.load_fence_stream is not None:
+            stream.wait_stream(cc.load_fence_stream)
+        reload.layers = LayerLoadingEvent(cc.transfer_layer_id_max)
+        reload.safe_to_free = False
+        try:
+            reload.completion = cc.l2_transfer_engine.submit_host_to_device(
+                transfers, transfer_layer_id_max=cc.transfer_layer_id_max,
+                on_layer_done=reload.layers.complete,
+            )
+            cc.mem_pool_device_allocator.set_hicache_transfer_done_event(
+                (id(cc), "pic_early_h2d"), reload.completion.finish_event
+            )
+        except Exception:
+            # CUDA can fail after submitting some layers. Retire their destinations
+            # only after the stream is known idle, or leave them quarantined.
+            stream.synchronize()
+            reload.safe_to_free = True
+            raise
+
+    def _publish_host_hit(self, reload):
+        from sglang.srt.managers.cache_controller import HiCacheAck
+
+        cc = self._hicache_controller
+        entry = reload.entry
+        sentinel = self._next_sentinel()
+        completion = reload.completion
+        cc.ack_load_queue.append(HiCacheAck(
+            start_event=completion.start_event, finish_event=completion.finish_event,
+            node_ids=[sentinel], num_tokens=len(reload.kv),
+            timing_enabled=completion.timing_enabled,
+        ))
+        self._early_loads[sentinel] = reload.layers
+        self._pic_pending[sentinel] = (entry, "early_load", None)
+        # Matching can use these slots now with a per-layer dependency. Scatter
+        # uses the complete Host copy until the shared controller reaps this ACK.
+        entry.lock_ref += 1
+        reload.kv._pic_load_ack = sentinel
+        entry.full_kv_slots = reload.kv
+        entry.mamba_state_slot = reload.state_slot
+
+    def early_load_consumer(self, native_index):
+        if native_index >= 0 or not self._early_loads:
+            return native_index
+        adder_ref = self.__dict__.get("_pic_prefill_adder")
+        adder = adder_ref() if adder_ref is not None else None
+        if adder is None:
+            return native_index
+        # All H2D operations share one stream. Select the latest *submitted*
+        # match, including demand loads started without an admitted batch.
+        wanted = {
+            ack for req in adder.can_run_list
+            for entry in (getattr(req, "pic_segment_entries", None) or {}).values()
+            if (ack := getattr(entry.full_kv_slots, "_pic_load_ack", None)) in self._early_loads
+        }
+        return next((layers for ack, layers in reversed(self._early_loads.items())
+                     if ack in wanted), native_index)
+
+    def track_idle_load(self, native_index):
+        from sglang.srt.managers.cache_controller import LayerLoadingEvent
+
+        cc = self._hicache_controller
+        layers = cc.layer_done_counter.events[native_index]
+        # No batch owns this index. Keep its actual events for future readers
+        # and leave a fresh slot for the producer ring to recycle.
+        cc.layer_done_counter.events[native_index] = LayerLoadingEvent(cc.transfer_layer_id_max)
+        for ack in cc.ack_load_queue[-1].node_ids:
+            self._early_loads[ack] = layers
+
+    def _free_host_reload(self, reload):
+        if reload.entry.full_kv_slots is reload.kv:
+            return
+        if not reload.safe_to_free and reload.completion is not None:
+            # A peer failed submission before the TP group could publish. Only
+            # this fatal rollback waits for already submitted private copies.
+            reload.completion.finish_event.synchronize()
+            reload.safe_to_free = True
+        if reload.safe_to_free:
+            allocator = self._hicache_controller.mem_pool_device_allocator
+            getattr(allocator, "full_attn_allocator", allocator).free(reload.kv)
+            if reload.state is not None:
+                self.mamba_allocator.free(reload.state)
+
+    def submit_parked_home_hits(self, scheduler):
+        reserved = self.reserve_home_hits(scheduler)
+        try:
+            for reload in reserved.values():
+                self._copy_host_hit(reload)
+                self._publish_host_hit(reload)
+        finally:
+            for reload in reserved.values():
+                self._free_host_reload(reload)
+
+    def reserve_home_hits(self, scheduler):
+        reserved = {}
+        intent = self.__dict__.get("_home_reload_intent")
+        if not intent:
+            return reserved
+        # Pending bootstrap sends its pages later, without the precomputed
+        # indices. A partial prefill also gathers fresh pages for each PD send.
+        inflight = getattr(scheduler, "disagg_prefill_inflight_queue", ())
+        if getattr(scheduler, "chunked_req", None) is not None or any(req.pending_bootstrap for req in inflight):
+            return reserved
+        for batch, result in getattr(scheduler, "result_queue", ()):
+            if result.copy_done is None or result.delay_sample_func is not None:
+                return reserved
+            for req in batch.reqs:
+                # Final scatter retires to combine without a PD send. Other
+                # results need CPU-ready transfer indices before H2D can overlap.
+                if req.inflight_middle_chunks > 0:
+                    return reserved
+                if getattr(req, "pic_scatter_single_seg", False):
+                    continue
+                if req.pending_bootstrap or getattr(req, "_pic_pd_transfer_indices", None) is None:
+                    return reserved
+        del self._home_reload_intent
+        keys, tokens, slots, state_cost, headroom = intent
+        live = {(req.bootstrap_room, entry.seg_hash): entry
+                for req, entry in self._parked_host_hits(scheduler)}
+        seen = set()
+        try:
+            for key in sorted(keys.intersection(live)):
+                entry = live[key]
+                if entry.seg_hash in seen:
+                    continue
+                reload = self._reserve_host_hit(entry, tokens, slots, state_cost, headroom)
+                if reload is not None:
+                    reserved[key] = reload
+                    seen.add(entry.seg_hash)
+                    slots -= int(reload.state is not None)
+                    tokens -= len(reload.kv) + (state_cost if reload.state is not None else 0)
+        except Exception:
+            for reload in reserved.values():
+                self._free_host_reload(reload)
+            raise
+        return reserved
+
+    def finish_tp_home_hits(self, reserved, common_keys, group):
+        import torch.distributed as dist
+
+        try:
+            if not common_keys:
+                return
+            error = None
+            # Releasing a different room can run storage prefetch and demand-load
+            # this shared entry after reservation. Keep that load and its ACK.
+            stale = []
+            for key in common_keys:
+                entry = reserved[key].entry
+                stale.append(self._entries.get(entry.seg_hash) is not entry
+                             or entry.lock_ref <= 0 or not self._host_only(entry))
+            skipped = torch.tensor(stale, dtype=torch.int32, device="cpu")
+            dist.all_reduce(skipped, op=dist.ReduceOp.MAX, group=group)
+            loads = [reserved[key] for key, skip in zip(common_keys, skipped.tolist()) if not skip]
+            if not loads:
+                return
+            try:
+                for reload in loads:
+                    self._copy_host_hit(reload)
+            except Exception as exc:
+                error = exc
+            # Every rank submits the same ACKs in the same order. Vote on
+            # submission only; GPU layer events remain asynchronous.
+            failed = torch.tensor([error is not None], dtype=torch.int32, device="cpu")
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
+            if failed.item():
+                raise RuntimeError("PIC early reload failed on a TP shard") from error
+            for reload in loads:
+                self._publish_host_hit(reload)
+        finally:
+            for reload in reserved.values():
+                self._free_host_reload(reload)
+
     def _pic_host_load_back(self, entry: SegmentEntry) -> bool:
         """Load a host-only segment (KV + mamba) back to device and enqueue-rebind
         immediately (spec §4.2). Returns True once the entry is device-resident
@@ -573,9 +879,10 @@ class PICache(BasePrefixCache):
         Correctness does NOT depend on DMA completion: full_kv_slots /
         mamba_state_slot are swapped at SUBMIT time (spec §4.2.3); the DMA lands
         later and forward waits per-layer via the pool's layer_transfer_counter.
-        The scheduler's existing ready_to_load_host_cache pump takes the queued
-        load — we NEVER self-call start_loading (spec §5③: self-pumping steals a
-        producer slot and corrupts the consumer index).
+        Matching only queues the load. An admitted batch normally submits it
+        through ready_to_load_host_cache and passes its consumer index to forward.
+        If admission stalls with no batch in flight, the admission path can
+        submit a queue of only PIC demand loads and wait for its ACK before retrying.
         """
         if self._hicache_controller is None:
             return False  # dormant: unreachable (B3 gates write-through); OFF bit-identical.
@@ -720,6 +1027,9 @@ class PICache(BasePrefixCache):
         # (corruption). Drop both. OFF path: both always empty -> no-op.
         self._host_lru.clear()
         self._pic_pending.clear()
+        self._early_loads.clear()
+        self.__dict__.pop("_home_reload_intent", None)
+        self.__dict__.pop("_pic_idle_load_ack", None)
         self.__dict__.pop("_pic_synced_write_acks", None)
         self._inflight_full_tokens = 0
         self._inflight_mamba_slots = 0
@@ -782,7 +1092,9 @@ class PICache(BasePrefixCache):
                 continue
             h = int(e.seg_token_hash)
             try:
-                tier = _entry_tier(e)
+                load_ack = getattr(e.full_kv_slots, "_pic_load_ack", None)
+                transfer = self._pic_pending.get(load_ack) if load_ack is not None else None
+                tier = "host" if transfer and transfer[1] == "early_load" else _entry_tier(e)
             except ValueError:
                 # Transient double-None entry (device+host both None; should have
                 # been dropped): skip it rather than crash the get_internal_state

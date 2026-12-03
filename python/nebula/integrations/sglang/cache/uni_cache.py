@@ -144,7 +144,26 @@ class UniCache(BasePrefixCache):
         return self.radix.check_hicache_events()
 
     def ready_to_load_host_cache(self):
-        return self.radix.ready_to_load_host_cache()
+        native_index = self.radix.ready_to_load_host_cache()
+        if self.pic._hicache_controller is None:
+            return native_index
+        # Demand copies for the ready batch enter the stream before speculative
+        # copies for other rooms. Its native layer events cover all older loads.
+        consumer = self.pic.early_load_consumer(native_index)
+        self.pic.stage_home_hits()
+        return consumer
+
+    def set_consumer(self, consumer):
+        counter = self.cache_controller.layer_done_counter
+        if not isinstance(consumer, int):
+            # Only the worker that begins this batch binds its early H2D fence.
+            # This extra reader slot is outside the native producer ring.
+            if len(counter.events) == counter.num_counters:
+                counter.events.append(consumer)
+            else:
+                counter.events[counter.num_counters] = consumer
+            consumer = counter.num_counters
+        counter.set_consumer(consumer)
 
     def flush_pending_backups(self):
         self.pic.pic_drain_writes()
@@ -264,6 +283,9 @@ class UniCache(BasePrefixCache):
 
     # --- write-back / eviction / locks still pure PIC (radix idle here) ---
     def reset(self):
+        if self.pic._early_loads:
+            # Administrative flush clears both source and destination pools.
+            self.pic._hicache_controller.l2_transfer_engine.host_to_device_stream.synchronize()
         self.radix.reset()
         self.pic.reset()
 
@@ -1050,9 +1072,7 @@ class UniCache(BasePrefixCache):
         radix.init_hicache(server_args, params)
         self.cache_controller = radix.cache_controller
         # ② Route the layer-done counter to the worker (needs the tp_worker handle).
-        self._tp_worker.register_hicache_layer_transfer_counter(
-            radix.cache_controller.layer_done_counter
-        )
+        self._tp_worker.register_hicache_layer_transfer_counter(self)
         # ③ small-seg single source of truth: radix host-tail load-back threshold
         # tracks pic_segment_min_tokens (spec §5①④). -1 => load back all; N>0 =>
         # N. Overrides init_hicache's default load_back_threshold=10.

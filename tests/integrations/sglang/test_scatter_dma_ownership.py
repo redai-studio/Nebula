@@ -10,7 +10,8 @@ from nebula.integrations.sglang.transfer import scatter_xfer as sx
 
 
 @pytest.mark.parametrize("private_hits", [{}, {(0, 8): object()}])
-def test_pd_early_send_waits_for_pic_private_kv(private_hits):
+@pytest.mark.parametrize("loading", [(), {(0, 8)}])
+def test_pd_early_send_waits_for_pic_private_kv(private_hits, loading):
     sent = []
 
     class Native:
@@ -21,9 +22,9 @@ def test_pd_early_send_waits_for_pic_private_kv(private_hits):
         enable_overlap = False
         tree_cache = SimpleNamespace(algorithm=SimpleNamespace(settings=object()))
 
-    req = SimpleNamespace(pic_owned_hit_slots=private_hits)
+    req = SimpleNamespace(pic_owned_hit_slots=private_hits, _pic_loading_hit_spans=loading)
     Scheduler().maybe_send_cached_prefix_chunk(req)
-    assert sent == ([] if private_hits else [req])
+    assert sent == ([] if private_hits or loading else [req])
 
 
 @pytest.mark.parametrize("mode", ["copy", "cursor", "hole", "rope", "selection", "recompute", "nonoverlap", "unsupported_pool", "quantized", "layout"])

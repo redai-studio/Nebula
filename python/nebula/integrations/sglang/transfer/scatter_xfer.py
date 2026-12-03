@@ -1106,7 +1106,7 @@ def _release_combines_lockstep(scheduler, rooms):
     import torch.distributed as dist
 
     if not rooms:
-        return
+        return ()
     parked = getattr(scheduler, "_pic_combine_parked", None) or []
     by_room = {entry["req"].bootstrap_room: entry for entry in parked}
     entries = [by_room[r] for r in rooms]
@@ -1210,6 +1210,7 @@ def _release_combines_lockstep(scheduler, rooms):
         elif action == "release":
             _release_parked_entry(scheduler, parked, entry)
         # "wait": leave parked for the next tick.
+    return [room for room, disp in zip(rooms, dispositions) if disp["action"] == "wait"]
 
 
 def drain_transfers(scheduler):

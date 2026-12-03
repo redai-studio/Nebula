@@ -196,6 +196,7 @@ class _FakeCtrl:
 
 def _make_picache():
     pic = object.__new__(PICache)
+    pic._early_loads = {}
     pic._hicache_controller = _FakeCtrl()
     pic._entries = {}
     pic._host_lru = []

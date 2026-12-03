@@ -60,7 +60,9 @@ def _is_native_mla_suffix(batch, forward_batch):
     for req, prefix, length, fresh_length in zip(
         batch.reqs, prefixes, forward_batch.seq_lens_cpu.tolist(), fresh, strict=True,
     ):
-        if req.pic_hit_seam_positions or prefix + fresh_length != length:
+        if (req.pic_hit_seam_positions or prefix + fresh_length != length
+                or any(span in req.pic_owned_hit_slots
+                       for span in getattr(req, "_pic_loading_hit_spans", ()))):
             return False
         misses = set(req.pic_miss_segments)
         cursor = prefix

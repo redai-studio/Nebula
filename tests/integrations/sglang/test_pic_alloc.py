@@ -120,7 +120,8 @@ def _make_picache(algorithm=None):
     )
 
 
-def test_full_attention_identity_hits_are_copied_before_forward():
+@pytest.mark.parametrize("loading", [False, True])
+def test_full_attention_identity_hits_copy_before_forward_only_when_ready(loading):
     pic = _make_picache(get_algorithm("hypic", HYPICSetting(position_correction=False, recompute_tokens=0)))
     pic.mamba_allocator = None
     pool = _FakeReqToTokenPool(8, 64, None)
@@ -133,6 +134,9 @@ def test_full_attention_identity_hits_are_copied_before_forward():
     pic.token_to_kv_pool_allocator.get_kvcache = lambda: SimpleNamespace(move_kv_cache=copy)
     key = segment_hash([10, 11, 12, 13])
     cached = pic._insert_segment(key, torch.tensor([10, 11, 12, 13]), public, None)
+    if loading:
+        cached.full_kv_slots._pic_load_ack = 7
+        pic._pic_pending[7] = (cached, "load", None)
     req = _make_req()
     req.pic_segments = [(0, 4), (4, 5)]
     req.pic_segment_cacheable = [True, False]
@@ -141,7 +145,13 @@ def test_full_attention_identity_hits_are_copied_before_forward():
     req.pic_segment_entries = {key: cached}
     pic_alloc_for_extend(SimpleNamespace(reqs=[req], tree_cache=pic,
                                         req_to_token_pool=pool, device="cpu"))
-    assert torch.equal(values[req.pic_owned_hit_slots[(0, 4)]], values[public])
+    private = values[req.pic_owned_hit_slots[(0, 4)]]
+    if loading:
+        assert req._pic_loading_hit_spans == {(0, 4)}
+        assert not private.count_nonzero()
+    else:
+        assert not req._pic_loading_hit_spans
+        assert torch.equal(private, values[public])
 
 
 def test_pic_alloc_for_extend_hit_miss_last_segment():

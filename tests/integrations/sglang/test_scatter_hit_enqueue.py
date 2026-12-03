@@ -2,6 +2,7 @@ import types
 import pytest
 import nebula.integrations.sglang.serving.segments as seg
 from nebula.integrations.sglang.cache.picache import PICache
+from nebula.integrations.sglang.cache.prefix_keys import segment_cache_key
 
 
 class _Entry:
@@ -13,6 +14,7 @@ class _Entry:
 
 class _TreeCache:
     _pic_inc_hit_count = PICache._pic_inc_hit_count
+    segment_key = staticmethod(segment_cache_key)
 
     def __init__(self):
         self._entries = {}
@@ -57,6 +59,8 @@ def _make_req(token_ids):
     r = Request()
     r.pic_scatter_single_seg = True
     r.origin_input_ids = token_ids
+    r.pic_segments = [(0, len(token_ids))]
+    r.pic_segment_cacheable = [True]
     r.rid = "r1"
     r.priority = None                               # v0.5.14 priority gate expects the attr
     r.is_retracted = False
@@ -108,6 +112,41 @@ def test_miss_enqueues_as_before():
     assert getattr(s, "_pic_hit_retire", []) == []
     assert s.tree_cache._pic_residency_deltas == {}
     assert s.scheduler_outputs == []
+
+
+@pytest.mark.parametrize("local_hit,peer_hit", [(True, False), (False, True),
+                                               (True, True), (False, False)])
+def test_tp_scatter_ingress_agrees_before_taking_hit_hold(monkeypatch, local_hit, peer_hit):
+    import torch.distributed as dist
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+    import nebula.integrations.sglang.transfer.scatter_xfer as sx
+
+    s = _make_scheduler()
+    s.disaggregation_mode = DisaggregationMode.PREFILL
+    s.attn_tp_cpu_group = "tp"
+    req = _make_req([5, 6])
+    req.pic_scatter_meta = {"seg_index": 7}
+    key = s.tree_cache.segment_key(req, (0, 2))
+    entry = _Entry()
+    if local_hit:
+        s.tree_cache._entries[key] = entry
+    votes = []
+
+    def vote(count, *, op, group):
+        assert op == dist.ReduceOp.SUM and group == "tp" and entry.lock_ref == 0
+        votes.append(count.item())
+        count.add_(int(peer_hit))
+
+    monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda _: 2)
+    monkeypatch.setattr(dist, "all_reduce", vote)
+    s._add_request_to_queue(req)
+    assert votes == [int(local_hit)]
+    all_hit = local_hit and peer_hit
+    assert s.waiting_queue == ([] if all_hit else [req])
+    assert getattr(s, "_pic_hit_retire", []) == ([(req, key)] if all_hit else [])
+    assert entry.lock_ref == int(all_hit)
+    assert getattr(req, "_pic_recompute_segments", set()) == ({0} if local_hit != peer_hit else set())
 
 
 def test_pic_drain_retires_hits(monkeypatch):
@@ -166,7 +205,8 @@ def _stub_drain(monkeypatch):
     return retired
 
 
-def test_tp_drain_shares_envelope_and_room_vote(monkeypatch):
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tp_drain_shares_envelope_and_room_vote(monkeypatch, rank):
     import torch.distributed as dist
     import nebula.integrations.sglang.serving.scheduler as sm
     import nebula.integrations.sglang.transfer.scatter_xfer as sx
@@ -180,19 +220,49 @@ def test_tp_drain_shares_envelope_and_room_vote(monkeypatch):
     scheduler._pic_combine_parked = [
         {"req": types.SimpleNamespace(bootstrap_room=room)} for room in (5, 6)
     ]
-    mine = PicScatterEnvelopeOut(target_instance_id=7, handles=[])
+    handle = {"room": 9, "seg_index": 1, "dst_kv_indices": [4]}
+    scheduler._pic_scatter_pending = {(9, 1): {}}
+    mine = PicScatterEnvelopeOut(target_instance_id=7, handles=[handle])
     peer = PicScatterEnvelopeOut(target_instance_id=8, handles=[])
     scheduler._pic_out_queue = [mine]
+    common, private = (5, b"shared"), (5, b"private")
+    no_state, wrong_length = (5, b"shard-state"), (5, b"shard-length")
+    reserved = {key: types.SimpleNamespace(kv=[4], state=[7])
+                for key in (common, private, no_state, wrong_length)}
+    finished = []
+    scheduler.tree_cache.pic = types.SimpleNamespace(
+        _hicache_controller=object(),
+        reserve_home_hits=lambda _: reserved,
+        finish_tp_home_hits=lambda owned, keys, group: finished.append((owned, keys, group)),
+    )
     monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: True)
-    monkeypatch.setattr(sm, "get_parallel", lambda: types.SimpleNamespace(attn_tp_rank=0))
+    parallel = types.SimpleNamespace(attn_tp_rank=rank, tp_size=2, pp_size=1,
+                                     dp_size=1, attn_cp_size=1, dcp_size=1)
+    monkeypatch.setattr(sm, "get_parallel", lambda: parallel)
     monkeypatch.setattr(dist, "get_world_size", lambda _: 2)
     monkeypatch.setattr(dist, "all_reduce", lambda *args, **kwargs: None)
-    monkeypatch.setattr(dist, "all_gather_object", lambda out, value, **_: out.__setitem__(slice(None), [value, ([peer], {5, 7})]))
+
+    def gather(out, value, **_):
+        out[rank] = value
+        out[1 - rank] = ([peer], {5, 7},
+                         {(common, 1, True), (no_state, 1, False), (wrong_length, 2, True)},
+                         False)
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
     released = []
-    monkeypatch.setattr(sx, "_release_combines_lockstep", lambda _, rooms: released.append(rooms))
+    def release(_, rooms):
+        released.append(rooms)
+        return rooms
+
+    monkeypatch.setattr(sx, "_release_combines_lockstep", release)
     scheduler._pic_drain()
-    assert scheduler.scheduler_outputs[0][0].items == [mine, peer]
+    if rank == 0:
+        assert scheduler.scheduler_outputs[0][0].items == [mine, peer]
+    else:
+        assert not scheduler.scheduler_outputs
     assert released == [[5]]
+    assert finished == [(reserved, [common], "tp")]
+    assert scheduler._pic_scatter_pending[9, 1]["_pic_sent_to_rpc"]
 
 
 @pytest.mark.parametrize("peer_active", [False, True])
@@ -234,8 +304,7 @@ def test_queued_scatter_hit_retires_once_without_matching(monkeypatch):
     s = _make_scheduler()
     s.disaggregation_mode = DisaggregationMode.PREFILL
     req = _make_req([5, 6])
-    req.pic_dummy_prefix_len = 1
-    h = seg.segment_hash([6])
+    h = seg.segment_hash([5, 6])
     entry = _Entry()
     # Raw host entries must stay host-only, with no prefix match/load-back.
     entry.full_kv_slots = None

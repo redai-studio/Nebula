@@ -12,6 +12,14 @@ from nebula.integrations.sglang.serving.segments import segment_dummy_ids
 from sglang.srt.runtime_context import get_server_args
 
 
+def _reap_idle_host_load(pic, *, peers_ready):
+    if peers_ready:
+        ack = pic.__dict__.pop("_pic_idle_load_ack", None)
+        if ack is not None:
+            for node_id in ack.node_ids:
+                pic.on_hicache_ack(node_id)
+
+
 class NebulaPrefillAdder(PrefillAdder):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -131,6 +139,8 @@ class NebulaPrefillAdder(PrefillAdder):
         return result
 
     def _release_waiting_combine_holds(self, blocked_req):
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from sglang.srt.runtime_context import get_parallel
         from nebula.integrations.sglang.transfer.scatter_xfer import (
             release_combine_holds, _fallback_terminal_segment,
         )
@@ -157,3 +167,21 @@ class NebulaPrefillAdder(PrefillAdder):
                         scheduler, entry, key, "PC prefix pin released for source admission"
                     )
                 self.tree_cache.release_combine_prefix(req)
+
+        # Matching can enqueue demand loads before this admission fails. With
+        # no forward to submit them, their DMA pins prevent the next retry from
+        # reclaiming those slots. Submit independently of a forward or peer admission.
+        pic = getattr(self.tree_cache, "pic", None)
+        cc = getattr(pic, "_hicache_controller", None)
+        if (not self.can_run_list and cc is not None and cc.load_queue
+                and not cc.ack_load_queue and getattr(pic, "_pic_idle_load_ack", None) is None
+                and scheduler.disaggregation_mode == DisaggregationMode.PREFILL and get_parallel().pp_size == 1
+                and scheduler.last_batch is None and not getattr(scheduler, "result_queue", ())
+                and not getattr(scheduler, "disagg_prefill_inflight_queue", ())
+                and scheduler.running_batch.is_empty()
+                and all(node_id in pic._pic_pending and pic._pic_pending[node_id][1] == "load"
+                        for op in cc.load_queue for node_id in op.node_ids)):
+            pic.track_idle_load(cc.start_loading())
+            # This rank-local submission cannot enter the shared native ACK FIFO.
+            # Keep the source pinned until the scheduler observes completion.
+            pic._pic_idle_load_ack = cc.ack_load_queue.pop()

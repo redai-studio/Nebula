@@ -44,6 +44,7 @@ def _mk_bare_picache():
     booting real KV/mamba pools is unnecessary — bypass __init__ and set just the
     two fields on_hicache_ack / _next_sentinel read."""
     pic = object.__new__(PICache)
+    pic._early_loads = {}
     pic._pic_pending = {}
     pic._pic_sentinel = -1000
     pic._host_lru = []
@@ -255,13 +256,33 @@ def test_build_hierarchical_on_wires_controller_and_handler(monkeypatch):
     assert cache.radix.foreign_ack_handler.__func__ is PICache.try_hicache_ack
     assert cache.radix.foreign_ack_handler.__self__ is cache.pic
     assert cache.pic._hicache_controller is cache.radix.cache_controller
-    ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once_with(
-        cache.radix.cache_controller.layer_done_counter
-    )
+    ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once_with(cache)
     # knob=-1 -> load back all (-1), never the native default 10.
     assert cache.radix.load_back_threshold == -1
     assert cache.radix._uni_cache is cache
     assert cache.pic._uni_cache is cache
+
+
+def test_only_consuming_batch_waits_on_early_layer(monkeypatch):
+    from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+    cache, _ = _build_unicache(monkeypatch, hierarchical=True)
+    counter = object.__new__(LayerDoneCounter)
+    native = Mock()
+    counter.events = [native]
+    counter.num_counters = 1
+    cache.cache_controller.layer_done_counter = counter
+    early = Mock()
+    cache.set_consumer(early)
+    counter.wait_until(2)
+    early.wait.assert_called_once_with(2)
+    cache.set_consumer(-1)
+    counter.wait_until(3)
+    early.wait.assert_called_once()
+    cache.set_consumer(0)
+    counter.wait_until(5)
+    native.wait.assert_called_once_with(5)
+    assert counter.events[:counter.num_counters] == [native]
 
 
 def test_build_hierarchical_on_threshold_tracks_knob(monkeypatch):
@@ -738,6 +759,7 @@ class _StubLoadController:
 def _mk_loadback_picache(controller):
     """Bare PICache exercising _pic_host_load_back, no GPU/pools."""
     pic = object.__new__(PICache)
+    pic._early_loads = {}
     pic._entries = {}
     pic._pic_pending = {}
     pic._pic_sentinel = -1000
@@ -928,6 +950,7 @@ def _mk_demote_picache(controller):
     from sglang.srt.mem_cache.evict_policy import LRUStrategy
 
     pic = object.__new__(PICache)
+    pic._early_loads = {}
     pic._entries = {}
     pic._pic_pending = {}
     pic._pic_sentinel = -1000

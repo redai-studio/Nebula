@@ -198,13 +198,16 @@ class FlashAttentionPICMixin:
                             for work in plan.works if work.kind == "compile"]
             if compile_rows:
                 metadata.pic_redknot_dense_row_idx = torch.cat(compile_rows).long()
-        # Allocation already copies identity hits for full-attention-only requests.
+        # Allocation copies resident identity hits; in-flight hits wait in this layer.
         needs_warm_copy = (settings.position_correction
                            or getattr(self.req_to_token_pool, "mamba_allocator", None) is not None)
-        for index, req in enumerate(reqs if needs_warm_copy else ()):
-            if index in scoring:
+        for index, req in enumerate(reqs):
+            loading = getattr(req, "_pic_loading_hit_spans", ())
+            if index in scoring or not (needs_warm_copy or loading):
                 continue
             for start, end, key in req.pic_hit_segments:
+                if not needs_warm_copy and (start, end) not in loading:
+                    continue
                 private = req.pic_owned_hit_slots.get((start, end))
                 if private is None:
                     continue  # Borrowed radix KV is already at global positions.

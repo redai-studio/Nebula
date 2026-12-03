@@ -123,7 +123,13 @@ def alloc_for_extend(batch):
 
     result = pic_alloc_for_extend(batch, requirements)
     copies = []
+    pending = getattr(cache, "_pic_pending", ())
     for req, storage in zip(batch.reqs, requirements):
+        # A private slot for an in-flight hit is restored by its consuming layer.
+        req._pic_loading_hit_spans = {
+            (hit.start, hit.end) for hit in storage.hits
+            if getattr(hit.source, "_pic_load_ack", None) in pending
+        } if pending else ()
         if settings is not None and settings.correction_kind == "token" and settings.has_recompute_budget:
             # The dense selection pass writes the prefix's private copy as well.
             req.uni_radix_prefix_len = 0
@@ -131,9 +137,9 @@ def alloc_for_extend(batch):
         if rope or has_state:
             continue
         for hit in storage.hits:
-            if not hit.private:
-                continue
             key = (hit.start, hit.end)
+            if not hit.private or key in req._pic_loading_hit_spans:
+                continue
             private = req.pic_owned_hit_slots[key]
             source = hit.source.to(batch.device)
             seam = getattr(req, "pic_hit_seam_positions", {}).get(key) if recompute else None
@@ -159,8 +165,6 @@ def pic_alloc_for_extend(batch, requirements):
     Owned hit slots retain the full allocation independently of execution views.
     Borrowed slots remain owned by the cache and never enter inflight accounting.
     """
-    for req in batch.reqs:
-        req._pic_pd_transfer_indices = None
     assert len(requirements) == len(batch.reqs), "storage requirements must match requests"
     tree_cache = getattr(batch.tree_cache, "pic", batch.tree_cache)
     full_cache = batch.tree_cache
@@ -249,41 +253,6 @@ def pic_alloc_for_extend(batch, requirements):
         out_cache_loc = private_pool
 
     tree_cache.add_inflight(total_private + total_public + total_hit + total_temporary, total_mamba)
-    from nebula.integrations.sglang.cache.picache import PICache
-    from nebula.integrations.sglang.cache.uni_cache import UniCache
-    from sglang.srt.disaggregation.utils import DisaggregationMode
-    from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
-    from sglang.srt.runtime_context import get_disagg
-
-    pool = batch.req_to_token_pool
-    allocator = tree_cache.token_to_kv_pool_allocator
-    if (
-        type(full_cache) is UniCache and type(tree_cache) is PICache
-        and batch.enable_overlap and pool.req_to_token.is_cuda
-        and get_parallel().pp_size == 1 and get_parallel().attn_cp_size == 1
-        and DisaggregationMode(get_disagg().disaggregation_mode) == DisaggregationMode.PREFILL
-        and batch.forward_mode.is_extend() and batch.spec_algorithm.is_none()
-        and not batch.is_dllm() and not batch.model_config.is_encoder_decoder
-        and type(allocator).translate_kv_indices_for_transfer
-        is BaseTokenToKVPoolAllocator.translate_kv_indices_for_transfer
-        and getattr(pool, "mamba_translate_is_fusable", False)
-        and pool.mamba_v2p_table is None
-    ):
-        for req, req_idx in zip(batch.reqs, req_pool_indices):
-            if (
-                getattr(req, "is_pic_combine", False)
-                and not getattr(req, "pic_scatter_single_seg", False)
-                and not req.pending_bootstrap and not req.is_retracted
-                and not req.finished() and req.to_finish is None
-                and req.discard_output_reason is None
-                and req.extend_batch_idx == 0 and req.inflight_middle_chunks == 0
-                and req.extend_end == len(req.origin_input_ids)
-            ):
-                # Only the final result handler may consume these after copy_done.
-                req._pic_pd_transfer_indices = (
-                    async_d2h(pool.req_to_token[req_idx, :req.extend_end]),
-                    async_d2h(pool.req_index_to_mamba_index_mapping[req_idx]),
-                )
     return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu
 
 
