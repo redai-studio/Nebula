@@ -151,7 +151,8 @@ def test_native_socket_hit_collision_touch_and_retirement(tmp_path, native_binar
             events.append(_recv(sock)[2])
         assert lib.nb_hit_pin_count(p,key,generation)==0
         assert lib.nb_hit_retire(p,key,generation)==0  # delivered touch still protects recency.
-        assert snapshot(p,None,0,C.byref(count))==0 and count.value==0
+        assert snapshot(p,values,1,C.byref(count))==0 and count.value==1
+        assert list(values)==[123,generation,1]
         touches=(C.c_uint64*3)()
         assert lib.nb_hit_drain_touches(p,touches,1)==1
         assert touches[0]==123 and touches[1]==generation and touches[2]==101
@@ -159,6 +160,7 @@ def test_native_socket_hit_collision_touch_and_retirement(tmp_path, native_binar
         assert lib.nb_hit_publish(p,key,123,tokens,2,indices,2,-1,1,0)==0
         assert lib.nb_hit_retire(p,key,generation)==0
         assert lib.nb_hit_ack_touches(p,touches[2])==0
+        assert snapshot(p,None,0,C.byref(count))==0 and count.value==0
         newer = lib.nb_hit_publish(p,key,123,tokens,2,indices,2,-1,1,0)
         assert newer > generation
         assert lib.nb_hit_retire(p,key,newer)==1

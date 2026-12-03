@@ -664,3 +664,74 @@ def test_cold_seam_rows_are_charged_without_overwriting_private_compile_kv():
     assert adder._pic_extra_forward_tokens(req) == 1
     storage = resolve_request_storage(req, adder.tree_cache.algorithm, has_state=True, min_tokens=-1)
     assert [miss.temporary_tokens for miss in storage.misses] == [0,0,0,0]
+
+
+@pytest.mark.parametrize("pool_kind", ["kv", "mamba"])
+def test_native_hit_lease_between_capacity_scan_and_reclaim(pic_kv_admission, pool_kind):
+    from unittest.mock import Mock
+
+    from sglang.srt.managers.schedule_policy import AddReqResult
+    from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+
+    adder, req, kv = pic_kv_admission(capacity=100, public=30, hit=0)
+    cache = adder.tree_cache
+    cache._pic_hit_progress = object()
+    state = MambaSlotAllocator(2, "cpu")
+    pool = cache.req_to_token_pool
+    pool.mamba_allocator = state
+    pool.mamba_initial_tracking_slots = 0
+    allocator, need = (kv, 60) if pool_kind == "kv" else (state, 2)
+    victim = allocator.alloc(allocator.available_size() - need + 1)
+    cache.evictable_size = lambda: len(victim) if pool_kind == "kv" else 0
+    cache.mamba_evictable_size = lambda: 1 if pool_kind == "mamba" else 0
+    # The capacity snapshot advertised a victim, but the native hit thread
+    # claimed it before eviction could retire its generation.
+    cache.evict = Mock()
+    assert adder.add_one_req(req, False, None) == AddReqResult.NO_TOKEN
+    assert not adder.can_run_list
+    params = cache.evict.call_args.args[0]
+    assert (params.num_tokens, params.mamba_num) == ((1, 0) if pool_kind == "kv" else (0, 1))
+    cache.evict.side_effect = lambda _: allocator.free(victim)
+    assert adder.add_one_req(req, False, None) == AddReqResult.CONTINUE
+    assert len(kv.alloc(60)) == 60 and len(state.alloc(2)) == 2
+
+
+def test_remote_rank_blocks_native_hit_admission(pic_kv_admission, monkeypatch):
+    from unittest.mock import Mock
+    from sglang.srt.managers.schedule_policy import AddReqResult
+    from nebula.integrations.sglang.serving import admission
+    from nebula.integrations.sglang.transfer import scatter_xfer
+
+    adder, req, _ = pic_kv_admission(capacity=128, public=10, hit=0)
+    scheduler = object()
+    adder.tree_cache._pic_hit_progress = SimpleNamespace(scheduler=scheduler)
+    monkeypatch.setattr(admission, "get_parallel", lambda: SimpleNamespace(attn_tp_size=2))
+    vote = Mock(return_value=[1])
+    monkeypatch.setattr(scatter_xfer, "_home_takeover_max", vote)
+    assert adder.add_one_req(req, False, None) == AddReqResult.NO_TOKEN
+    vote.assert_called_once_with(scheduler, [0])
+    assert not adder.can_run_list
+
+
+def test_unfulfillable_batch_keeps_victims_for_retry(pic_kv_admission):
+    from unittest.mock import Mock
+    from sglang.srt.managers.schedule_policy import AddReqResult
+
+    adder, req, kv = pic_kv_admission(capacity=100, public=30, hit=0)
+    cache = adder.tree_cache
+    cache._pic_hit_progress = object()
+    victim = kv.alloc(10)
+    protected = kv.alloc(50)
+    cache.evictable_size = lambda: len(victim)
+    cache._pic_drain_hit_touches = Mock()
+    cache.evict = Mock(side_effect=lambda _: kv.free(victim))
+
+    # Need 60, with 40 free and at most 10 reclaimable.
+    assert adder.add_one_req(req, False, None) == AddReqResult.NO_TOKEN
+    cache.evict.assert_not_called()
+    cache._pic_drain_hit_touches.assert_called_once_with()
+    assert kv.available_size() == 40 and not adder.can_run_list
+
+    kv.free(protected[:16])
+    assert adder.add_one_req(req, False, None) == AddReqResult.CONTINUE
+    assert cache.evict.call_count == 1 and cache.evict.call_args.args[0].num_tokens == 4

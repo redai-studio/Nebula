@@ -3,13 +3,14 @@
 from weakref import ref
 
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.runtime_context import get_parallel, get_server_args
 
 from nebula.integrations.sglang.execution.segment_plan import (
     cache_only_compile_spans, cold_recompute_tokens, scores_independent_hits, segment_forward_rows,
 )
 from nebula.integrations.sglang.cache.allocation import resolve_request_storage
 from nebula.integrations.sglang.serving.segments import segment_dummy_ids
-from sglang.srt.runtime_context import get_server_args
 
 
 def _reap_idle_host_load(pic, *, peers_ready):
@@ -92,8 +93,13 @@ class NebulaPrefillAdder(PrefillAdder):
         # Matching a later candidate cannot spend slots promised to this batch.
         if not self.can_run_list:
             return True
-        if num_tokens + has_state * self._mamba_slot_cost > self.memory_budget.remaining_current:
+        cost = num_tokens + has_state * self._mamba_slot_cost
+        if cost > self.memory_budget.remaining_current:
             return False
+        pic = getattr(self.tree_cache, "pic", self.tree_cache)
+        if getattr(pic, "_pic_hit_progress", None) is not None:
+            # A later demand H2D can only spend unpromised free slots.
+            return self._pic_free_capacity(cost, int(has_state), reclaim=False)
         if has_state:
             allocator = self.tree_cache.req_to_token_pool.mamba_allocator
             allocator.alloc_group_end()
@@ -102,6 +108,45 @@ class NebulaPrefillAdder(PrefillAdder):
             if reserved + 1 > available:
                 return False
         return True
+
+    def _pic_free_capacity(self, tokens, slots, *, reclaim, host_node=None):
+        kv = self.token_to_kv_pool_allocator
+        state = getattr(self.tree_cache.req_to_token_pool, "mamba_allocator", None)
+        if state is not None:
+            state.alloc_group_end()
+            slots += sum(self._pic_request_mamba_slots(req) for req in self.can_run_list)
+        # current_offset already charges the committed batch, including its
+        # shared-pool state budget. Only add the new request's storage here.
+        tokens += self.memory_budget.current_offset
+        if self._mamba_slot_cost:
+            pool = self.tree_cache.req_to_token_pool
+            tokens += self._mamba_slot_cost * pool.mamba_initial_tracking_slots * sum(
+                req.kv.mamba_ping_pong_track_buffer is None for req in self.can_run_list
+            )
+        missing_kv = max(0, tokens - kv.available_size())
+        missing_state = max(0, slots - state.schedulable_available_size()) if state is not None else 0
+        if not (missing_kv or missing_state):
+            return True
+        if not reclaim:
+            return False
+        # Fixed pools cannot cover a shortfall by freeing the other pool.
+        # Keep their victims when even a full reclaim cannot admit this batch.
+        if not self._mamba_slot_cost and (
+            (missing_kv and missing_kv > self.tree_cache.evictable_size())
+            or (missing_state and missing_state > self.tree_cache.mamba_evictable_size())
+        ):
+            self.tree_cache._pic_drain_hit_touches()
+            return False
+        radix = getattr(self.tree_cache, "radix", None)
+        host_lock = (radix.inc_host_lock_ref(host_node).to_dec_params()
+                     if radix is not None and host_node is not None else None)
+        try:
+            self.tree_cache.evict(EvictParams(num_tokens=missing_kv, mamba_num=missing_state))
+        finally:
+            if host_lock is not None:
+                radix.dec_host_lock_ref(host_node, host_lock)
+        return (kv.available_size() >= tokens
+                and (state is None or state.schedulable_available_size() >= slots))
 
     def _mamba_gap_budget_for_req(self, req, *, include_host_hit=False):
         reserve = super()._mamba_gap_budget_for_req(req, include_host_hit=include_host_hit)
@@ -112,21 +157,34 @@ class NebulaPrefillAdder(PrefillAdder):
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         pool = self.tree_cache.req_to_token_pool
         allocator = getattr(pool, "mamba_allocator", None)
-        if allocator is not None:
-            # Unused bulk COW reservations return before this batch allocates PIC snapshots.
-            allocator.alloc_group_end()
-            needed = sum(
-                self._pic_request_mamba_slots(r)
-                for r in [*self.can_run_list, req]
-            ) + getattr(req, "mamba_host_hit_length", 0)
+        pic = getattr(self.tree_cache, "pic", self.tree_cache)
+        progress = getattr(pic, "_pic_hit_progress", None)
+        if allocator is not None or progress is not None:
+            if allocator is not None:
+                allocator.alloc_group_end()
             with self._lock_node(req.last_node, req=req):
-                available = (
-                    allocator.schedulable_available_size()
-                    + self.tree_cache.mamba_evictable_size()
-                )
-                if needed > available:
-                    self._release_waiting_combine_holds(req)
-                    return AddReqResult.NO_TOKEN
+                if progress is not None:
+                    slots = (self._pic_request_mamba_slots(req) + req.mamba_host_hit_length
+                             if allocator is not None else 0)
+                    # PIC is unchunked. Cover this request's full physical
+                    # extension, any pending radix H2D, and shared state bytes.
+                    logical = len(req.full_untruncated_fill_ids) - req.prefix_len
+                    tokens = (logical + self._request_slot_reserve_for_req(req)
+                              + slots * self._mamba_slot_cost)
+                    fits = self._pic_free_capacity(
+                        tokens, slots, reclaim=True,
+                        host_node=req.best_match_node if req.needs_host_load_back() else None,
+                    )
+                    if get_parallel().attn_tp_size > 1:
+                        from nebula.integrations.sglang.transfer.scatter_xfer import _home_takeover_max
+                        fits = not _home_takeover_max(progress.scheduler, [int(not fits)])[0]
+                else:
+                    needed = sum(self._pic_request_mamba_slots(r) for r in [*self.can_run_list, req])
+                    available = allocator.schedulable_available_size() + self.tree_cache.mamba_evictable_size()
+                    fits = needed + getattr(req, "mamba_host_hit_length", 0) <= available
+            if not fits:
+                self._release_waiting_combine_holds(req)
+                return AddReqResult.NO_TOKEN
         extra = self._pic_extra_forward_tokens(req)
         self.rem_input_tokens -= extra
         try:

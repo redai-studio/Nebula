@@ -128,6 +128,9 @@ struct Entry {
     int64_t state=-1;
     int tier=0;
     bool ready=false;
+
+    // Unapplied access feedback protects eviction order after the DMA pin is released.
+    uint64_t eviction_holds() const { return pins + (dirty != 0 || !ready); }
 };
 struct Geometry {uint64_t base,stride,span,device;MemoryType type=MemoryType::DRAM;};
 struct RegisteredRange {uint64_t begin,end;MemoryType type;};
@@ -921,7 +924,7 @@ uint64_t nb_hit_publish(void* p,const uint8_t* key,uint64_t identity,const int32
         auto found=r.entries.find(entry->key);
         if(found!=r.entries.end())
             for(const auto& previous:found->second)
-                if(previous->pins||previous->dirty||!previous->ready)return;
+                if(previous->eviction_holds())return;
         auto& current=r.entries[entry->key];
         if(!entry->ready)r.publications.push_back(entry);
         entry->generation=r.next_generation++;
@@ -942,14 +945,14 @@ int nb_hit_pin_snapshot(void* p,uint64_t* triples,uint32_t capacity,uint32_t* co
         std::lock_guard<std::mutex> lock(r.mutex);
         uint32_t required=0;
         for(const auto& group:r.entries)for(const auto& entry:group.second)
-            if(entry->pins || !entry->ready)++required;
+            if(entry->eviction_holds())++required;
         *count=required;
         // Capacity discovery is an expected API result, not a worker failure.
         if(required>capacity) {result=-1;return;}
         if(required && !triples)throw std::invalid_argument("pin snapshot output is null");
         size_t offset=0;
         for(const auto& group:r.entries)for(const auto& entry:group.second) {
-            const auto effective=entry->pins+(entry->ready?0:1);
+            const auto effective=entry->eviction_holds();
             if(!effective)continue;
             triples[offset++]=entry->identity;
             triples[offset++]=entry->generation;
@@ -964,7 +967,7 @@ int nb_hit_retire(void* p,const uint8_t* key,uint64_t generation) {
         auto found=r.entries.find(value);if(found==r.entries.end())return;
         auto& values=found->second;
         for(auto it=values.begin();it!=values.end();++it)if((*it)->generation==generation){
-            if((*it)->pins||(*it)->dirty||!(*it)->ready){result=0;return;}values.erase(it);break;}
+            if((*it)->eviction_holds()){result=0;return;}values.erase(it);break;}
         if(values.empty())r.entries.erase(found);
     })<0)return -1;
     return result;
@@ -994,7 +997,7 @@ uint32_t nb_hit_drain_released(void* p,uint64_t* identities,uint32_t maximum) {
     return count;
 }
 int nb_hit_clear(void* p) {
-    return call(p,[](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);for(auto& item:r.entries)for(auto& e:item.second)if(e->pins||e->dirty||!e->ready)throw std::runtime_error("native hit source is pinned, pending, or has unacknowledged touches");r.entries.clear();r.touches.clear();r.delivered.clear();r.released.clear();r.local_claims.clear();});
+    return call(p,[](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);for(auto& item:r.entries)for(auto& e:item.second)if(e->eviction_holds())throw std::runtime_error("native hit source is pinned, pending, or has unacknowledged touches");r.entries.clear();r.touches.clear();r.delivered.clear();r.released.clear();r.local_claims.clear();});
 }
 uint32_t nb_hit_drain_local(void* p,uint64_t* triples,uint32_t maximum) {
     uint32_t count=0;
