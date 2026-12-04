@@ -68,6 +68,8 @@ def native_binaries(tmp_path_factory):
     subprocess.run(["c++", "-std=c++17", "-shared", "-fPIC",
         str(fake.parent / "fake_cuda.cpp"), "-o", str(tmp_path / "libcudart.so")],
         check=True, capture_output=True)
+    for name in ("libcudart.so.13", "libcudart.so.12"):
+        (tmp_path / name).symlink_to("libcudart.so")
     return library, sdk
 
 
@@ -159,14 +161,22 @@ def test_native_socket_hit_collision_touch_and_retirement(tmp_path, native_binar
         assert lib.nb_hit_clock_next(p)==102
         assert lib.nb_hit_publish(p,key,123,tokens,2,indices,2,-1,1,0)==0
         assert lib.nb_hit_retire(p,key,generation)==0
+        other_lease = prepare(24,1001,(11,22))
+        assert other_lease
+        assert snapshot(p,values,1,C.byref(count))==0 and count.value==1
+        assert list(values)==[123,generation,2]
         assert lib.nb_hit_ack_touches(p,touches[2])==0
+        assert snapshot(p,values,1,C.byref(count))==0 and count.value==1
+        assert list(values)==[123,generation,1]  # ACK cannot drop the other lease's pin.
+        sock.sendall(_frame(4,25,struct.pack("<Q",other_lease)))
+        assert _recv(sock)==(0x84,25,b"")
         assert snapshot(p,None,0,C.byref(count))==0 and count.value==0
         newer = lib.nb_hit_publish(p,key,123,tokens,2,indices,2,-1,1,0)
         assert newer > generation
         assert lib.nb_hit_retire(p,key,newer)==1
         counters=(C.c_uint64*7)()
         assert lib.nb_hit_stats(p,counters)==0
-        assert list(counters)==[1,1,0,1,1,0,0]
+        assert list(counters)==[2,1,0,1,1,0,0]
 
         # A prepared rank may expire after another TP rank has committed.
         # Recovery must replay its explicit no-DMA failure, not lose the proof.
@@ -438,12 +448,14 @@ values=(C.c_uint64*6)(91,92,93,94,95,96);count=C.c_uint32()
 assert snapshot(p,values,1,C.byref(count))==-1 and count.value==2
 assert list(values)==[91,92,93,94,95,96]
 assert snapshot(p,values,2,C.byref(count))==0 and count.value==2
-assert sorted(tuple(values[i:i+3]) for i in (0,3))==[(123,generation,1),(124,other,1)]
+assert list(values)==[123,generation,1,124,other,1]
 assert lib.nb_hit_start(p)==0
 cuda=C.CDLL(str(pathlib.Path(sdkpath).parent/"libcudart.so"));cuda.fake_cuda_complete.argtypes=[C.c_void_p]
 cuda.fake_cuda_complete(C.addressof(other_event))
 deadline=time.time()+1
 while lib.nb_hit_pin_count(p,other_key,other) and time.time()<deadline:time.sleep(.001)
+assert snapshot(p,values,2,C.byref(count))==0 and count.value==1
+assert list(values[:3])==[123,generation,1]
 assert lib.nb_hit_retire(p,other_key,other)==1
 assert lib.nb_hit_clear(p)<0
 s=socket.socket(socket.AF_UNIX);s.settimeout(.05);s.connect(path)

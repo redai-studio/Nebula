@@ -5,7 +5,7 @@ import pytest
 import torch
 
 import nebula.integrations.sglang.cache.picache as picache_module
-from nebula.integrations.sglang.cache.picache import PICache
+from nebula.integrations.sglang.cache.picache import PICache, acquire_segment_lock
 from nebula.algorithms import get_algorithm
 from nebula.algorithms.hypic import HYPICSetting
 from nebula.integrations.sglang.serving.segments import segment_hash
@@ -123,7 +123,8 @@ def test_scatter_fallback_forces_same_miss_without_evicting_other_hits(unified, 
         del req._pic_recompute_segments
         assert uni.pic.match_prefix(MatchPrefixParams(key=key, req=req)).pic_segment_entries[0] is first
         if unified:
-            assert uni.radix.match_prefix(MatchPrefixParams(key=key)).device_prefix_len == 6
+            # UniCache scopes the caller key in place; inspect the original native key.
+            assert uni.radix.match_prefix(MatchPrefixParams(key=RadixKey(tokens))).device_prefix_len == 6
 
 
 def test_fixed_pic_cannot_borrow_idle_pc_half():
@@ -145,7 +146,7 @@ def test_fixed_pc_checkpoint_cannot_borrow_idle_pic_half():
 def test_pic_locked_entries_force_rejection_and_duplicate_does_not_double_count():
     uni, freed, _ = caches()
     entry = insert(uni.pic, [1, 2, 3], mamba=1)
-    entry.lock_ref = 1
+    acquire_segment_lock(uni, entry)
     assert insert(uni.pic, [1, 2, 3], [21, 22, 23], 2) is entry
     assert insert(uni.pic, [4, 5], mamba=2) is None
     assert not freed
@@ -164,7 +165,7 @@ def test_pic_evicts_only_its_own_partition():
 def test_pic_mamba_quota_is_independent_of_kv_quota():
     uni, _, _ = caches(kv=20, mamba=2)
     first = insert(uni.pic, [1], mamba=1)
-    first.lock_ref = 1
+    acquire_segment_lock(uni, first)
     assert insert(uni.pic, [2], mamba=2) is None
     assert uni.pic.total_size() == 1
 
@@ -291,7 +292,7 @@ def test_pending_transfer_keeps_transient_source_alive_through_write_handoff(mon
     def start(*args):
         assert entry.seg_hash in uni.pic._entries
         assert entry.lock_ref == 1
-        entry.lock_ref += 1
+        acquire_segment_lock(uni, entry)
     monkeypatch.setattr(scatter_xfer, "_start_write", start)
     scatter_xfer.try_push_pending(scheduler)
     assert entry.lock_ref == 1 and not freed
@@ -365,7 +366,7 @@ def test_declined_radix_adoption_releases_only_this_requests_shared_hold():
     first = req_for([1, 2, 3])
     uni.checkpoint(first, up_to=3)
     entry = insert(uni.pic, [9])
-    entry.lock_ref = 2  # This request and another active request.
+    acquire_segment_lock(uni, entry, 2)  # This request and another active request.
     declined = req_for([4, 5])
     declined.pic_segment_entries = {entry.seg_hash: entry}
     declined.pic_entry_locks = {entry.seg_hash: (entry, 1)}

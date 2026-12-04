@@ -281,6 +281,8 @@ class HitProgress:
         self.records.clear()
 
     def drain_local(self):
+        from nebula.integrations.sglang.cache.picache import acquire_segment_lock
+
         scheduler = self.scheduler
         for lease, room, segment in self._drain('drain_local', 3):
             identity = self.lib.nb_hit_take_local(self.handle, lease)
@@ -290,7 +292,7 @@ class HitProgress:
             key = (room, segment)
             claim = scheduler.__dict__.get('_pic_local_hold_claims', {}).pop(key, None)
             if claim is not None and not claim['held']:
-                entry.lock_ref += 1
+                acquire_segment_lock(scheduler.tree_cache, entry)
                 claim['hold_hashes'].append(entry.seg_hash)
             scheduler.__dict__.setdefault('_pic_scatter_seg_recomputed', {})[key] = False
             scheduler.tree_cache.__dict__.setdefault('_pic_combine_hit_hashes', set()).add(entry.seg_hash)

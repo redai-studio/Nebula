@@ -488,6 +488,7 @@ class NebulaSchedulerMixin:
         )
 
     def _pic_scatter_hit(self, req: Req, *, agree_tp=False):
+        from nebula.integrations.sglang.cache.picache import acquire_segment_lock
         from sglang.srt.mem_cache.unified_cache.components.base import (
             get_and_increase_time_counter,
         )
@@ -515,7 +516,7 @@ class NebulaSchedulerMixin:
                 return False
         if entry is None:
             return False
-        entry.lock_ref += 1  # hit-hold until tick-driven retire
+        acquire_segment_lock(self.tree_cache, entry)  # hit-hold until tick-driven retire
         entry.last_access_time = get_and_increase_time_counter()
         self.tree_cache._pic_inc_hit_count(entry)
         if not hasattr(self, "_pic_hit_retire"):

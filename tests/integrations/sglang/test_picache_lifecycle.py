@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import torch
 import pytest
 import nebula.integrations.sglang.cache.picache as picache
-from nebula.integrations.sglang.cache.picache import PICache
+from nebula.integrations.sglang.cache.picache import PICache, acquire_segment_lock
 from nebula.integrations.sglang.serving.segments import segment_hash
 from nebula.algorithms import get_algorithm
 from nebula.algorithms.hypic import HYPICSetting
@@ -420,7 +420,7 @@ def test_transition_duplicate_misses_settle_exactly_once():
         canonical_slots,
         5,
     )
-    duplicate_entry.lock_ref = 1
+    acquire_segment_lock(pc, duplicate_entry)
     remove_calls = []
     remove_inflight = pc.remove_inflight
 

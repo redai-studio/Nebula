@@ -29,7 +29,7 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from nebula.integrations.sglang.transfer import scatter_xfer
-from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
+from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry, acquire_segment_lock
 
 
 # --- _fire_write mocks -------------------------------------------------------
@@ -199,6 +199,8 @@ def _make_picache():
     pic._early_loads = {}
     pic._hicache_controller = _FakeCtrl()
     pic._entries = {}
+    pic._resident_full_tokens = pic._resident_mamba_slots = 0
+    pic._locked_full_tokens = pic._locked_mamba_slots = 0
     pic._host_lru = []
     pic._pic_pending = {}
     pic._pic_sentinel = -1000
@@ -215,7 +217,7 @@ def _host_entry(pic, seg_hash, ntokens=4, last_access=10.0):
         host_value=torch.arange(ntokens, dtype=torch.int64),
         mamba_host_value=1,
     )
-    pic._entries[seg_hash] = e
+    pic._store_entry(e)
     pic._host_lru.append(e)
     return e
 
@@ -311,7 +313,7 @@ def test_lock_ref_blocks_host_evict_of_hit_hold():
     pic = _make_picache()
     locked = _host_entry(pic, b"lck", last_access=5.0)   # oldest, but pinned
     _host_entry(pic, b"fre", last_access=20.0)    # younger, evictable
-    locked.lock_ref = 1
+    acquire_segment_lock(pic, locked)
 
     # every host-evict selector must skip the locked (oldest) entry.
     assert pic.peek_oldest_evictable_host(EvictParams(num_tokens=1)) == 20.0

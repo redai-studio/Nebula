@@ -43,6 +43,8 @@ def _mk_write_picache(controller):
 
     pic = object.__new__(PICache)
     pic._entries = {}
+    pic._resident_full_tokens = pic._resident_mamba_slots = 0
+    pic._locked_full_tokens = pic._locked_mamba_slots = 0
     pic._pic_pending = {}
     pic._pic_sentinel = -1000
     pic._hicache_controller = controller

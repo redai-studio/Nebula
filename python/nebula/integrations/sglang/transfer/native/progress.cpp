@@ -184,6 +184,8 @@ struct Runtime {
     std::string path,recipe,error;
     std::mutex mutex;
     std::map<Key,std::vector<std::shared_ptr<Entry>>> entries;
+    // publish retains one generation per key; preserve snapshot key ordering.
+    std::map<Key,std::shared_ptr<Entry>> held_entries;
     std::vector<std::shared_ptr<Entry>> publications;
     std::array<std::vector<Geometry>,4> geometry;
     std::vector<RegisteredRange> registered;
@@ -268,6 +270,10 @@ struct Runtime {
         initialized=true;
     }
     bool ready(const std::shared_ptr<Entry>& e) {return e->ready;}
+    void update_holds(const std::shared_ptr<Entry>& entry) { // mutex held
+        if(entry->eviction_holds())held_entries[entry->key]=entry;
+        else held_entries.erase(entry->key);
+    }
     void progress_publications() {
         std::vector<std::shared_ptr<Entry>> pending;
         {std::lock_guard<std::mutex> lock(mutex);pending=publications;}
@@ -289,6 +295,7 @@ struct Runtime {
             entry->indices=std::move(indices);entry->pending=nullptr;
             publications.erase(std::remove(publications.begin(),publications.end(),entry),publications.end());
             entry->ready=true;
+            update_holds(entry);
         }
     }
     void queue(uint64_t client,uint8_t opcode,uint64_t sequence,const Bytes& payload={}) {
@@ -355,6 +362,7 @@ struct Runtime {
     void release_lease(std::map<uint64_t,Lease>::iterator it) { // mutex held; no live DMA
         auto entry=it->second.entry;
         if(entry->pins) --entry->pins;
+        update_holds(entry);
         released.push_back(entry->identity);
         stats[6].fetch_sub(1,std::memory_order_relaxed);
         auto room=rooms.find(it->second.room);
@@ -394,6 +402,7 @@ struct Runtime {
                         id=lease.id;
                         leases.emplace(id,std::move(lease));
                         ++entry->pins;++room.active;
+                        update_holds(entry);
                         stats[0].fetch_add(1,std::memory_order_relaxed);
                         stats[6].fetch_add(1,std::memory_order_relaxed);
                         break;
@@ -929,6 +938,7 @@ uint64_t nb_hit_publish(void* p,const uint8_t* key,uint64_t identity,const int32
         if(!entry->ready)r.publications.push_back(entry);
         entry->generation=r.next_generation++;
         current.swap(replacement);result=entry->generation;
+        r.update_holds(entry);
     });
     return result;
 }
@@ -943,17 +953,15 @@ int nb_hit_pin_snapshot(void* p,uint64_t* triples,uint32_t capacity,uint32_t* co
     const auto status=call(p,[&](Runtime& r){
         if(!count)throw std::invalid_argument("pin snapshot count is null");
         std::lock_guard<std::mutex> lock(r.mutex);
-        uint32_t required=0;
-        for(const auto& group:r.entries)for(const auto& entry:group.second)
-            if(entry->eviction_holds())++required;
+        const auto required=r.held_entries.size();
         *count=required;
         // Capacity discovery is an expected API result, not a worker failure.
         if(required>capacity) {result=-1;return;}
         if(required && !triples)throw std::invalid_argument("pin snapshot output is null");
         size_t offset=0;
-        for(const auto& group:r.entries)for(const auto& entry:group.second) {
+        for(const auto& held:r.held_entries) {
+            const auto& entry=held.second;
             const auto effective=entry->eviction_holds();
-            if(!effective)continue;
             triples[offset++]=entry->identity;
             triples[offset++]=entry->generation;
             triples[offset++]=effective;
@@ -988,7 +996,7 @@ uint32_t nb_hit_drain_touches(void* p,uint64_t* triples,uint32_t maximum) {
     return count;
 }
 int nb_hit_ack_touches(void* p,uint64_t sequence) {
-    return call(p,[&](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);for(auto it=r.delivered.begin();it!=r.delivered.end()&&it->first<=sequence;){if(it->second->dirty)--it->second->dirty;it=r.delivered.erase(it);}});
+    return call(p,[&](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);for(auto it=r.delivered.begin();it!=r.delivered.end()&&it->first<=sequence;){if(it->second->dirty)--it->second->dirty;r.update_holds(it->second);it=r.delivered.erase(it);}});
 }
 uint32_t nb_hit_drain_released(void* p,uint64_t* identities,uint32_t maximum) {
     uint32_t count=0;
@@ -997,7 +1005,7 @@ uint32_t nb_hit_drain_released(void* p,uint64_t* identities,uint32_t maximum) {
     return count;
 }
 int nb_hit_clear(void* p) {
-    return call(p,[](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);for(auto& item:r.entries)for(auto& e:item.second)if(e->eviction_holds())throw std::runtime_error("native hit source is pinned, pending, or has unacknowledged touches");r.entries.clear();r.touches.clear();r.delivered.clear();r.released.clear();r.local_claims.clear();});
+    return call(p,[](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);for(auto& item:r.entries)for(auto& e:item.second)if(e->eviction_holds())throw std::runtime_error("native hit source is pinned, pending, or has unacknowledged touches");r.entries.clear();r.held_entries.clear();r.touches.clear();r.delivered.clear();r.released.clear();r.local_claims.clear();});
 }
 uint32_t nb_hit_drain_local(void* p,uint64_t* triples,uint32_t maximum) {
     uint32_t count=0;

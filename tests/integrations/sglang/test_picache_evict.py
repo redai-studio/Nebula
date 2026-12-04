@@ -1,6 +1,6 @@
 import torch, time
 import pytest
-from nebula.integrations.sglang.cache.picache import PICache
+from nebula.integrations.sglang.cache.picache import PICache, acquire_segment_lock
 from nebula.algorithms import get_algorithm
 from nebula.integrations.sglang.serving.segments import segment_hash
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -29,7 +29,7 @@ def test_evict_lru_skips_locked():
     e1 = pc._insert_segment(h1, torch.tensor([1,2,3]), torch.tensor([10,11,12]), 100)
     time.sleep(0.001)
     pc._insert_segment(h2, torch.tensor([4,5,6]), torch.tensor([20,21,22]), 200)
-    e1.lock_ref = 1
+    acquire_segment_lock(pc, e1)
     r = pc.evict(EvictParams(num_tokens=3))
     assert r.num_tokens_evicted == 3
     assert h2 not in pc._entries

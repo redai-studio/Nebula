@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import torch
 import nebula.integrations.sglang.cache.picache as picache
-from nebula.integrations.sglang.cache.picache import PICache
+from nebula.integrations.sglang.cache.picache import PICache, acquire_segment_lock, release_segment_lock
 from nebula.algorithms import get_algorithm
 from nebula.algorithms.hypic import HYPICSetting
 from nebula.integrations.sglang.serving.segments import segment_hash
@@ -25,9 +25,14 @@ def _pc_no_mamba():
     class A:
         page_size = 1
         device = "cpu"
+        def __init__(self): self.copies = []
         def available_size(self): return 4096
         def alloc(self, n): return torch.arange(n, dtype=torch.int64)
         def free(self, idx): self.last_free = idx
+        def translate_kv_indices_for_transfer(self, indices): return indices
+        def get_kvcache(self):
+            return SimpleNamespace(move_kv_cache=lambda dst, src:
+                                   self.copies.append((dst.tolist(), src.tolist())))
 
     allocator = A()
 
@@ -71,6 +76,7 @@ def test_no_mamba_cache_unfinished_req_inserts_miss_segments():
     assert e.full_kv_slots.tolist() == [777, 778, 779]
     assert e.mamba_state_slot is None  # No mamba slot for non-Mamba models
     assert h in req.pic_segment_entries
+    assert pc.token_to_kv_pool_allocator.copies == [([777, 778, 779], [877, 878, 879])]
 
 
 def test_no_mamba_cache_unfinished_req_hypic():
@@ -146,7 +152,6 @@ def test_no_mamba_evict():
     h = segment_hash(seg_ids)
     # Insert segment with mamba_state_slot=None
     e = pc._insert_segment(h, torch.tensor(seg_ids), torch.tensor([10, 11, 12]), None)
-    e.lock_ref = 0
 
     from sglang.srt.mem_cache.base_prefix_cache import EvictParams
     result = pc.evict(EvictParams(num_tokens=3, mamba_num=0))
@@ -173,14 +178,14 @@ def test_no_mamba_mamba_sizes():
     assert pc.mamba_protected_size() == 0
 
     entry = pc._entries[h]
-    entry.lock_ref = 1
+    acquire_segment_lock(pc, entry)
     assert pc.mamba_evictable_size() == 0
     assert pc.mamba_protected_size() == 0
 
     # Slot zero is allocated state, unlike None.
-    entry.mamba_state_slot = 0
+    pc._set_device_slots(entry, entry.full_kv_slots, 0)
     assert pc.mamba_protected_size() == 1
-    entry.lock_ref = 0
+    release_segment_lock(pc, entry)
     assert pc.mamba_evictable_size() == 1
     assert pc.mamba_protected_size() == 0
 

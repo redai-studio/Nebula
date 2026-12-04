@@ -96,10 +96,20 @@ class SegmentEntry:
     transient: bool = False
 
 
+def acquire_segment_lock(cache, entry, count=1):
+    """Acquire a Python hold and account only the unlocked-to-locked boundary."""
+    was_locked = entry.lock_ref > 0
+    entry.lock_ref += count
+    if not was_locked and entry.lock_ref > 0:
+        cache._account_locked_entry(entry, 1)
+
+
 def release_segment_lock(cache, entry, count=1):
     """Release one request/transfer hold; active-only data has no idle lifetime."""
     if entry.lock_ref > 0:
         entry.lock_ref -= count
+        if entry.lock_ref <= 0:
+            cache._account_locked_entry(entry, -1)
         if entry.lock_ref == 0 and getattr(entry, "transient", False):
             cache._drop_entry(entry)
 
@@ -203,6 +213,8 @@ class PICache(BasePrefixCache):
 
         self._active_kv_reqs = {}
         self._entries: Dict[bytes, SegmentEntry] = {}
+        self._resident_full_tokens = self._resident_mamba_slots = 0
+        self._locked_full_tokens = self._locked_mamba_slots = 0
         self._pic_hit_progress = None
         # host-LRU over SegmentEntry (spec §4.5): membership = host-resident AND
         # device-absent (host_value set, full_kv_slots None). Appended on demote
@@ -338,7 +350,7 @@ class PICache(BasePrefixCache):
     def temporary_match_lock(self, req):
         entries = tuple((getattr(req, "pic_segment_entries", None) or {}).values())
         for entry in entries:
-            entry.lock_ref += 1
+            acquire_segment_lock(self, entry)
         return _PICMatchLock(entries)
 
     def lock(self, node):
@@ -465,8 +477,7 @@ class PICache(BasePrefixCache):
                 self._pic_publish_ready(entry)
                 return
             self._free_device_slots(pinned)
-            entry.full_kv_slots = None
-            entry.mamba_state_slot = None
+            self._set_device_slots(entry, None, None)
             self._host_lru_add(entry)
             # device→host demote (write_back ack landed, entry now host-only): the
             # segment survives on host, so re-advertise it as host-resident (reuse
@@ -792,10 +803,9 @@ class PICache(BasePrefixCache):
         self._pic_pending[sentinel] = (entry, "early_load", None)
         # Matching can use these slots now with a per-layer dependency. Scatter
         # uses the complete Host copy until the shared controller reaps this ACK.
-        entry.lock_ref += 1
+        acquire_segment_lock(self, entry)
         reload.kv._pic_load_ack = sentinel
-        entry.full_kv_slots = reload.kv
-        entry.mamba_state_slot = reload.state_slot
+        self._set_device_slots(entry, reload.kv, reload.state_slot)
 
     def early_load_consumer(self, native_index):
         if native_index >= 0 or not self._early_loads:
@@ -1008,9 +1018,8 @@ class PICache(BasePrefixCache):
         # Scatter DMA cannot use per-layer forward waits. Track this
         # allocation by its existing load ACK so scatter can use the complete host copy.
         device_kv._pic_load_ack = sentinel
-        entry.full_kv_slots = device_kv
-        if new_mamba is not None:
-            entry.mamba_state_slot = new_mamba
+        self._set_device_slots(entry, device_kv,
+                               new_mamba if new_mamba is not None else entry.mamba_state_slot)
         # Register the load ack: B2's load-branch is a deliberate no-op (enqueue-
         # rebind already made it correct). No pinned device slots to free.
         self._pic_pending[sentinel] = (entry, "load", None)
@@ -1084,6 +1093,8 @@ class PICache(BasePrefixCache):
         # when HAPIC keeps many segment states. Drop the index here and let
         # the pools' clear() methods rebuild their free lists in one shot.
         self._entries.clear()
+        self._resident_full_tokens = self._resident_mamba_slots = 0
+        self._locked_full_tokens = self._locked_mamba_slots = 0
         # Hierarchical: flush wholesale-clears the host pool + KV allocator, so a
         # retained host-LRU member or pinned write-back now references reindexed
         # slots -> a later _host_evict_one / late write-ack would free live slots
@@ -1115,24 +1126,63 @@ class PICache(BasePrefixCache):
             and (self._pic_entry_pinned(entry, pins) or id(entry) in inflight) == protected
         )
 
+    def _account_locked_entry(self, entry, delta):
+        if (self._entries.get(entry.seg_hash) is entry
+                and entry.full_kv_slots is not None):
+            self._locked_full_tokens += delta * int(entry.full_kv_slots.numel())
+            self._locked_mamba_slots += delta * int(entry.mamba_state_slot is not None)
+
+    def _account_device_entry(self, entry, delta):
+        if (self._entries.get(entry.seg_hash) is not entry
+                or entry.full_kv_slots is None):
+            return
+        self._resident_full_tokens += delta * int(entry.full_kv_slots.numel())
+        self._resident_mamba_slots += delta * int(entry.mamba_state_slot is not None)
+        if entry.lock_ref > 0:
+            self._account_locked_entry(entry, delta)
+
+    def _store_entry(self, entry):
+        previous = self._entries.get(entry.seg_hash)
+        if previous is not None:
+            self._account_device_entry(previous, -1)
+        self._entries[entry.seg_hash] = entry
+        self._account_device_entry(entry, 1)
+
+    def _set_device_slots(self, entry, kv, state):
+        self._account_device_entry(entry, -1)
+        entry.full_kv_slots = kv
+        entry.mamba_state_slot = state
+        self._account_device_entry(entry, 1)
+
+    def _extra_device_protected(self):
+        # Only native/pending protection outside Python locks remains dynamic.
+        # Resolve native identities through the existing generation-checked view.
+        pins = self._pic_pin_snapshot()
+        entries = {id(entry): entry for entry, _, _ in self._pic_pending.values()}
+        if pins:
+            records = self._pic_hit_progress.records
+            for identity in pins:
+                record = records.get(identity)
+                if record is not None:
+                    entries[identity] = record['entry']
+        tokens = states = 0
+        for entry in entries.values():
+            if (self._entries.get(entry.seg_hash) is entry
+                    and entry.full_kv_slots is not None and entry.lock_ref <= 0):
+                tokens += int(entry.full_kv_slots.numel())
+                states += int(entry.mamba_state_slot is not None)
+        return tokens, states
+
     def evictable_size(self) -> int:
-        return sum(
-            int(e.full_kv_slots.numel())
-            for e in self._device_entries()
-        )
+        extra, _ = self._extra_device_protected()
+        return self._resident_full_tokens - self._locked_full_tokens - extra
 
     def protected_size(self) -> int:
-        return sum(
-            int(e.full_kv_slots.numel())
-            for e in self._device_entries(protected=True)
-        )
+        extra, _ = self._extra_device_protected()
+        return self._locked_full_tokens + extra
 
     def total_size(self) -> int:
-        return sum(
-            int(e.full_kv_slots.numel())
-            for e in self._entries.values()
-            if e.full_kv_slots is not None
-        )
+        return self._resident_full_tokens
 
     def resident_seg_token_hashes(self) -> List[int]:
         """Router-directory keys (u64 seg_token_hash) of every currently-resident
@@ -1183,16 +1233,12 @@ class PICache(BasePrefixCache):
         return self.evictable_size()
 
     def mamba_evictable_size(self) -> int:
-        return sum(
-            1 for e in self._device_entries()
-            if e.mamba_state_slot is not None
-        )
+        _, extra = self._extra_device_protected()
+        return self._resident_mamba_slots - self._locked_mamba_slots - extra
 
     def mamba_protected_size(self) -> int:
-        return sum(
-            1 for e in self._device_entries(protected=True)
-            if e.mamba_state_slot is not None
-        ) + self._inflight_mamba_slots
+        _, extra = self._extra_device_protected()
+        return self._locked_mamba_slots + extra + self._inflight_mamba_slots
 
     def full_protected_size(self) -> int:
         return self.protected_size() + self._inflight_full_tokens
@@ -1301,7 +1347,7 @@ class PICache(BasePrefixCache):
             entry.full_kv_slots._pic_xfer_indices = indices
         if (indices_cpu := getattr(full_kv_slots, "_pic_xfer_indices_cpu", None)) is not None:
             entry.full_kv_slots._pic_xfer_indices_cpu = indices_cpu
-        self._entries[seg_hash] = entry
+        self._store_entry(entry)
         if entry.seg_token_hash is not None and retained:
             self._emit_residency(entry.seg_token_hash, "store", entry.is_replica)
         # Registration == a segment's first access (spec §4.1): route it through the
@@ -1320,7 +1366,7 @@ class PICache(BasePrefixCache):
         self._pic_drain_hit_touches()
         existing = self._entries.get(seg_hash)
         if existing is not None:
-            existing.lock_ref += 1
+            acquire_segment_lock(self, existing)
             return existing
         # Faithful replica visibility (DEFAULT-ON): give this transfer-injected copy
         # the SAME router-directory key its owner has (xxh3 over the segment's own
@@ -1342,7 +1388,7 @@ class PICache(BasePrefixCache):
             is_replica=True,
             allow_transient=True,
         )
-        entry.lock_ref += 1
+        acquire_segment_lock(self, entry)
         return entry
 
     def segment_key(self, req, span, *, original=False):
@@ -1400,7 +1446,7 @@ class PICache(BasePrefixCache):
                     h_bytes = self.segment_key(req, (start, end))
                 entry = self._match_segment(h_bytes, seg_token_ids)
                 if entry is not None:
-                    entry.lock_ref += 1
+                    acquire_segment_lock(self, entry)
                     pinned.append(entry)
                     if entry.full_kv_slots is None and entry.host_value is not None:
                         # host-only hit (device demoted, host copy live): load back to
@@ -1789,6 +1835,7 @@ class PICache(BasePrefixCache):
             if victim.seg_token_hash is not None:
                 self._emit_residency(victim.seg_token_hash, "remove", victim.is_replica)
             self.__dict__.get("_pic_combine_hit_hashes", set()).discard(victim.seg_hash)
+            self._account_device_entry(victim, -1)
             self._entries.pop(victim.seg_hash, None)
         else:
             self._pic_publish_ready(victim)
@@ -1912,6 +1959,7 @@ class PICache(BasePrefixCache):
         if e.seg_token_hash is not None and not e.transient:
             self._emit_residency(e.seg_token_hash, "remove", e.is_replica)
         self.__dict__.get("_pic_combine_hit_hashes", set()).discard(e.seg_hash)
+        self._account_device_entry(e, -1)
         del self._entries[e.seg_hash]
         return n_tokens, freed_mamba
 
@@ -1937,8 +1985,7 @@ class PICache(BasePrefixCache):
             # (host-only) + host copy; segment survives (spec §4.3).
             n_tokens = int(e.full_kv_slots.numel())
             self._free_device_slots((e.full_kv_slots, e.mamba_state_slot))
-            e.full_kv_slots = None
-            e.mamba_state_slot = None
+            self._set_device_slots(e, None, None)
             self._host_lru_add(e)
             # device→host demote (host copy already present, device freed sync):
             # entry survives host-only, re-advertise as host-resident (reuse store,
@@ -2032,12 +2079,11 @@ class PICache(BasePrefixCache):
             mamba_num_evicted=evicted_mamba,
         )
 
-    @staticmethod
-    def _acquire_req_entry_lock(req, entry) -> None:
+    def _acquire_req_entry_lock(self, req, entry) -> None:
         held = req.pic_entry_locks.get(entry.seg_hash)
         count = held[1] if held is not None else 0
         req.pic_entry_locks[entry.seg_hash] = (entry, count + 1)
-        entry.lock_ref += 1
+        acquire_segment_lock(self, entry)
         req._pic_locks_released = False
 
     def inc_lock_ref(self, node: Any) -> IncLockRefResult:

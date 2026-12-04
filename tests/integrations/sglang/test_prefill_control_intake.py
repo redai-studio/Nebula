@@ -297,9 +297,12 @@ def test_notification_duplicate_and_source_reap_preserve_active_request_slots(mo
                      _completed_on_all_ranks=lambda _, values: values,
                      _reclaim_quarantine=lambda *_: 0, _try_release_combines=lambda *a, **kw: None,
                      log_pic_perf=lambda *a, **kw: None)
+    _function(pic, "acquire_segment_lock", namespace)
     _function(pic, "release_segment_lock", namespace)
     for name in ("_poll_writes", "_reap_inflight", "_finish_pending_cleanup"):
         _function(sx, name, namespace)
+    cache._pic_drain_hit_touches = MethodType(
+        _method(pic, "PICache", "_pic_drain_hit_touches", namespace), cache)
     cache.inject_received_segment = MethodType(
         _method(pic, "PICache", "inject_received_segment", namespace), cache)
     drain = _function(sx, "drain_transfers", namespace)
@@ -330,6 +333,7 @@ def test_source_ready_only_defers_first_d2h_then_uses_original_pin_handoff():
     namespace = dict(logger=logging.getLogger(__name__), time=time, np=NS(integer=int),
                      torch=NS(device=lambda value: value), _attn_tp_gt1=lambda _: False,
                      _entry_tier=lambda _: "device")
+    _function(pic, "acquire_segment_lock", namespace)
     _function(pic, "release_segment_lock", namespace)
     _function(sx, "_start_write", namespace)
     push = _function(sx, "try_push_pending", namespace)

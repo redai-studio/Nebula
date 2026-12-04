@@ -13,7 +13,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from nebula.integrations.sglang.cache.uni_cache import UniCache
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
+from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry, acquire_segment_lock, release_segment_lock
 
 from .cache_fixtures import _mk_write_picache, _StubWriteController
 from sglang.srt.managers.cache_controller import HiCacheAck
@@ -45,6 +45,7 @@ def _mk_bare_picache():
     two fields on_hicache_ack / _next_sentinel read."""
     pic = object.__new__(PICache)
     pic._early_loads = {}
+    pic._entries = {}
     pic._pic_pending = {}
     pic._pic_sentinel = -1000
     pic._host_lru = []
@@ -701,7 +702,7 @@ def test_selective_never_reused_demote_drops_no_backup():
     ctrl = _StubDemoteController(write_policy="write_through_selective")
     pic = _mk_demote_picache(ctrl)
     entry = _mk_device_entry()                       # host_value None (never reused)
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
 
     nt, nm = pic._demote_or_drop(entry)
 
@@ -952,6 +953,8 @@ def _mk_demote_picache(controller):
     pic = object.__new__(PICache)
     pic._early_loads = {}
     pic._entries = {}
+    pic._resident_full_tokens = pic._resident_mamba_slots = 0
+    pic._locked_full_tokens = pic._locked_mamba_slots = 0
     pic._pic_pending = {}
     pic._pic_sentinel = -1000
     pic._host_lru = []
@@ -977,7 +980,7 @@ def test_pending_device_slots_are_not_admission_capacity(kind):
     pic = _mk_demote_picache(_StubDemoteController())
     pic._inflight_full_tokens, pic._inflight_mamba_slots = 7, 2
     entry = _mk_device_entry(host_value=torch.arange(4), mamba_host_value=20)
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     sentinel = pic._next_sentinel()
     pinned = (entry.full_kv_slots, entry.mamba_state_slot) if kind == "write" else None
     pic._pic_pending[sentinel] = (entry, kind, pinned)
@@ -988,10 +991,10 @@ def test_pending_device_slots_are_not_admission_capacity(kind):
     assert pic.protected_size() == pic.total_size() == 4
     assert pic.full_evictable_size() + pic.full_protected_size() == 4 + 7
     assert pic.mamba_evictable_size() + pic.mamba_protected_size() == 1 + 2
-    entry.lock_ref = 1
+    acquire_segment_lock(pic, entry)
     assert pic.protected_size() == 4  # Request and DMA pins own the same slots.
     assert pic.mamba_protected_size() == 1 + 2
-    entry.lock_ref = 0
+    release_segment_lock(pic, entry)
     assert pic.peek_oldest_evictable(params) is None
     result = pic.evict(params)
     assert (result.num_tokens_evicted, result.mamba_num_evicted) == (0, 0)
@@ -1020,7 +1023,7 @@ def test_demote_write_through_sync_frees_backed_copy():
     pic = _mk_demote_picache(_StubDemoteController())
     entry = _mk_device_entry(host_value=torch.tensor([1000, 1001, 1002, 1003]),
                              mamba_host_value=2000)
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     freed = []
     pic._free_device_slots = lambda pinned: freed.append(pinned)
 
@@ -1045,7 +1048,7 @@ def test_demote_write_back_sync_frees_before_return():
 
         allocator.free = free_after_sync
     entry = _mk_device_entry()                       # host_value None -> write_back
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     dev_kv_before = entry.full_kv_slots
 
     nt, nm = pic._demote_or_drop(entry)
@@ -1087,7 +1090,7 @@ def test_write_back_ack_relocked_does_not_free_device():
     ctrl = _StubDemoteController()
     pic = _mk_demote_picache(ctrl)
     entry = _mk_device_entry()                       # host_value None -> write_back
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     dev_kv_before = entry.full_kv_slots
     assert pic._demote_write_back(entry) is True  # isolate the pre-ACK window
     sentinel = ctrl.writes[0][1]
@@ -1127,15 +1130,14 @@ def test_host_lru_members_never_device_resident():
     pic = _mk_demote_picache(_StubDemoteController())
     entry = _mk_device_entry(host_value=torch.tensor([1000, 1001, 1002, 1003]),
                              mamba_host_value=2000)
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     pic._free_device_slots = lambda pinned: None
     pic._demote_or_drop(entry)
     assert pic._host_only(entry) is True
     assert any(x is entry for x in pic._host_lru)
 
     # simulate a B4 load-back rebind: device-resident again -> NOT a host member.
-    entry.full_kv_slots = torch.tensor([20, 21, 22, 23], dtype=torch.int64)
-    entry.mamba_state_slot = 9
+    pic._set_device_slots(entry, torch.tensor([20, 21, 22, 23], dtype=torch.int64), 9)
     assert pic._host_only(entry) is False
     # a rebound entry is skipped by host-victim selection (lazily cleaned).
     assert pic._host_lru_pop_victim() is None
@@ -1152,13 +1154,13 @@ def test_host_full_drops_lru_victim():
         host_value=torch.tensor([5000, 5001], dtype=torch.int64),
         mamba_host_value=6000,
     )
-    pic._entries[victim.seg_hash] = victim
+    pic._store_entry(victim)
     pic._host_lru.append(victim)
 
     # a fresh device entry demoting write_back -> first write() host-full -> evict
     # the victim (evict_host + MambaPoolHost.free), then the retried write lands.
     entry = _mk_device_entry()
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     ok = pic._demote_write_back(entry)
 
     assert ok is True
@@ -1178,8 +1180,8 @@ def test_evict_gate_off_unchanged():
     pic = _mk_demote_picache(controller=None)
     e1 = _mk_device_entry(seg_hash=b"a")
     e2 = _mk_device_entry(seg_hash=b"b")
-    pic._entries[e1.seg_hash] = e1
-    pic._entries[e2.seg_hash] = e2
+    pic._store_entry(e1)
+    pic._store_entry(e2)
 
     res = pic.evict(EvictParams(num_tokens=4, mamba_num=0))
 
@@ -1226,10 +1228,10 @@ def test_reset_clears_host_lru_and_pending():
     backed = _mk_device_entry(seg_hash=b"backed",
                               host_value=torch.tensor([1000, 1001, 1002, 1003]),
                               mamba_host_value=2000)
-    pic._entries[backed.seg_hash] = backed
+    pic._store_entry(backed)
     pic._demote_or_drop(backed)                 # -> host-only, joins host-LRU
     unbacked = _mk_device_entry(seg_hash=b"unbacked")
-    pic._entries[unbacked.seg_hash] = unbacked
+    pic._store_entry(unbacked)
     pic._demote_write_back(unbacked)            # -> pinned write-back in _pic_pending
     assert pic._host_lru and pic._pic_pending
 
@@ -1243,7 +1245,7 @@ def test_demote_write_back_host_full_no_victim_returns_false():
     ctrl = _StubDemoteController(host_full=True)   # write() -> None persistently
     pic = _mk_demote_picache(ctrl)                 # empty host-LRU -> no victim
     entry = _mk_device_entry()
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     dev_before = entry.full_kv_slots
 
     assert pic._demote_write_back(entry) is False
@@ -1260,15 +1262,14 @@ def test_rebind_then_redemote_evict_no_double_free():
     pic = _mk_demote_picache(_StubDemoteController())
     entry = _mk_device_entry(host_value=torch.tensor([1000, 1001, 1002, 1003]),
                              mamba_host_value=2000)
-    pic._entries[entry.seg_hash] = entry
+    pic._store_entry(entry)
     freed = []
     pic._free_device_slots = lambda pinned: freed.append(pinned)
 
     pic._demote_or_drop(entry)                      # cycle 1: write_through demote
     assert len(freed) == 1 and pic._host_only(entry)
 
-    entry.full_kv_slots = torch.tensor([20, 21, 22, 23], dtype=torch.int64)  # rebind
-    entry.mamba_state_slot = 9
+    pic._set_device_slots(entry, torch.tensor([20, 21, 22, 23], dtype=torch.int64), 9)  # rebind
     assert not pic._host_only(entry)
 
     pic._demote_or_drop(entry)                      # cycle 2: re-demote
@@ -1404,19 +1405,22 @@ def test_match_lifetime_during_host_load(monkeypatch, duplicate, initial_lock, o
     pic.mamba_allocator = MambaSlotAllocator(2, "cpu")
     slots = pic.mamba_allocator.alloc(2)
     a = _mk_device_entry(host_value=torch.arange(4), mamba_host_value=20)
-    a.mamba_state_slot, a.lock_ref = int(slots[0]), initial_lock
+    pic._set_device_slots(a, a.full_kv_slots, int(slots[0]))
+    acquire_segment_lock(pic, a, initial_lock)
     b = _mk_host_only_entry()
     b.token_ids = torch.tensor([5, 6, 7, 8])
     c = _mk_device_entry()
-    c.token_ids, c.mamba_state_slot = torch.tensor([9, 10, 11, 12]), int(slots[1])
-    c.lock_ref = 1 if outcome == "no_evictable" else 0
+    c.token_ids = torch.tensor([9, 10, 11, 12])
+    pic._set_device_slots(c, c.full_kv_slots, int(slots[1]))
+    if outcome == "no_evictable":
+        acquire_segment_lock(pic, c)
     for entry in (a, b, c):
         key_req = SimpleNamespace(
             origin_input_ids=entry.token_ids, pic_segments=[(0, len(entry.token_ids))],
             pic_segment_cacheable=[True], pic_segment_roles=["chunk"],
         )
         entry.seg_hash = pic.segment_key(key_req, key_req.pic_segments[0])
-        pic._entries[entry.seg_hash] = entry
+        pic._store_entry(entry)
     tokens = a.token_ids.tolist() * (2 if duplicate else 1) + b.token_ids.tolist() + [99]
     end = len(tokens) - 1
     req = SimpleNamespace(kv=ReqKvInfo(), origin_input_ids=tokens,

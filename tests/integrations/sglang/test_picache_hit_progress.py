@@ -7,7 +7,7 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from nebula.integrations.sglang.cache.picache import (
-    PICache, SegmentEntry, release_segment_lock,
+    PICache, SegmentEntry, acquire_segment_lock, release_segment_lock,
 )
 from .test_picache_write_back_evict import _make_picache
 
@@ -21,6 +21,7 @@ class _Progress:
 
     def __init__(self):
         self.entries = {}
+        self.records = {}
         self.pins = {}
         self.touches = []
         self.dirty = {}
@@ -30,6 +31,7 @@ class _Progress:
 
     def publish(self, entry, ready_event=None):
         self.entries[entry.seg_hash] = entry
+        self.records[id(entry)] = dict(entry=entry)
         return True
 
     def pin_count(self, entry):
@@ -61,6 +63,7 @@ class _Progress:
         if any(self.pins.values()):
             raise RuntimeError("active DMA lease")
         self.entries.clear()
+        self.records.clear()
         self.dirty.clear()
 
     def acquire(self, key, sequence):
@@ -94,7 +97,7 @@ def _entry(cache, key, age=1, *, host=False, transient=False):
         host_value=torch.tensor([100, 101]) if host else None,
         transient=transient,
     )
-    cache._entries[key] = entry
+    cache._store_entry(entry)
     if host:
         cache._host_lru_add(entry)
     cache._pic_publish_ready(entry)
@@ -123,9 +126,9 @@ def test_ready_device_pin_prevents_reclamation_and_counts_protection():
 def test_size_scan_reads_one_fresh_snapshot_without_per_entry_queries(monkeypatch, method, first, second):
     cache = _cache()
     source = _entry(cache, b'source')
-    source.mamba_state_slot = 1
+    cache._set_device_slots(source, source.full_kv_slots, 1)
     other = _entry(cache, b'other')
-    other.full_kv_slots = torch.tensor([20, 21, 22])
+    cache._set_device_slots(other, torch.tensor([20, 21, 22]), other.mamba_state_slot)
     progress = cache._pic_hit_progress
     progress.pins[id(source)] = 1
 
@@ -138,6 +141,99 @@ def test_size_scan_reads_one_fresh_snapshot_without_per_entry_queries(monkeypatc
     progress.pins = {id(other): 1}
     assert getattr(cache, method)() == second
     assert progress.snapshot_calls == 2
+
+
+@pytest.mark.parametrize('native_progress', [False, True])
+def test_size_scan_tracks_live_locks_residency_replacement_and_reset(native_progress):
+    cache = _cache()
+    progress = cache._pic_hit_progress
+    if not native_progress:
+        cache._pic_hit_progress = None
+    source = _entry(cache, b'source')
+    cache._set_device_slots(source, source.full_kv_slots, 1)
+    _entry(cache, b'other')
+    host = _entry(cache, b'host', host=True)
+
+    def sizes():
+        return (cache.evictable_size(), cache.protected_size(),
+                cache.mamba_evictable_size(), cache.mamba_protected_size())
+
+    assert sizes() == (4, 0, 1, 0)
+    acquire_segment_lock(cache, source)
+    assert sizes() == (2, 2, 0, 1)
+    release_segment_lock(cache, source)
+    assert sizes() == (4, 0, 1, 0)
+    if native_progress:
+        progress.pins[id(source)] = 1
+        assert sizes() == (2, 2, 0, 1)
+        progress.pins.clear()
+
+    cache._pic_pending[-1000] = (source, 'load', None)
+    assert sizes() == (2, 2, 0, 1)
+    acquire_segment_lock(cache, source, 2)
+    # A stale hold belongs to the old identity, not a replacement with its key.
+    replacement = _entry(cache, b'source')
+    cache._set_device_slots(replacement, torch.arange(3), replacement.mamba_state_slot)
+    release_segment_lock(cache, source, 2)
+    assert sizes() == (5, 0, 0, 0)
+    cache._pic_pending.clear()
+    cache._set_device_slots(host, torch.arange(4), 2)
+    assert sizes() == (9, 0, 1, 0)
+    cache._pic_pending[-1001] = (host, 'early_load', None)
+    if native_progress:
+        progress.pins[id(host)] = 1
+    assert sizes() == (5, 4, 0, 1)
+    cache._pic_pending.clear()
+    progress.pins.clear()
+    cache._set_device_slots(host, None, host.mamba_state_slot)
+    assert sizes() == (5, 0, 0, 0)
+    cache._pic_residency_deltas = {}
+    cache.reset()
+    assert sizes() == (0, 0, 0, 0)
+
+
+def test_incremental_sizes_deduplicate_holds_without_scanning_resident_entries():
+    cache = _cache()
+    source = _entry(cache, b'source')
+    cache._set_device_slots(source, source.full_kv_slots, 0)
+    other = _entry(cache, b'other')
+    host = _entry(cache, b'host', host=True)
+    acquire_segment_lock(cache, source, 2)
+    cache._pic_pending.update({-1: (source, 'load', None),
+                               -2: (other, 'write', None),
+                               -3: (other, 'wt_backup', None)})
+    progress = cache._pic_hit_progress
+    progress.pins = {id(source): 1, id(other): 2, id(host): 1}
+
+    class NoScan(dict):
+        def values(self):
+            raise AssertionError('capacity queries must not scan resident entries')
+
+    cache._entries = NoScan(cache._entries)
+    assert cache.total_size() == 4
+    assert cache.evictable_size() == cache.mamba_evictable_size() == 0
+    assert cache.protected_size() == 4 and cache.mamba_protected_size() == 1
+    release_segment_lock(cache, source)
+    assert cache.protected_size() == 4
+    release_segment_lock(cache, source)
+    assert cache.protected_size() == 4  # Native/pending holds remain authoritative.
+    progress.pins.clear()
+    cache._pic_pending.clear()
+    assert cache.evictable_size() == 4 and cache.mamba_evictable_size() == 1
+    assert cache.protected_size() == cache.mamba_protected_size() == 0
+
+
+def test_incremental_sizes_exclude_borrowed_radix_entries():
+    cache = _cache()
+    borrowed = SegmentEntry(b'radix', torch.arange(7), None, mamba_state_slot=0)
+    acquire_segment_lock(cache, borrowed)
+    cache._set_device_slots(borrowed, torch.arange(9), 1)
+    cache._pic_pending[-1] = (borrowed, 'load', None)
+    cache._pic_hit_progress.publish(borrowed)
+    cache._pic_hit_progress.pins[id(borrowed)] = 1
+    release_segment_lock(cache, borrowed)
+    assert cache.total_size() == cache.evictable_size() == cache.protected_size() == 0
+    assert cache.mamba_evictable_size() == cache.mamba_protected_size() == 0
 
 
 @pytest.mark.parametrize("newer_python_touch", [False, True])
@@ -174,7 +270,7 @@ def test_host_pin_prevents_host_eviction_until_dma_finishes():
 def test_transient_last_python_unlock_waits_for_native_dma_then_drops():
     cache = _cache()
     source = _entry(cache, b"active", transient=True)
-    source.lock_ref = 1
+    acquire_segment_lock(cache, source)
     lease = cache._pic_hit_progress.acquire(b"active", 2)
     release_segment_lock(cache, source)
     assert source.seg_hash in cache._entries
@@ -188,7 +284,7 @@ def test_transient_last_python_unlock_waits_for_native_dma_then_drops():
 def test_host_only_transient_is_reclaimed_after_native_dma_finishes():
     cache = _cache()
     source = _entry(cache, b"active-host", host=True, transient=True)
-    source.lock_ref = 1
+    acquire_segment_lock(cache, source)
     freed_host = []
     cache._hicache_controller = SimpleNamespace(
         write_policy="write_back",
@@ -206,7 +302,7 @@ def test_host_only_transient_is_reclaimed_after_native_dma_finishes():
 def test_loading_device_is_published_only_after_load_ack():
     cache = _cache()
     source = SegmentEntry(b"loading", torch.tensor([10, 11]), torch.tensor([1, 2]))
-    cache._entries[source.seg_hash] = source
+    cache._store_entry(source)
     cache._pic_pending[-1000] = (source, "load", None)
     cache._pic_publish_ready(source)
     assert not cache._pic_hit_progress.entries
@@ -220,8 +316,8 @@ def test_early_reload_keeps_published_host_source_until_ack(monkeypatch):
     progress = cache._pic_hit_progress
     published = []
     monkeypatch.setattr(progress, "publish", lambda e, **_: published.append(e.full_kv_slots))
-    entry.full_kv_slots = torch.tensor([10, 11])
-    entry.lock_ref = 1
+    cache._set_device_slots(entry, torch.tensor([10, 11]), entry.mamba_state_slot)
+    acquire_segment_lock(cache, entry)
     cache._pic_pending[-1000] = (entry, "early_load", None)
     assert not cache._pic_publish_ready(entry)
     lease = progress.acquire(entry.seg_hash, 2)
@@ -251,7 +347,7 @@ def test_demote_ack_preserves_device_source_borrowed_by_native_dma():
 def test_transient_waits_for_backup_ack_after_native_dma_finishes():
     cache = _cache()
     source = _entry(cache, b"active", transient=True)
-    source.lock_ref = 1
+    acquire_segment_lock(cache, source)
     lease = cache._pic_hit_progress.acquire(b"active", 2)
     cache._pic_hit_progress.release(lease)
     cache._pic_pending[-1000] = (source, "wt_backup", None)

@@ -9,11 +9,21 @@ import pytest
 
 import nebula.integrations.sglang.transfer.scatter_xfer as sx
 from nebula.integrations.sglang.serving.scheduler import NebulaSchedulerMixin
+from nebula.integrations.sglang.cache.picache import PICache
 from nebula.integrations.sglang.serving.segments import segment_hash
 
 
 def _tree_cache(**fields):
-    return types.SimpleNamespace(segment_key=lambda req,span,**_:segment_hash(req.origin_input_ids[span[0]:span[1]]),**fields)
+    cache = types.SimpleNamespace(segment_key=lambda req,span,**_:segment_hash(req.origin_input_ids[span[0]:span[1]]),**fields)
+    cache._account_locked_entry = types.MethodType(PICache._account_locked_entry, cache)
+    entries = getattr(cache, "_entries", {})
+    for key, entry in entries.items():
+        entry.seg_hash = key
+    cache._locked_full_tokens = sum(int(e.full_kv_slots.numel()) for e in entries.values()
+                                    if e.lock_ref > 0 and e.full_kv_slots is not None)
+    cache._locked_mamba_slots = sum(e.mamba_state_slot is not None for e in entries.values()
+                                    if e.lock_ref > 0 and e.full_kv_slots is not None)
+    return cache
 
 
 @pytest.fixture
@@ -435,7 +445,7 @@ def test_pic_chunked_abort_waits_for_all_inflight_results():
         pic_load_meta={"reservation_id": 13},
         inflight_middle_chunks=2,
     )
-    scheduler = types.SimpleNamespace(_pic_out_queue=[])
+    scheduler = types.SimpleNamespace(_pic_out_queue=[], tree_cache=_tree_cache(_entries={}))
 
     sx.terminalize_pic_before_forward(scheduler, req, "Aborted")
     assert scheduler._pic_out_queue == []
@@ -692,6 +702,7 @@ def test_local_arrivals_claim_only_their_request_key():
     assert not sx.combine_ready(scheduler, second, [seg_hash])
 
     entry = _Entry()
+    entry.seg_hash = seg_hash
     scheduler.tree_cache._entries[seg_hash] = entry
     sx.maybe_push_after_prefill(
         types.SimpleNamespace(
@@ -1606,6 +1617,7 @@ def test_normal_scatter_records_wait_time_then_timeout_terminalizes_once(monkeyp
     )
     scheduler_outputs = []
     scheduler = _SchedulerStub(
+        disaggregation_mode=None,
         server_args=types.SimpleNamespace(pic_scatter_timeout_s=30.0),
         enable_priority_scheduling=False,
         abort_on_priority_when_disabled=False,
@@ -1629,7 +1641,7 @@ def test_normal_scatter_records_wait_time_then_timeout_terminalizes_once(monkeyp
     # scatter single-seg request. This test's req has no cached segment (it's
     # exercising the wait-then-timeout path, not a hit), so False preserves the
     # original test intent.
-    scheduler._pic_scatter_hit = lambda req: False
+    scheduler._pic_scatter_hit = lambda req, *, agree_tp=False: False
     monkeypatch.setattr(
         scheduler_module.envs.SGLANG_REQ_WAITING_TIMEOUT,
         "get",

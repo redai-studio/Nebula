@@ -22,7 +22,7 @@ from nebula.integrations.sglang.serving.control_plane import (
 )
 from nebula.integrations.sglang.diagnostics.pic_perf import log_pic_perf
 from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
-from nebula.integrations.sglang.cache.picache import _entry_tier, release_segment_lock
+from nebula.integrations.sglang.cache.picache import _entry_tier, acquire_segment_lock, release_segment_lock
 
 logger = logging.getLogger(__name__)
 
@@ -200,7 +200,7 @@ def prealloc_and_push_handles(scheduler, req):
         entry = scheduler.tree_cache._entries.get(seg_hash)
         inline_entries.append(entry)
         if entry is not None:
-            entry.lock_ref += 1
+            acquire_segment_lock(scheduler.tree_cache, entry)
             hold_hashes.append(seg_hash)
             # The omitted scatter hit still owns its original cache access.
             from sglang.srt.mem_cache.unified_cache.components.base import (
@@ -234,7 +234,7 @@ def prealloc_and_push_handles(scheduler, req):
                     "_pic_scatter_seg_recomputed", {}
                 )
                 if entry is not None:
-                    entry.lock_ref += 1
+                    acquire_segment_lock(scheduler.tree_cache, entry)
                     hold_hashes.append(seg_hash)
                     arrived.setdefault(key, False)
                     scheduler.tree_cache.__dict__.setdefault(
@@ -272,7 +272,7 @@ def prealloc_and_push_handles(scheduler, req):
                 log_pic_perf("handle_skip", room, seg=seg_index)
                 continue
             if scheduler._pic_skip_transfer and entry is not None:
-                entry.lock_ref += 1
+                acquire_segment_lock(scheduler.tree_cache, entry)
                 hold_hashes.append(seg_hash)
                 scheduler.__dict__.setdefault("_pic_scatter_seg_recomputed", {})[
                     key
@@ -1707,7 +1707,7 @@ def _start_write(
         _terminal_without_dma(scheduler, room, seg_index, combine_instance_id,
                               "missing or incompatible segment compilation recipe")
         return
-    entry.lock_ref += 1
+    acquire_segment_lock(scheduler.tree_cache, entry)
     # A load ACK may land before the outbound WRITE completes. Pin its actual
     # source independently through completion.
     host_xfer_sentinel = None
@@ -1831,7 +1831,7 @@ def maybe_push_after_prefill(req, scheduler, *, seg_hash=None):
                 if claim["held"]:
                     claims.pop(key, None)
                 elif ent is not None:
-                    ent.lock_ref += 1
+                    acquire_segment_lock(scheduler.tree_cache, ent)
                     claim["held"] = True
                     claim["hold_hashes"].append(claim["seg_hash"])
                     claims.pop(key, None)
@@ -1867,7 +1867,7 @@ def maybe_push_after_prefill(req, scheduler, *, seg_hash=None):
         # try_push_pending when the WRITE fires or the item is timeout-dropped.
         ent = scheduler.tree_cache._entries.get(seg_hash)
         if ent is not None:
-            ent.lock_ref += 1  # pending-hold: protect entry until try_push_pending fires/drops it
+            acquire_segment_lock(scheduler.tree_cache, ent)  # pending-hold: protect entry until try_push_pending fires/drops it
         if not hasattr(scheduler, "_pic_push_pending"):
             scheduler._pic_push_pending = []
         scheduler._pic_push_pending.append(

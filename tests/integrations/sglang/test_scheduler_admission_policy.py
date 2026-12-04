@@ -134,6 +134,7 @@ def test_temporary_node_locks_preserve_request_segment_locks(unified):
 
     entry = SimpleNamespace(seg_hash=b"seg", lock_ref=0)
     pic = PICache.__new__(PICache)
+    pic._entries = {}
     node = 7 if unified else None
     req = SimpleNamespace(last_node=node)
     init_request_state(req)
@@ -212,6 +213,8 @@ def pic_kv_admission(monkeypatch):
     from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.test.test_utils import published_topology
+    from nebula.integrations.sglang.cache.picache import PICache
+    from types import MethodType
 
     def make(*, capacity, rope=False, public=30, hit=30, query=0, scatter=False, hierarchical=False):
         allocator = TokenToKVPoolAllocator(capacity, torch.float32, "cpu", None, False)
@@ -225,6 +228,9 @@ def pic_kv_admission(monkeypatch):
             temporary_match_lock=Mock(), unlock=Mock(), lock_request=Mock(),
             finish_storage_prefetch_admission=Mock(),
         )
+        cache._entries = {}
+        cache._locked_full_tokens = cache._locked_mamba_slots = 0
+        cache._account_locked_entry = MethodType(PICache._account_locked_entry, cache)
         adder = NebulaPrefillAdder(
             page_size=1, tree_cache=cache, token_to_kv_pool_allocator=allocator,
             running_batch=None, new_token_ratio=1., rem_input_tokens=100000,
@@ -286,9 +292,12 @@ def test_waiting_combines_release_transfer_pins_when_copies_cannot_fit(pic_kv_ad
     slots = allocator.alloc(160)
     cache = adder.tree_cache
     cache._entries = {
-        key: SimpleNamespace(lock_ref=1, transient=False, full_kv_slots=part)
+        key: SimpleNamespace(seg_hash=key, lock_ref=0, transient=False, full_kv_slots=part, mamba_state_slot=None)
         for key, part in zip((b"first", b"second"), slots.split(80))
     }
+    from nebula.integrations.sglang.cache.picache import acquire_segment_lock
+    for entry in cache._entries.values():
+        acquire_segment_lock(cache, entry)
     cache.evictable_size = lambda: sum(
         entry.full_kv_slots.numel() for entry in cache._entries.values() if entry.lock_ref == 0
     )
@@ -307,7 +316,7 @@ def test_waiting_combines_release_transfer_pins_when_copies_cannot_fit(pic_kv_ad
     assert not adder.can_run_list
     assert [entry.lock_ref for entry in cache._entries.values()] == [0, 0]
     # On the next native admission pass, pin this request's actual hits only.
-    cache._entries[b"first"].lock_ref = 1
+    acquire_segment_lock(cache, cache._entries[b"first"])
     assert adder.add_one_req(first, False, None) == AddReqResult.CONTINUE
     assert adder.can_run_list == [first]
     assert allocator.available_size() == 40  # no allocation or speculative freeing
@@ -324,8 +333,8 @@ def test_bootstrap_hold_release_preserves_dma_and_admitted_requests(pic_kv_admis
     ready._pic_combine_hold_hashes = [b"shared"]
     admitted = SimpleNamespace(is_pic_combine=True, pic_combine=[], _pic_combine_hold_hashes=[b"admitted"])
     cache._entries = {
-        b"shared": SimpleNamespace(lock_ref=2, transient=False),  # combine + source DMA
-        b"admitted": SimpleNamespace(lock_ref=1, transient=False),
+        b"shared": SimpleNamespace(seg_hash=b"shared", lock_ref=2, transient=False, full_kv_slots=None),  # combine + source DMA
+        b"admitted": SimpleNamespace(seg_hash=b"admitted", lock_ref=1, transient=False, full_kv_slots=None),
     }
     slots = object()
     pending = {(7, 0): {"slots": slots}}
@@ -503,6 +512,8 @@ def test_later_host_match_preserves_admitted_pic_slots(pic_kv_admission):
     assert adder.add_one_req(first, False, None) == AddReqResult.CONTINUE
     _, later, _ = pic_kv_admission(capacity=100, hit=0, public=50, query=1)
     pic = object.__new__(PICache)
+    pic._resident_full_tokens = pic._resident_mamba_slots = 0
+    pic._locked_full_tokens = pic._locked_mamba_slots = 0
     pic.disable, pic.mamba_pool, pic.mamba_allocator = False, None, None
     pic.algorithm = HYPICAlgorithm(HYPICSetting(position_correction=False, recompute_tokens=0))
     pic.dummy_token_ids = ()
@@ -516,7 +527,8 @@ def test_later_host_match_preserves_admitted_pic_slots(pic_kv_admission):
     key = pic.segment_key(later, (0, 50))
     entry = SegmentEntry(seg_hash=key, token_ids=torch.ones(50, dtype=torch.int64),
                          full_kv_slots=None, host_value=torch.arange(50))
-    pic._entries = {key: entry}
+    pic._entries = {}
+    pic._store_entry(entry)
 
     apply_cache_match(later, pic.match_prefix(MatchPrefixParams(key=None, req=later)))
     assert entry.lock_ref == 0 and entry.full_kv_slots is None

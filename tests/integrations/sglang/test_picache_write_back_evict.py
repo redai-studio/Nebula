@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
-from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry
+from nebula.integrations.sglang.cache.picache import PICache, SegmentEntry, acquire_segment_lock
 
 
 class _FakeEvent:
@@ -69,6 +69,8 @@ def _make_picache():
     pic.mamba_allocator = _FakeAllocator()
     pic.eviction_strategy = _LRU()
     pic._entries = {}
+    pic._resident_full_tokens = pic._resident_mamba_slots = 0
+    pic._locked_full_tokens = pic._locked_mamba_slots = 0
     pic._pic_pending = {}
     pic._early_loads = {}
     pic._pic_sentinel = -1000
@@ -85,7 +87,7 @@ def _add_entry(pic, seg_hash, ntokens=4):
         mamba_state_slot=42,
         token_ids=torch.arange(ntokens, dtype=torch.int64),
     )
-    pic._entries[seg_hash] = e
+    pic._store_entry(e)
     return e
 
 
@@ -310,8 +312,8 @@ def test_parked_host_reload_requires_its_remote_handle(monkeypatch, remains_park
 
     pic = _make_picache()
     entry = _evictable(_add_entry(pic, b"local"))
-    entry.full_kv_slots = entry.mamba_state_slot = None
-    entry.lock_ref = 1
+    pic._set_device_slots(entry, None, None)
+    acquire_segment_lock(pic, entry)
     holds = [entry.seg_hash]
     remote = {"room": 8, "seg_index": 1}
     req = SimpleNamespace(bootstrap_room=8, pic_combine=[remote], _pic_combine_hold_hashes=holds)
@@ -388,7 +390,7 @@ def test_parked_host_reload_async_ownership(monkeypatch, case):
     pic = _make_picache()
     _wire_load_back(pic)
     entry = _evictable(_add_entry(pic, b"parked"))
-    entry.full_kv_slots = entry.mamba_state_slot = None
+    pic._set_device_slots(entry, None, None)
     kv = pic.token_to_kv_pool_allocator
     state = pic.mamba_allocator
     kv.page_size = 1
@@ -497,8 +499,8 @@ def test_parked_host_reload_async_ownership(monkeypatch, case):
 def test_tp_reload_publishes_only_after_all_shards_submit(monkeypatch, peer):
     pic = _make_picache()
     entry = _evictable(_add_entry(pic, b"local"))
-    entry.full_kv_slots = entry.mamba_state_slot = None
-    entry.lock_ref = 1
+    pic._set_device_slots(entry, None, None)
+    acquire_segment_lock(pic, entry)
     holds = [entry.seg_hash]
     req = SimpleNamespace(bootstrap_room=5, pic_combine=[{"room": 8, "seg_index": 1}],
                           _pic_combine_hold_hashes=holds)

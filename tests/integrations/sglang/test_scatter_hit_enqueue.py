@@ -6,7 +6,9 @@ from nebula.integrations.sglang.cache.prefix_keys import segment_cache_key
 
 
 class _Entry:
-    def __init__(self):
+    def __init__(self, seg_hash=None):
+        self.seg_hash = seg_hash
+        self.full_kv_slots = None
         self.lock_ref = 0
         self.last_access_time = 0.0
         self.hit_count = 0
@@ -14,6 +16,7 @@ class _Entry:
 
 class _TreeCache:
     _pic_inc_hit_count = PICache._pic_inc_hit_count
+    _account_locked_entry = PICache._account_locked_entry
     segment_key = staticmethod(segment_cache_key)
 
     def __init__(self):
@@ -89,7 +92,7 @@ def test_hit_stashes_and_pins_not_enqueued():
     s = _make_scheduler()
     tok = [10, 11, 12]
     h = seg.segment_hash(tok)
-    entry = _Entry()
+    entry = _Entry(h)
     s.tree_cache._entries[h] = entry
     req = _make_req(tok)
     req.pic_scatter_meta = {"must_hit": True}
@@ -127,7 +130,7 @@ def test_tp_scatter_ingress_agrees_before_taking_hit_hold(monkeypatch, local_hit
     req = _make_req([5, 6])
     req.pic_scatter_meta = {"seg_index": 7}
     key = s.tree_cache.segment_key(req, (0, 2))
-    entry = _Entry()
+    entry = _Entry(key)
     if local_hit:
         s.tree_cache._entries[key] = entry
     votes = []
@@ -305,7 +308,7 @@ def test_queued_scatter_hit_retires_once_without_matching(monkeypatch):
     s.disaggregation_mode = DisaggregationMode.PREFILL
     req = _make_req([5, 6])
     h = seg.segment_hash([5, 6])
-    entry = _Entry()
+    entry = _Entry(h)
     # Raw host entries must stay host-only, with no prefix match/load-back.
     entry.full_kv_slots = None
     entry.host_value = object()
@@ -338,8 +341,8 @@ def test_queued_scatter_prepared_terminal_and_retracted_stay_native(monkeypatch)
         s.disaggregation_mode = DisaggregationMode.PREFILL
         req = _make_req([5, 6])
         setattr(req.kv if attr in ("req_pool_idx", "mamba_pool_idx") else req, attr, value)
-        entry = _Entry()
-        s.tree_cache._entries[seg.segment_hash([5, 6])] = entry
+        entry = _Entry(seg.segment_hash([5, 6]))
+        s.tree_cache._entries[entry.seg_hash] = entry
         s.waiting_queue = [req]
         s._pic_drain()
         assert s.waiting_queue == [req], attr
@@ -492,7 +495,7 @@ def test_scatter_new_coalescing_keeps_tp_pp_and_generic_paths_unchanged(monkeypa
         leader, follower = request("leader", [1, 2]), request("follower", [1, 2])
         s.waiting_queue = [leader, follower]
         if mode != "tp":
-            s.tree_cache._entries[seg.segment_hash([1, 2])] = _Entry()
+            s.tree_cache._entries[seg.segment_hash([1, 2])] = _Entry(seg.segment_hash([1, 2]))
             s._pic_drain()
             assert s.waiting_queue == [leader, follower]
         assert _prefill(s).reqs == [leader, follower]

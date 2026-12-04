@@ -1,4 +1,6 @@
 import types
+from nebula.integrations.sglang.cache.picache import PICache
+from nebula.integrations.sglang.serving.segments import segment_hash
 import nebula.integrations.sglang.transfer.scatter_xfer as sx
 from sglang.srt.managers.io_struct import PicLoadEventOut
 
@@ -6,10 +8,14 @@ from sglang.srt.managers.io_struct import PicLoadEventOut
 class _Entry:
     def __init__(self):
         self.lock_ref = 1  # protect/hit hold present per contract
+        self.full_kv_slots = None
 
 
 class _TC:
+    _account_locked_entry = PICache._account_locked_entry
+
     def __init__(self, entry, seg_hash):
+        entry.seg_hash = seg_hash
         self._entries = {seg_hash: entry}
 
 
@@ -46,7 +52,7 @@ class _Sched:
 
 
 def test_retire_hit_releases_hold_pushes_and_finishes(monkeypatch):
-    seg_hash = sx.segment_hash([1, 2, 3])
+    seg_hash = segment_hash([1, 2, 3])
     entry = _Entry()
     sched = _Sched(entry, seg_hash)
     req = _Req()
@@ -69,7 +75,7 @@ def test_retire_hit_releases_hold_pushes_and_finishes(monkeypatch):
 def test_retire_recomputed_releases_through_native_cache(monkeypatch):
     from sglang.srt.mem_cache import common
 
-    seg_hash = sx.segment_hash([1, 2, 3])
+    seg_hash = segment_hash([1, 2, 3])
     entry = _Entry()
     sched = _Sched(entry, seg_hash)
     req = _Req()
@@ -88,7 +94,7 @@ def test_retire_recomputed_releases_through_native_cache(monkeypatch):
 
 
 def test_retire_without_load_metadata_emits_no_load_event(monkeypatch):
-    seg_hash = sx.segment_hash([1, 2, 3])
+    seg_hash = segment_hash([1, 2, 3])
     sched = _Sched(_Entry(), seg_hash)
     req = _Req(with_load_meta=False)
     monkeypatch.setattr(sx, "maybe_push_after_prefill", lambda _r, _s, **_: None)
