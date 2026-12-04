@@ -1118,12 +1118,19 @@ class PICache(BasePrefixCache):
 
     def _device_entries(self, *, protected=False):
         # Request locks and in-flight DMA pins partition resident device capacity.
-        pins = self._pic_pin_snapshot()
-        inflight = {id(entry) for entry, _, _ in self._pic_pending.values()}
+        pins = self._pic_pin_snapshot() or frozenset()
+        if self._pic_pending:
+            pins = pins.union(id(entry) for entry, _, _ in self._pic_pending.values())
+        if not pins:
+            return (
+                entry for entry in self._entries.values()
+                if entry.full_kv_slots is not None
+                and (entry.lock_ref > 0) == protected
+            )
         return (
             entry for entry in self._entries.values()
             if entry.full_kv_slots is not None
-            and (self._pic_entry_pinned(entry, pins) or id(entry) in inflight) == protected
+            and (entry.lock_ref > 0 or id(entry) in pins) == protected
         )
 
     def _account_locked_entry(self, entry, delta):

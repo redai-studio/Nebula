@@ -144,6 +144,42 @@ def test_size_scan_reads_one_fresh_snapshot_without_per_entry_queries(monkeypatc
 
 
 @pytest.mark.parametrize('native_progress', [False, True])
+def test_device_entry_scan_preserves_order_live_locks_and_identity_holds(native_progress):
+    cache = _cache()
+    progress = cache._pic_hit_progress
+    if not native_progress:
+        cache._pic_hit_progress = None
+    first = _entry(cache, b'first')
+    other = _entry(cache, b'other')
+    host = _entry(cache, b'host', host=True)
+    stale = _entry(cache, b'replaced')
+    replacement = _entry(cache, b'replaced')
+
+    candidates = cache._device_entries()
+    acquire_segment_lock(cache, first)
+    assert list(candidates) == [other, replacement]
+    protected = cache._device_entries(protected=True)
+    release_segment_lock(cache, first)
+    assert list(protected) == []
+
+    cache._pic_pending.update({-1: (first, 'load', None),
+                               -2: (first, 'wt_backup', None),
+                               -3: (host, 'early_load', None),
+                               -4: (stale, 'write', None)})
+    progress.pins = {id(first): 1, id(host): 1, id(stale): 1}
+    protected = cache._device_entries(protected=True)
+    acquire_segment_lock(cache, other)
+    assert list(protected) == [first, other]
+    assert list(cache._device_entries()) == [replacement]
+    cache._pic_pending.clear()
+    release_segment_lock(cache, other)
+    assert list(cache._device_entries()) == ([other, replacement] if native_progress
+                                             else [first, other, replacement])
+    progress.pins.clear()
+    assert list(cache._device_entries()) == [first, other, replacement]
+
+
+@pytest.mark.parametrize('native_progress', [False, True])
 def test_size_scan_tracks_live_locks_residency_replacement_and_reset(native_progress):
     cache = _cache()
     progress = cache._pic_hit_progress
