@@ -920,7 +920,7 @@ class UniCache(BasePrefixCache):
             sizes = (
                 self._dynamic_cache_sizes(host) if policy == "dynamic-cache" else None
             )
-            return self._evict_global_lru(params, evict_fn, peek_fn, sizes)
+            return self._evict_global_lru(params, evict_fn, peek_fn, sizes, host=host)
         if policy == "pic_first":
             return self._evict_ordered(params, self.pic, self.radix, evict_fn)
         # prefix_first: radix first, PIC for the remainder only. Handing
@@ -948,7 +948,7 @@ class UniCache(BasePrefixCache):
         )
 
     def _evict_global_lru(
-        self, params: EvictParams, evict_fn, peek_fn, sizes=None
+        self, params: EvictParams, evict_fn, peek_fn, sizes=None, host=False
     ) -> EvictResult:
         # Interleave: peek each side's oldest evictable last_access, hand a chunk
         # budget to the older side, repeat until the budget is met or nothing is
@@ -957,6 +957,9 @@ class UniCache(BasePrefixCache):
         # per-dimension accounting; the peek only decides which side goes next, so
         # a slightly-off peek costs ordering optimality, never correctness.
         nt, sw, mb = params.num_tokens, params.swa_num_tokens, params.mamba_num
+        pic_eligibility_only = (
+            sizes is not None and not host and nt > 0 and sw == 0 and mb == 0
+        )
         tot = EvictResult()
         while nt > 0 or sw > 0 or mb > 0:
             rem = replace(
@@ -964,11 +967,18 @@ class UniCache(BasePrefixCache):
                 num_tokens=max(nt, 0), swa_num_tokens=max(sw, 0), mamba_num=max(mb, 0)
             )
             r_age = peek_fn(self.radix, rem)
-            p_age = peek_fn(self.pic, rem)
-            if r_age is None and p_age is None:
+            if pic_eligibility_only:
+                # Share arbitration replaces the age comparison when both sides
+                # are eligible; PIC's actual eviction still chooses its victim.
+                p_eligible = self.pic.has_evictable_device(rem)
+                pick_radix = not p_eligible
+            else:
+                p_age = peek_fn(self.pic, rem)
+                p_eligible = p_age is not None
+                pick_radix = p_age is None or (r_age is not None and r_age <= p_age)
+            if r_age is None and not p_eligible:
                 break
-            pick_radix = p_age is None or (r_age is not None and r_age <= p_age)
-            if sizes is not None and r_age is not None and p_age is not None:
+            if sizes is not None and r_age is not None and p_eligible:
                 # Mamba pressure wins on hybrid models; never compare slots to
                 # token counts. p is a soft share of this tier's resident cache.
                 dim = 2 if mb > 0 else (0 if nt > 0 else 1)

@@ -45,6 +45,7 @@ class _RecordingCache(BasePrefixCache):
         self.disable = False
         self._evictable = 3 if tag == "pic" else 5
         self._active_kv_reqs = {}
+        self.algorithm = SimpleNamespace(requires_global_scoring_prefix=False)
 
     def reset(self):
         self.calls.append("reset")
@@ -544,6 +545,8 @@ def test_settle_radix_adopt_balances_lockref_and_inflight():
                       full_kv_slots=torch.arange(20), mamba_state_slot=11)
     e1.lock_ref = 1  # cache_unfinished_req transition protect
     e2.lock_ref = 1
+    pic._entries = {b"a": e1, b"b": e2}
+    pic._locked_full_tokens, pic._locked_mamba_slots = 40, 2
     req = _Req(
         pic_segments=[(0, 20), (20, 40), (40, 50)],
         pic_segment_cacheable=[True, True, False],  # last = query
@@ -621,6 +624,8 @@ def test_settle_radix_adopt_fully_hit_no_miss_releases_hit_lock_and_inflight():
     e = SegmentEntry(seg_hash=b"h", token_ids=torch.tensor([1]),
                      full_kv_slots=torch.arange(8), mamba_state_slot=5)
     e.lock_ref = 1  # +1 from inc_lock_ref at match
+    pic._entries = {b"h": e}
+    pic._locked_full_tokens, pic._locked_mamba_slots = 8, 1
     req = _Req(
         pic_segments=[(0, 8)],
         pic_segment_entries={b"h": e},          # dec_lock_ref iterates this
@@ -743,6 +748,9 @@ class _FakeEvictCache(BasePrefixCache):
     def dec_lock_ref(self, node, params=None):
         pass
 
+    def has_evictable_device(self, params):
+        return bool(self.entries)
+
     def peek_oldest_evictable(self, params):
         # read-only: oldest (min last_access) remaining entry, or None if empty.
         return min((e[1] for e in self.entries), default=None)
@@ -832,6 +840,47 @@ def test_picache_peek_oldest_evictable_returns_min_unlocked():
     assert pic.peek_oldest_evictable(EvictParams(num_tokens=1)) == 20.0
     e2.lock_ref = 1
     assert pic.peek_oldest_evictable(EvictParams(num_tokens=1)) is None
+
+
+def test_picache_device_eligibility_preserves_holds_backups_and_fresh_snapshot():
+    pic = _make_empty_picache()
+    entries = [SimpleNamespace(full_kv_slots=object(), lock_ref=0, is_replica=False,
+                               host_value=object(), mamba_state_slot=1, mamba_host_value=2)
+               for _ in range(5)]
+    locked, pending, pinned, host_only, available = entries
+    locked.lock_ref = 1
+    host_only.full_kv_slots = None
+    pic._entries = dict(enumerate(entries))
+    pic._pic_pending = {1: (pending, "load", None)}
+    pic._hicache_controller = object()
+    pins = {id(pinned), id(available)}
+    pic._pic_pin_snapshot = lambda: pins.copy()
+    params = EvictParams(num_tokens=1, host_backed_only=True)
+    assert not pic.has_evictable_device(params)
+    pins.remove(id(available))
+    assert pic.has_evictable_device(params)
+    available.mamba_host_value = None
+    assert not pic.has_evictable_device(params)
+    available.mamba_host_value = 2
+    available.is_replica = True
+    assert not pic.has_evictable_device(params)
+    available.is_replica, available.host_value = False, None
+    assert not pic.has_evictable_device(params)
+    assert pic.has_evictable_device(EvictParams(num_tokens=1))
+
+
+def test_picache_device_eligibility_drains_touches_and_stops_at_first_candidate():
+    pic = _make_empty_picache()
+    entry = SimpleNamespace(full_kv_slots=object(), lock_ref=1)
+
+    class Entries(dict):
+        def values(self):
+            yield entry
+            raise AssertionError("eligibility must not scan past its first candidate")
+
+    pic._entries = Entries()
+    pic._pic_drain_hit_touches = lambda: setattr(entry, "lock_ref", 0)
+    assert pic.has_evictable_device(EvictParams(num_tokens=1))
 
 
 def test_picache_peek_empty_returns_none():
@@ -932,13 +981,88 @@ def test_dynamic_cache_endpoints_reuse_ordered_eviction_with_common_backup_filte
         result = (uni.evict_host if host else uni.evict)(budget)
         return result, calls
 
-    budgets = [EvictParams(mamba_num=4), EvictParams(10, 3, 6)]
+    budgets = [EvictParams(num_tokens=4), EvictParams(mamba_num=4), EvictParams(10, 3, 6)]
     for p, host, preference, pc_backed, empty_pc, budget in product(
         (0.0, 1.0), (False, True), (False, True), (False, True), (False, True), budgets
     ):
         args = (p, host, preference, pc_backed, empty_pc, budget)
         expected = run("prefix_first" if p == 0 else "pic_first", *args)
         assert run("dynamic-cache", *args) == expected
+
+
+def test_dynamic_cache_device_eligibility_keeps_victim_order_and_empty_sides():
+    for pc_entries, pic_entries, budget, expected in (
+        ([], [], 8, []),
+        ([("r", 30, 2)], [], 8, ["r"]),
+        ([], [("p", 10, 2)], 8, ["p"]),
+        ([("r0", 30, 2), ("r1", 40, 3)],
+         [("p0", 5, 4), ("p1", 10, 1)], 8, ["p0", "r0", "r1"]),
+    ):
+        uni = _make_unicache_over_shared_pool()
+        uni.radix.entries, uni.pic.entries = list(pc_entries), list(pic_entries)
+        uni._evict_policy, uni._dynamic_cache_p = "dynamic-cache", 0.5
+        uni._dynamic_cache_sizes = lambda host: [
+            [sum(e[2] for e in pc_entries), 0, 0],
+            [sum(e[2] for e in pic_entries), 0, 0],
+        ]
+        order = []
+
+        def peek(cache, params):
+            assert cache is uni.radix, "device share arbitration must not request PIC's oldest age"
+            return cache.peek_oldest_evictable(params)
+
+        def evict(cache, params):
+            assert (params.num_tokens, params.swa_num_tokens, params.mamba_num) == (1, 0, 0)
+            result = cache.evict(params)
+            order.extend(cache.evicted[-1:])
+            return result
+
+        uni._evict_dispatch(EvictParams(num_tokens=budget), evict, peek)
+        assert order == expected
+
+
+def test_dynamic_cache_eligibility_preserves_zero_release_fallback():
+    from sglang.srt.mem_cache.base_prefix_cache import EvictResult
+
+    uni = _make_unicache_over_shared_pool()
+    _seed_two_indices_with_ages(uni)
+    uni._evict_policy, uni._dynamic_cache_p = "dynamic-cache", 0.5
+    uni._dynamic_cache_sizes = lambda host: [[1, 0, 0], [1, 0, 0]]
+    calls = []
+
+    def evict(cache, params):
+        calls.append("pc" if cache is uni.radix else "pic")
+        return EvictResult() if cache is uni.pic else cache.evict(params)
+
+    result = uni._evict_dispatch(
+        EvictParams(num_tokens=1), evict, lambda cache, params: cache.peek_oldest_evictable(params),
+    )
+    assert calls == ["pic", "pc"] and result.num_tokens_evicted == 1
+
+
+def test_dynamic_cache_eligibility_keeps_host_global_and_multi_resource_peeks():
+    for host, policy, budget in (
+        (True, "dynamic-cache", EvictParams(num_tokens=1)),
+        (False, "global_lru", EvictParams(num_tokens=1)),
+        (False, "dynamic-cache", EvictParams(num_tokens=1, mamba_num=1)),
+        (False, "dynamic-cache", EvictParams(num_tokens=1, swa_num_tokens=1)),
+    ):
+        uni = _make_unicache_over_shared_pool()
+        _seed_two_indices_with_ages(uni)
+        uni._evict_policy, uni._dynamic_cache_p = policy, 0.5
+        uni._dynamic_cache_sizes = lambda host: [[1, 0, 0], [1, 0, 0]]
+        peeks = []
+
+        def unexpected(params):
+            raise AssertionError("eligibility shortcut crossed its device full-token scope")
+
+        def peek(cache, params):
+            peeks.append(cache)
+            return cache.peek_oldest_evictable(params)
+
+        uni.pic.has_evictable_device = unexpected
+        uni._evict_dispatch(budget, lambda cache, params: cache.evict(params), peek, host=host)
+        assert uni.pic in peeks
 
 
 def test_dynamic_cache_host_backup_pass_uses_host_occupancy():

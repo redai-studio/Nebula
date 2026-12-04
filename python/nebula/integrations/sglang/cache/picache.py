@@ -1676,6 +1676,14 @@ class PICache(BasePrefixCache):
         miss_slots.clear()
         req.pic_owned_hit_slots.clear()
 
+    def has_evictable_device(self, params: EvictParams) -> bool:
+        """Device eligibility for dynamic-cache's age-independent share choice."""
+        self._pic_drain_hit_touches()
+        return any(
+            not params.host_backed_only or self._device_eviction_is_host_backed(e)
+            for e in self._device_entries()
+        )
+
     def peek_oldest_evictable(self, params: EvictParams) -> Optional[float]:
         """Read-only: last_access_time of the entry this cache would evict next
         (the LRU-oldest unlocked entry), or None if nothing is evictable.
