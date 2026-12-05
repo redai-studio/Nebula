@@ -57,6 +57,7 @@ def test_cache_plugin_registration():
     )
     from nebula.integrations.sglang.execution.token_selection import (
         enable_token_selection,
+        forward_token_selection_graph,
         forward_token_selection_layer,
         forward_token_selection_logits,
     )
@@ -75,7 +76,12 @@ def test_cache_plugin_registration():
         forward_token_selection_logits,
         HookType.AROUND,
     )
-    assert registration.call_count == 20
+    registration.assert_any_call(
+        "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.PrefillCudaGraphRunner._execute_body_capture",
+        forward_token_selection_graph,
+        HookType.AROUND,
+    )
+    assert registration.call_count == 21
     registration.assert_any_call(
         "sglang.srt.utils.hf_transformers.config.get_config",
         adapt_ring_config,
