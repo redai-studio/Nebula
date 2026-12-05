@@ -6,6 +6,7 @@ from __future__ import annotations
 from array import array
 
 import logging
+import heapq
 import os
 import time
 from dataclasses import dataclass
@@ -539,6 +540,8 @@ class PICache(BasePrefixCache):
         host backup requires the shared hicache controller.
         """
         entry.hit_count += 1
+        if (frontier := self.__dict__.get("_pic_evict_frontier")) is not None:
+            frontier["dirty"] = True
         if self._hicache_controller is None:
             return
         if not self._should_back_to_host(entry):
@@ -1093,6 +1096,7 @@ class PICache(BasePrefixCache):
         # when HAPIC keeps many segment states. Drop the index here and let
         # the pools' clear() methods rebuild their free lists in one shot.
         self._entries.clear()
+        self._disable_eviction_frontier()
         self._resident_full_tokens = self._resident_mamba_slots = 0
         self._locked_full_tokens = self._locked_mamba_slots = 0
         # Hierarchical: flush wholesale-clears the host pool + KV allocator, so a
@@ -1149,6 +1153,7 @@ class PICache(BasePrefixCache):
             self._account_locked_entry(entry, delta)
 
     def _store_entry(self, entry):
+        self._disable_eviction_frontier()
         previous = self._entries.get(entry.seg_hash)
         if previous is not None:
             self._account_device_entry(previous, -1)
@@ -1156,6 +1161,7 @@ class PICache(BasePrefixCache):
         self._account_device_entry(entry, 1)
 
     def _set_device_slots(self, entry, kv, state):
+        self._disable_eviction_frontier()
         self._account_device_entry(entry, -1)
         entry.full_kv_slots = kv
         entry.mamba_state_slot = state
@@ -1679,10 +1685,58 @@ class PICache(BasePrefixCache):
     def has_evictable_device(self, params: EvictParams) -> bool:
         """Device eligibility for dynamic-cache's age-independent share choice."""
         self._pic_drain_hit_touches()
+        frontier = self._device_frontier_snapshot(params)
+        if frontier is not None:
+            heap, pins, inflight = frontier
+            held = []
+            try:
+                return self._pop_device_frontier(heap, pins, inflight, held) is not None
+            finally:
+                self._restore_device_frontier(heap, held)
         return any(
             not params.host_backed_only or self._device_eviction_is_host_backed(e)
             for e in self._device_entries()
         )
+
+    def _disable_eviction_frontier(self):
+        if (frontier := self.__dict__.get("_pic_evict_frontier")) is not None:
+            frontier["disabled"] = True
+
+    def _device_frontier_snapshot(self, params):
+        frontier = self.__dict__.get("_pic_evict_frontier")
+        if (frontier is None or frontier["disabled"] or params.host_backed_only
+                or params.num_tokens <= 0 or params.swa_num_tokens != 0 or params.mamba_num != 0):
+            return None
+        pins = self._pic_pin_snapshot()
+        inflight = {id(e) for e, _, _ in self._pic_pending.values()}
+        if frontier["heap"] is None or frontier["dirty"]:
+            heap = [
+                (not e.is_replica if self._replica_evict_first else False,
+                 self.eviction_strategy.get_priority(e), index, e)
+                for index, e in enumerate(self._entries.values())
+                if e.full_kv_slots is not None
+            ]
+            heapq.heapify(heap)
+            frontier["heap"], frontier["dirty"] = heap, False
+        return frontier["heap"], pins, inflight
+
+    def _pop_device_frontier(self, heap, pins, inflight, held):
+        while heap:
+            item = heapq.heappop(heap)
+            entry = item[-1]
+            if (self._entries.get(entry.seg_hash) is not entry
+                    or entry.full_kv_slots is None):
+                continue
+            held.append(item)
+            if not self._pic_entry_pinned(entry, pins) and id(entry) not in inflight:
+                return entry
+        return None
+
+    def _restore_device_frontier(self, heap, held):
+        for item in held:
+            entry = item[-1]
+            if self._entries.get(entry.seg_hash) is entry and entry.full_kv_slots is not None:
+                heapq.heappush(heap, item)
 
     def peek_oldest_evictable(self, params: EvictParams) -> Optional[float]:
         """Read-only: last_access_time of the entry this cache would evict next
@@ -2061,33 +2115,50 @@ class PICache(BasePrefixCache):
         #               makes the backup read a reused/overwritten slot -> dirty host
         #               copy (which a later load-back composes into wrong output).
         # All empty on the OFF path (_pic_pending only populated when hierarchical).
-        candidates = [
-            e for e in self._device_entries()
-            if not params.host_backed_only or self._device_eviction_is_host_backed(e)
-        ]
-        if self._replica_evict_first:
-            # replicas (is_replica=True) sort first -> evicted before owners of
-            # equal LRU age; within each group, ordinary strategy order.
-            candidates.sort(
-                key=lambda e: (not e.is_replica, self.eviction_strategy.get_priority(e))
-            )
+        if (self.__dict__.get("_pic_prealloc_frontier") is True
+                and self.__dict__.get("_pic_evict_frontier") is None
+                and type(self) is PICache and self._hicache_controller is None
+                and type(self.eviction_strategy) in (LRUStrategy, LFUStrategy)
+                and need_tokens > 0 and params.swa_num_tokens == 0 and need_mamba == 0
+                and not params.host_backed_only):
+            self._pic_evict_frontier = dict(heap=None, dirty=False, disabled=False)
+        frontier = self._device_frontier_snapshot(params)
+        heap, held = None, []
+        if frontier is None:
+            candidates = [
+                e for e in self._device_entries()
+                if not params.host_backed_only or self._device_eviction_is_host_backed(e)
+            ]
+            if self._replica_evict_first:
+                # replicas (is_replica=True) sort first -> evicted before owners of
+                # equal LRU age; within each group, ordinary strategy order.
+                candidates.sort(
+                    key=lambda e: (not e.is_replica, self.eviction_strategy.get_priority(e))
+                )
+            else:
+                candidates.sort(key=self.eviction_strategy.get_priority)
+            if getattr(self, "_backed_evict_first", False) and not params.host_backed_only:
+                # Stable grouping preserves the E/LRU order within each class.
+                candidates.sort(key=lambda e: not self._device_eviction_is_host_backed(e))
         else:
-            candidates.sort(key=self.eviction_strategy.get_priority)
-        if getattr(self, "_backed_evict_first", False) and not params.host_backed_only:
-            # Stable grouping preserves the E/LRU order within each class.
-            candidates.sort(key=lambda e: not self._device_eviction_is_host_backed(e))
+            heap, pins, inflight = frontier
+            candidates = iter(lambda: self._pop_device_frontier(heap, pins, inflight, held), None)
         evicted_tokens = 0
         evicted_mamba = 0
-        for e in candidates:
-            if evicted_tokens >= need_tokens and evicted_mamba >= need_mamba:
-                break
-            # Each PIC "drop" becomes "demote first" when hierarchical; dormant ->
-            # plain drop (bit-identical). Returns tokens/mamba freed THIS call.
-            # _drop_entry/_free_device_slots guard mamba_allocator/mamba_state_slot
-            # being None (non-hybrid models, e.g. DeepSeek).
-            nt, nm = self._demote_or_drop(e)
-            evicted_tokens += nt
-            evicted_mamba += nm
+        try:
+            for e in candidates:
+                if evicted_tokens >= need_tokens and evicted_mamba >= need_mamba:
+                    break
+                # Each PIC "drop" becomes "demote first" when hierarchical; dormant ->
+                # plain drop (bit-identical). Returns tokens/mamba freed THIS call.
+                # _drop_entry/_free_device_slots guard mamba_allocator/mamba_state_slot
+                # being None (non-hybrid models, e.g. DeepSeek).
+                nt, nm = self._demote_or_drop(e)
+                evicted_tokens += nt
+                evicted_mamba += nm
+        finally:
+            if heap is not None:
+                self._restore_device_frontier(heap, held)
         self.update_eviction_metrics(evicted_tokens, start_time)
         return EvictResult(
             num_tokens_evicted=evicted_tokens,

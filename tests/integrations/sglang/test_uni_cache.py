@@ -1040,6 +1040,293 @@ def test_dynamic_cache_eligibility_preserves_zero_release_fallback():
     assert calls == ["pic", "pc"] and result.num_tokens_evicted == 1
 
 
+@pytest.mark.parametrize("policy", ["lru", "lfu"])
+@pytest.mark.parametrize("replicas_first", [False, True])
+@pytest.mark.parametrize("change", ["none", "touch", "unpin", "retire", "fallback"])
+def test_dynamic_device_frontier_preserves_repeated_sort_victims(policy, replicas_first, change):
+    from nebula.integrations.sglang.cache.picache import LRUStrategy, LFUStrategy
+    from .test_picache_hit_progress import _cache, _entry
+
+    def run(enabled):
+        pic = _cache()
+        strategy_type = LRUStrategy if policy == "lru" else LFUStrategy
+        # Identical policy, deliberately outside the proved exact-type fast path.
+        pic.eviction_strategy = (strategy_type if enabled else type("SamePolicy", (strategy_type,), {}))()
+        pic._replica_evict_first = replicas_first
+        entries = [_entry(pic, key, age=age) for key, age in
+                   ((b"a", 1), (b"b", 2), (b"c", 2), (b"d", 4), (b"e", 5))]
+        entries[1].is_replica = entries[2].is_replica = True
+        entries[3].hit_count = 3
+        progress = pic._pic_hit_progress
+        if change == "unpin":
+            progress.pins[id(entries[0])] = 1
+        retire, failing = progress.retire, [change in ("retire", "fallback")]
+
+        def try_retire(entry):
+            if failing[0] and (change == "fallback" or entry is entries[0]):
+                return False
+            return retire(entry)
+
+        progress.retire = try_retire
+        priorities, priority = [], pic.eviction_strategy.get_priority
+        pic.eviction_strategy.get_priority = lambda entry: priorities.append(entry.seg_hash) or priority(entry)
+        uni = UniCache.__new__(UniCache)
+        uni.pic, uni.radix = pic, _FakeEvictCache([("r0", 0, 2), ("r1", 3, 3)])
+        uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = "dynamic-cache", 0.5, 1
+        order, calls, scopes = [], [], []
+        drop = pic._drop_entry
+
+        def drop_entry(entry):
+            result = drop(entry)
+            if pic._entries.get(entry.seg_hash) is not entry:
+                order.append(entry.seg_hash)
+            return result
+
+        pic._drop_entry = drop_entry
+
+        def evict(cache, params):
+            calls.append("pic" if cache is pic else "pc")
+            scopes.append(pic.__dict__.get("_pic_evict_frontier") is not None)
+            before = len(uni.radix.evicted)
+            result = cache.evict(params)
+            order.extend(uni.radix.evicted[before:])
+            if len(calls) == 1:
+                progress.pins.clear()
+                failing[0] = False
+                if change == "touch":
+                    target = next(iter(pic._entries.values()))
+                    target.last_access_time = 100
+                    pic._pic_inc_hit_count(target)
+            return result
+
+        result = uni._evict_global_lru(
+            EvictParams(num_tokens=11), evict,
+            lambda cache, params: cache.peek_oldest_evictable(params),
+            sizes=[[5, 0, 0], [10, 0, 0]],
+        )
+        assert "_pic_evict_frontier" not in pic.__dict__
+        assert scopes and all(value is enabled for value in scopes)
+        if change == "fallback":
+            assert calls[:2] == ["pic", "pc"]
+        return order, calls, progress.snapshot_calls, result.num_tokens_evicted, len(priorities)
+
+    expected, actual = run(False), run(True)
+    assert actual[:4] == expected[:4]
+    if change == "none":
+        assert actual[-1] == 5 and actual[-1] < expected[-1]
+        assert actual[0].index(b"b") < actual[0].index(b"c")
+    if change == "touch":
+        assert actual[-1] == 9  # Initial five entries, then one rebuild of the remaining four.
+    if change in ("unpin", "retire", "fallback"):
+        assert b"a" in actual[0]
+
+
+def test_dynamic_device_frontier_restores_failed_pop_and_clears_scope_on_exception():
+    from nebula.integrations.sglang.cache.picache import LRUStrategy
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.eviction_strategy = LRUStrategy()
+    entries = [_entry(pic, key, age=age) for key, age in ((b"pinned", 1), (b"failed", 2))]
+    pic._pic_hit_progress.pins[id(entries[0])] = 1
+    uni = UniCache.__new__(UniCache)
+    uni.pic, uni.radix = pic, _FakeEvictCache([])
+    uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = "dynamic-cache", 0.5, 1
+    saved = []
+
+    def fail(entry):
+        saved.append(pic._pic_evict_frontier["heap"])
+        raise RuntimeError("retire failed")
+
+    pic._pic_hit_progress.retire = fail
+    with pytest.raises(RuntimeError, match="retire failed"):
+        uni._evict_global_lru(
+            EvictParams(num_tokens=1), lambda cache, params: cache.evict(params),
+            lambda cache, params: cache.peek_oldest_evictable(params), sizes=[[0, 0, 0], [4, 0, 0]],
+        )
+    assert "_pic_evict_frontier" not in pic.__dict__
+    assert {id(item[-1]) for item in saved[0]} == {id(entry) for entry in entries}
+
+
+@pytest.mark.parametrize("evictions", [0, 2])
+@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("policy", ["lru", "lfu"])
+def test_prealloc_frontier_reuses_inner_evictions_and_closes_before_takeover(monkeypatch, evictions, p, policy):
+    from nebula.integrations.sglang.cache.picache import LRUStrategy, LFUStrategy
+    from nebula.integrations.sglang.serving.scheduler import NebulaSchedulerMixin
+    from nebula.integrations.sglang.transfer import scatter_xfer as sx
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.eviction_strategy, pic.mamba_allocator = (LRUStrategy if policy == "lru" else LFUStrategy)(), None
+    for age, key in enumerate((b"a", b"b", b"c")):
+        _entry(pic, key, age=min(age, 1))
+    priorities, priority = [], pic.eviction_strategy.get_priority
+    pic.eviction_strategy.get_priority = lambda entry: priorities.append(entry.seg_hash) or priority(entry)
+    uni = UniCache.__new__(UniCache)
+    uni.pic, uni.radix, uni.req_to_token_pool = pic, _FakeEvictCache([]), SimpleNamespace(mamba_allocator=None)
+    uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = "dynamic-cache", p, 1
+    scheduler = NebulaSchedulerMixin()
+    scheduler.tree_cache, scheduler._pic_skip_transfer = uni, False
+    req = SimpleNamespace(rid="frontier", pic_combine=[], pic_segments=[])
+    heaps, closed = [], []
+
+    def evict_once():
+        if p in (0.0, 1.0):
+            return uni.evict(EvictParams(num_tokens=1))
+        return uni._evict_global_lru(
+            EvictParams(num_tokens=1), lambda cache, params: cache.evict(params),
+            lambda cache, params: cache.peek_oldest_evictable(params),
+            sizes=[[0, 0, 0], [pic.total_size(), 0, 0]],
+        )
+
+    def prealloc(*args):
+        assert pic._pic_prealloc_frontier and "_pic_evict_frontier" not in pic.__dict__
+        for _ in range(evictions):
+            assert evict_once().num_tokens_evicted == 2
+            heaps.append(pic._pic_evict_frontier["heap"])
+        assert len(priorities) == (3 if evictions else 0)
+        if evictions:
+            assert list(pic._entries) == [b"c"]  # Equal-priority b precedes c by insertion order.
+
+    def takeover(*args):
+        assert "_pic_prealloc_frontier" not in pic.__dict__ and "_pic_evict_frontier" not in pic.__dict__
+        closed.append(True)
+
+    monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: False)
+    monkeypatch.setattr(sx, "prealloc_and_push_handles", prealloc)
+    monkeypatch.setattr(sx, "take_over_home_cold", takeover)
+    monkeypatch.setattr(sx, "combine_gate_hashes", lambda _: [])
+    monkeypatch.setattr(sx, "combine_ready", lambda *args: True)
+    assert scheduler._pic_park_combine_until_ready(req) is False
+    assert closed == [True] and pic._pic_hit_progress.snapshot_calls == evictions * (2 if p == 0.5 else 1)
+    if evictions:
+        assert heaps[0] is heaps[1]
+    # An independent call rebuilds priorities and leaves no scope.
+    before = len(priorities)
+    assert evict_once().num_tokens_evicted == 2
+    assert len(priorities) == before + len(pic._entries) + 1
+    assert "_pic_evict_frontier" not in pic.__dict__
+
+
+@pytest.mark.parametrize("existing", ["none", "scope", "owner", "hybrid", "host", "tp"])
+def test_prealloc_frontier_exception_respects_existing_scope_and_exclusions(monkeypatch, existing):
+    from nebula.integrations.sglang.cache.picache import LRUStrategy
+    from nebula.integrations.sglang.serving.scheduler import NebulaSchedulerMixin
+    from nebula.integrations.sglang.transfer import scatter_xfer as sx
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.eviction_strategy, pic.mamba_allocator = LRUStrategy(), None
+    _entry(pic, b"a")
+    _entry(pic, b"b")
+    uni = UniCache.__new__(UniCache)
+    uni.pic, uni.radix, uni.req_to_token_pool = pic, _FakeEvictCache([]), SimpleNamespace(mamba_allocator=None)
+    uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = "dynamic-cache", 0.5, 1
+    scheduler = NebulaSchedulerMixin()
+    scheduler.tree_cache, scheduler._pic_skip_transfer = uni, False
+    req = SimpleNamespace(pic_combine=[])
+    original = dict(heap=None, dirty=False, disabled=False)
+    owner, released = object(), []
+    if existing in ("scope", "owner"):
+        pic._pic_evict_frontier = original
+    if existing == "owner":
+        pic._pic_prealloc_frontier = owner
+    if existing == "hybrid":
+        uni.req_to_token_pool.mamba_allocator = object()
+    if existing == "host":
+        pic._hicache_controller = object()
+    uni.radix.unlock = released.append
+
+    def prealloc(*args):
+        if existing == "none":
+            assert pic._pic_prealloc_frontier is True
+            uni._evict_global_lru(
+                EvictParams(num_tokens=1), lambda cache, params: cache.evict(params),
+                lambda cache, params: cache.peek_oldest_evictable(params), sizes=[[0, 0, 0], [4, 0, 0]],
+            )
+        else:
+            assert pic.__dict__.get("_pic_prealloc_frontier") is (owner if existing == "owner" else None)
+        raise RuntimeError("prealloc failed")
+
+    monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: existing == "tp")
+    monkeypatch.setattr(sx, "prealloc_and_push_handles", prealloc)
+    with pytest.raises(RuntimeError, match="prealloc failed"):
+        scheduler._pic_park_combine_until_ready(req)
+    assert released == [None]
+    assert pic.__dict__.get("_pic_evict_frontier") is (original if existing in ("scope", "owner") else None)
+    assert pic.__dict__.get("_pic_prealloc_frontier") is (owner if existing == "owner" else None)
+
+
+@pytest.mark.parametrize("change", ["store", "rebind", "reset"])
+def test_dynamic_device_frontier_disables_after_layout_mutation(change):
+    from nebula.integrations.sglang.cache.picache import LRUStrategy
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.eviction_strategy = LRUStrategy()
+    pic._pic_residency_deltas = {}
+    for age, key in enumerate((b"a", b"b", b"c")):
+        _entry(pic, key, age=age)
+    uni = UniCache.__new__(UniCache)
+    uni.pic, uni.radix = pic, _FakeEvictCache([])
+    uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = "dynamic-cache", 0.5, 1
+    scans, changed = [], []
+    original_scan = pic._device_entries
+
+    def evict(cache, params):
+        result = cache.evict(params)
+        if not changed:
+            if change == "store":
+                _entry(pic, b"new", age=-1)
+            elif change == "rebind":
+                entry = next(iter(pic._entries.values()))
+                pic._set_device_slots(entry, torch.tensor([99, 100]), None)
+            else:
+                pic.reset()
+            assert pic._pic_evict_frontier["disabled"]
+            changed.append(True)
+            pic._device_entries = lambda **kwargs: scans.append(True) or original_scan(**kwargs)
+        return result
+
+    uni._evict_global_lru(
+        EvictParams(num_tokens=8), evict,
+        lambda cache, params: cache.peek_oldest_evictable(params), sizes=[[0, 0, 0], [6, 0, 0]],
+    )
+    assert scans and "_pic_evict_frontier" not in pic.__dict__
+
+
+@pytest.mark.parametrize("excluded", ["host", "global", "mamba", "swa", "host_cache", "fifo"])
+def test_dynamic_device_frontier_keeps_unproved_paths_outside_scope(excluded):
+    from nebula.integrations.sglang.cache.picache import LRUStrategy
+    from sglang.srt.mem_cache.evict_policy import FIFOStrategy
+    from sglang.srt.mem_cache.base_prefix_cache import EvictResult
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.eviction_strategy = FIFOStrategy() if excluded == "fifo" else LRUStrategy()
+    _entry(pic, b"pic")
+    if excluded == "host_cache":
+        pic._hicache_controller = object()
+    uni = UniCache.__new__(UniCache)
+    uni.pic, uni.radix = pic, _FakeEvictCache([])
+    uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = "dynamic-cache", 0.5, 1
+    params = EvictParams(num_tokens=1, mamba_num=int(excluded == "mamba"),
+                         swa_num_tokens=int(excluded == "swa"))
+
+    def evict(cache, budget):
+        assert "_pic_evict_frontier" not in pic.__dict__
+        return EvictResult(num_tokens_evicted=budget.num_tokens,
+                           swa_num_tokens_evicted=budget.swa_num_tokens,
+                           mamba_num_evicted=budget.mamba_num)
+
+    uni._evict_global_lru(
+        params, evict, lambda cache, params: 0,
+        sizes=None if excluded == "global" else [[1, 0, 1], [2, 0, 1]], host=excluded == "host",
+    )
+    assert "_pic_evict_frontier" not in pic.__dict__
+
+
 def test_dynamic_cache_eligibility_keeps_host_global_and_multi_resource_peeks():
     for host, policy, budget in (
         (True, "dynamic-cache", EvictParams(num_tokens=1)),

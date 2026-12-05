@@ -584,16 +584,30 @@ class NebulaSchedulerMixin:
         # Preallocation is transactional. Failed/terminal legs are removed
         # first and become ordinary local PIC misses.
         from nebula.integrations.sglang.cache.uni_cache import UniCache
+        from nebula.integrations.sglang.cache.picache import PICache
 
         if (isinstance(self.tree_cache, UniCache) and not _attn_tp_gt1(self)
                 and getattr(self, "_pic_skip_transfer", os.environ.get("PIC_SKIP_TRANSFER", "1") == "1")):
             self.tree_cache.pin_combine_prefix(req)
+        pic = self.tree_cache.pic if type(self.tree_cache) is UniCache else None
+        owns_frontier = (
+            type(pic) is PICache and not _attn_tp_gt1(self) and pic._hicache_controller is None
+            and getattr(self.tree_cache.req_to_token_pool, "mamba_allocator", None) is None
+            and "_pic_evict_frontier" not in pic.__dict__
+            and "_pic_prealloc_frontier" not in pic.__dict__
+        )
+        if owns_frontier:
+            pic._pic_prealloc_frontier = True
         try:
             prealloc_and_push_handles(self, req)
         except BaseException:
             if isinstance(self.tree_cache, UniCache):
                 self.tree_cache.release_combine_prefix(req)
             raise
+        finally:
+            if owns_frontier:
+                pic.__dict__.pop("_pic_evict_frontier", None)
+                pic.__dict__.pop("_pic_prealloc_frontier", None)
         if not _attn_tp_gt1(self):
             from nebula.integrations.sglang.transfer.scatter_xfer import take_over_home_cold
 

@@ -960,73 +960,88 @@ class UniCache(BasePrefixCache):
         pic_eligibility_only = (
             sizes is not None and not host and nt > 0 and sw == 0 and mb == 0
         )
-        tot = EvictResult()
-        while nt > 0 or sw > 0 or mb > 0:
-            rem = replace(
-                params,
-                num_tokens=max(nt, 0), swa_num_tokens=max(sw, 0), mamba_num=max(mb, 0)
-            )
-            r_age = peek_fn(self.radix, rem)
-            if pic_eligibility_only:
-                # Share arbitration replaces the age comparison when both sides
-                # are eligible; PIC's actual eviction still chooses its victim.
-                p_eligible = self.pic.has_evictable_device(rem)
-                pick_radix = not p_eligible
-            else:
-                p_age = peek_fn(self.pic, rem)
-                p_eligible = p_age is not None
-                pick_radix = p_age is None or (r_age is not None and r_age <= p_age)
-            if r_age is None and not p_eligible:
-                break
-            if sizes is not None and r_age is not None and p_eligible:
-                # Mamba pressure wins on hybrid models; never compare slots to
-                # token counts. p is a soft share of this tier's resident cache.
-                dim = 2 if mb > 0 else (0 if nt > 0 else 1)
-                pick_radix = sizes[0][dim] > self._dynamic_cache_p * (
-                    sizes[0][dim] + sizes[1][dim]
+        from nebula.integrations.sglang.cache.picache import PICache, LRUStrategy, LFUStrategy
+
+        frontier = None
+        if (pic_eligibility_only and self._evict_policy == "dynamic-cache"
+                and 0 < self._dynamic_cache_p < 1 and type(self.pic) is PICache
+                and self.pic._hicache_controller is None
+                and type(self.pic.eviction_strategy) in (LRUStrategy, LFUStrategy)
+                and not params.host_backed_only
+                and self.pic.__dict__.get("_pic_evict_frontier") is None):
+            frontier = dict(heap=None, dirty=False, disabled=False)
+            self.pic._pic_evict_frontier = frontier
+        try:
+            tot = EvictResult()
+            while nt > 0 or sw > 0 or mb > 0:
+                rem = replace(
+                    params,
+                    num_tokens=max(nt, 0), swa_num_tokens=max(sw, 0), mamba_num=max(mb, 0)
                 )
-            chunk = replace(
-                params,
-                num_tokens=min(self._evict_chunk, nt) if nt > 0 else 0,
-                swa_num_tokens=min(self._evict_chunk, sw) if sw > 0 else 0,
-                mamba_num=min(self._evict_chunk, mb) if mb > 0 else 0,
-            )
-            res = evict_fn(self.radix if pick_radix else self.pic, chunk)
-            if (
-                res.num_tokens_evicted == 0
-                and res.swa_num_tokens_evicted == 0
-                and res.mamba_num_evicted == 0
-            ):
-                # picked side freed nothing (raced lock / peek stale): try the
-                # other side once; if both stuck, stop to avoid an infinite loop.
-                pick_radix = not pick_radix
+                r_age = peek_fn(self.radix, rem)
+                if pic_eligibility_only:
+                    # Share arbitration replaces the age comparison when both sides
+                    # are eligible; PIC's actual eviction still chooses its victim.
+                    p_eligible = self.pic.has_evictable_device(rem)
+                    pick_radix = not p_eligible
+                else:
+                    p_age = peek_fn(self.pic, rem)
+                    p_eligible = p_age is not None
+                    pick_radix = p_age is None or (r_age is not None and r_age <= p_age)
+                if r_age is None and not p_eligible:
+                    break
+                if sizes is not None and r_age is not None and p_eligible:
+                    # Mamba pressure wins on hybrid models; never compare slots to
+                    # token counts. p is a soft share of this tier's resident cache.
+                    dim = 2 if mb > 0 else (0 if nt > 0 else 1)
+                    pick_radix = sizes[0][dim] > self._dynamic_cache_p * (
+                        sizes[0][dim] + sizes[1][dim]
+                    )
+                chunk = replace(
+                    params,
+                    num_tokens=min(self._evict_chunk, nt) if nt > 0 else 0,
+                    swa_num_tokens=min(self._evict_chunk, sw) if sw > 0 else 0,
+                    mamba_num=min(self._evict_chunk, mb) if mb > 0 else 0,
+                )
                 res = evict_fn(self.radix if pick_radix else self.pic, chunk)
                 if (
                     res.num_tokens_evicted == 0
                     and res.swa_num_tokens_evicted == 0
                     and res.mamba_num_evicted == 0
                 ):
-                    break
-            if sizes is not None:
-                own = sizes[0 if pick_radix else 1]
-                for i, freed in enumerate(
-                    (
-                        res.num_tokens_evicted,
-                        res.swa_num_tokens_evicted,
-                        res.mamba_num_evicted,
-                    )
-                ):
-                    own[i] = max(0, own[i] - freed)
-            nt -= res.num_tokens_evicted
-            sw -= res.swa_num_tokens_evicted
-            mb -= res.mamba_num_evicted
-            tot = EvictResult(
-                num_tokens_evicted=tot.num_tokens_evicted + res.num_tokens_evicted,
-                swa_num_tokens_evicted=tot.swa_num_tokens_evicted
-                + res.swa_num_tokens_evicted,
-                mamba_num_evicted=tot.mamba_num_evicted + res.mamba_num_evicted,
-            )
-        return tot
+                    # picked side freed nothing (raced lock / peek stale): try the
+                    # other side once; if both stuck, stop to avoid an infinite loop.
+                    pick_radix = not pick_radix
+                    res = evict_fn(self.radix if pick_radix else self.pic, chunk)
+                    if (
+                        res.num_tokens_evicted == 0
+                        and res.swa_num_tokens_evicted == 0
+                        and res.mamba_num_evicted == 0
+                    ):
+                        break
+                if sizes is not None:
+                    own = sizes[0 if pick_radix else 1]
+                    for i, freed in enumerate(
+                        (
+                            res.num_tokens_evicted,
+                            res.swa_num_tokens_evicted,
+                            res.mamba_num_evicted,
+                        )
+                    ):
+                        own[i] = max(0, own[i] - freed)
+                nt -= res.num_tokens_evicted
+                sw -= res.swa_num_tokens_evicted
+                mb -= res.mamba_num_evicted
+                tot = EvictResult(
+                    num_tokens_evicted=tot.num_tokens_evicted + res.num_tokens_evicted,
+                    swa_num_tokens_evicted=tot.swa_num_tokens_evicted
+                    + res.swa_num_tokens_evicted,
+                    mamba_num_evicted=tot.mamba_num_evicted + res.mamba_num_evicted,
+                )
+            return tot
+        finally:
+            if frontier is not None and not self.pic.__dict__.get("_pic_prealloc_frontier"):
+                self.pic.__dict__.pop("_pic_evict_frontier", None)
 
     def inc_lock_ref(self, node: Any) -> IncLockRefResult:
         # scheduler passes the req here (see schedule_policy._req_inc_lock_ref);
