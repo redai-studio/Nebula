@@ -1432,6 +1432,119 @@ def test_dynamic_cache_ownership_counts_backups_and_preserves_native_dimensions(
     assert uni._dynamic_cache_sizes(True) == [[12, 0, 1], [5, 0, 1]]
 
 
+def test_dynamic_device_census_matches_full_residency_lifecycle():
+    from nebula.integrations.sglang.cache.picache import acquire_segment_lock, release_segment_lock
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.mamba_pool = None
+    uni = UniCache.__new__(UniCache)
+    uni.pic, uni.radix = pic, _FakeEvictCache([])
+    uni.radix.tree_core = SimpleNamespace(
+        component_evictable_size=lambda ct: 0,
+        component_protected_size=lambda ct: 0,
+    )
+
+    def check():
+        full = sum(e.full_kv_slots.numel() for e in pic._entries.values()
+                   if e.full_kv_slots is not None)
+        states = sum(e.mamba_state_slot is not None for e in pic._entries.values())
+        assert uni._dynamic_cache_sizes(False) == [[0, 0, 0], [full, 0, states]]
+        assert pic.total_size() == full
+
+    host = _entry(pic, b"host", host=True)
+    pic._set_device_slots(host, None, 7)
+    assert uni._dynamic_cache_sizes(False)[1] == [0, 0, 1]
+    check()
+    pic._set_device_slots(host, None, None)
+    source = _entry(pic, b"source")
+    replica = _entry(pic, b"replica")
+    replica.is_replica = True
+    transient = _entry(pic, b"transient", transient=True)
+    acquire_segment_lock(pic, source)
+    pic._pic_hit_progress.pins[id(transient)] = 1
+    pic._pic_pending[-1] = (replica, "load", None)
+    check()
+    pic._set_device_slots(source, torch.arange(3), 7)
+    assert uni._dynamic_cache_sizes(False)[1] == [7, 0, 1]
+    check()
+    _entry(pic, b"source")  # Replacement excludes the stale locked identity.
+    release_segment_lock(pic, source)
+    check()
+    pic._set_device_slots(host, None, 7)  # State-only entries remain counted.
+    assert uni._dynamic_cache_sizes(False)[1] == [6, 0, 1]
+    check()
+    pic._set_device_slots(host, torch.arange(4), 7)
+    pic._pic_pending[-2] = (host, "early_load", None)
+    host.full_kv_slots.add_(100)  # Slot IDs can change without changing occupancy.
+    check()
+    pic._pic_pending.clear()
+    assert pic._drop_entry(replica)[0] == 2
+    check()
+    pic._set_device_slots(host, None, None)
+    check()
+    pic._pic_hit_progress.pins.clear()
+    pic._pic_residency_deltas = {}
+    pic.reset()
+    check()
+
+
+def test_dynamic_device_census_does_not_query_full_tensor_numel(monkeypatch):
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    entry = _entry(pic, b"source")
+    pic._set_device_slots(entry, torch.arange(3), 7)
+    pic.mamba_pool = None
+    uni = UniCache.__new__(UniCache)
+    uni.pic = pic
+    uni.radix = SimpleNamespace(tree_core=SimpleNamespace(
+        component_evictable_size=lambda ct: 0,
+        component_protected_size=lambda ct: 0,
+    ))
+
+    def unexpected(*args):
+        raise AssertionError("device census must reuse the existing FULL total")
+
+    monkeypatch.setattr(torch.Tensor, "numel", unexpected)
+    assert uni._dynamic_cache_sizes(False) == [[0, 0, 0], [3, 0, 1]]
+
+
+@pytest.mark.parametrize("mode", ["host", "subclass", "duck"])
+def test_dynamic_census_fallback_preserves_entry_scan(mode):
+    from nebula.integrations.sglang.cache.picache import PICache
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    entry = _entry(pic, b"source")
+    pic._set_device_slots(entry, torch.arange(3), 7)
+    entry.host_value, entry.mamba_host_value = torch.arange(5), 8
+    if mode == "subclass":
+        class DerivedPICache(PICache):
+            pass
+
+        derived = DerivedPICache.__new__(DerivedPICache)
+        derived.__dict__.update(pic.__dict__)
+        pic = derived
+    elif mode == "duck":
+        pic = SimpleNamespace(_entries=pic._entries)
+
+    def unexpected():
+        raise AssertionError("fallback must scan entries")
+
+    pic.total_size = unexpected
+    uni = UniCache.__new__(UniCache)
+    uni.pic = pic
+    uni.radix = SimpleNamespace(
+        tree_core=SimpleNamespace(component_evictable_size=lambda ct: 0,
+                                  component_protected_size=lambda ct: 0),
+        root_node=SimpleNamespace(children={}),
+    )
+    assert uni._dynamic_cache_sizes(mode == "host") == [
+        [0, 0, 0], [5 if mode == "host" else 3, 0, 1]
+    ]
+
+
 def test_dynamic_cache_mamba_share_tracks_actual_release_and_scheduler_updates():
     from sglang.srt.managers.io_struct import SetInternalStateReq
     from sglang.srt.managers.scheduler import Scheduler

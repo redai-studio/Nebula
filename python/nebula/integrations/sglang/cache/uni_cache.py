@@ -825,6 +825,8 @@ class UniCache(BasePrefixCache):
 
     def _dynamic_cache_sizes(self, host):
         """PC/PIC occupancy in native (Full, SWA, Mamba) units, including locks."""
+        from nebula.integrations.sglang.cache.picache import PICache
+
         types = (ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA)
         if host:
             pc = [0, 0, 0]
@@ -845,6 +847,10 @@ class UniCache(BasePrefixCache):
                 + core.component_protected_size(ct)
                 for ct in types
             ]
+        if not host and type(self.pic) is PICache:
+            return [pc, [self.pic.total_size(), 0, sum(
+                entry.mamba_state_slot is not None for entry in self.pic._entries.values()
+            )]]
         pic = [0, 0, 0]
         for entry in self.pic._entries.values():
             value = entry.host_value if host else entry.full_kv_slots
