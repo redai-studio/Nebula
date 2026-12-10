@@ -8,6 +8,7 @@ import dataclasses
 import json
 import logging
 import os
+import secrets
 import threading
 from typing import Any, Dict, Tuple
 
@@ -98,6 +99,8 @@ class PicWorkerMixin:
         self._pic_load_origins_observed: set[int] = set()
 
     def _cleanup_pic_worker(self) -> None:
+        if getattr(self, "_pic_bootstrap_task", None) is not None:
+            self._pic_bootstrap_task.cancel()
         if self._pic_origin_gc_task is not None:
             self._pic_origin_gc_task.cancel()
 
@@ -385,6 +388,10 @@ class PicWorkerMixin:
 
         Scatter batches stream one ACK per item; other operations return one ACK.
         """
+        if isinstance(request, dict) and request.get("op") == "peer_setup":
+            setup = getattr(self, "_pic_peer_setup", None)
+            yield {"success": setup is not None and await setup(request)}
+            return
         if isinstance(request, dict) and request.get("op") == "scatter_batch":
             items = request.get("requests")
             if not self._pic_prefill_endpoints or not isinstance(items, list) or not items or any(
@@ -468,8 +475,13 @@ class PicWorkerMixin:
             return
 
         try:
-            for obj in objects:
-                result = await self.engine.tokenizer_manager.pic_scatter_handle(obj)
+            if len(objects) == 1:
+                results = [await self.engine.tokenizer_manager.pic_scatter_handle(objects[0])]
+            else:
+                results = await asyncio.gather(
+                    *(self.engine.tokenizer_manager.pic_scatter_handle(obj) for obj in objects)
+                )
+            for result in results:
                 if result is not None and getattr(result, "ok", True) is not True:
                     raise RuntimeError(getattr(result, "error", "PIC handoff failed"))
         except Exception as e:
@@ -509,6 +521,12 @@ class PicWorkerMixin:
                         tiers[hi] = t
         except Exception as e:
             logger.warning("pic_resident_segments failed: %s", e)
+        # Only a distributed PIC router subscribes to this private bootstrap
+        # endpoint. The read itself never carries peer registrations.
+        start = getattr(self, "_pic_start_peers", None)
+        if start is not None:
+            self._pic_start_peers = None
+            self._pic_bootstrap_task = start()
         # json.dumps coerces int keys to strings, matching the Rust hash.to_string() lookup.
         yield {"hashes": sorted(hashes), "tiers": tiers, "hit_progress": hit_progress}
 
@@ -698,6 +716,75 @@ class PicWorkerMixin:
             )
             await _terminalize_local(handles, last_error, may_have_been_delivered)
 
+        # Never send registrations through public engine state or RPC responses.
+        # Both sides challenge an active prefill instance over its private route.
+        async def _bootstrap_peers():
+            from sglang.srt.managers.io_struct import PicScatterHandleReq
+
+            args = self.config.dynamo_args
+            server = self.config.server_args
+            scope = [ns, args.component, server.served_model_name or server.model_path, server.tp_size]
+            own = self._own_instance_id
+            peers = await runtime.endpoint(f"{ns}.{args.component}.pic_resident_segments").client()
+            manager = self.engine.tokenizer_manager
+            manager.auto_create_handle_loop()
+            await manager._async_dispatch_to_scheduler(PicScatterHandleReq(room=-1, seg_index=0))
+            challenges, offers, seen = {}, {}, set()
+
+            async def accept(msg):
+                src = msg.get("src")
+                if (type(src) is not int or src == own or msg.get("dst") != own
+                        or src not in peers.instance_ids() or msg.get("scope") != scope):
+                    return False
+                token = msg.get("nonce")
+                if not isinstance(token, str) or len(token) != 32:
+                    return False
+                if "agents" not in msg:
+                    proof = offers.setdefault(src, asyncio.get_running_loop().create_future())
+                    if not proof.done():
+                        proof.set_result(token)
+                    return True
+                agents = msg["agents"]
+                if (challenges.get(src) != token or not isinstance(agents, list)
+                        or len(agents) != server.tp_size or not all(isinstance(a, str) and a for a in agents)):
+                    return False
+                challenges.pop(src)
+                for rank, meta in enumerate(agents):
+                    await manager._async_dispatch_to_scheduler(PicScatterHandleReq(
+                        room=-1, seg_index=0, home_tp_rank=rank, agent_meta_b64=meta,
+                    ))
+                return True
+
+            async def send(peer):
+                client = await _peer_client()
+                async def call(**payload):
+                    stream = await client.direct(dict(op="peer_setup", scope=scope,
+                        src=own, dst=peer, **payload), peer)
+                    await _consume_ack(stream)
+                try:
+                    proof = offers.setdefault(peer, asyncio.get_running_loop().create_future())
+                    challenges[peer] = secrets.token_hex(16)
+                    await call(nonce=challenges[peer])
+                    nonce = await proof
+                    if peer in peers.instance_ids():
+                        await call(nonce=nonce, agents=[agents[i] for i in range(server.tp_size)])
+                except Exception as exc:
+                    logger.info("PIC peer setup deferred to first WRITE (%s)", type(exc).__name__)
+
+            self._pic_peer_setup = accept
+            while True:
+                active = set(peers.instance_ids()) - {own}
+                seen.intersection_update(active)
+                for peer in (challenges.keys() | offers.keys()) - active:
+                    challenges.pop(peer, None)
+                    offers.pop(peer, None)
+                pending = active - seen
+                if pending and len(agents) == server.tp_size:
+                    seen.update(pending)
+                    await asyncio.gather(*(asyncio.wait_for(send(peer), _PIC_BRIDGE_ACK_TIMEOUT_S)
+                                           for peer in pending), return_exceptions=True)
+                await asyncio.sleep(_PIC_ORIGIN_GC_INTERVAL_S)
+
         async def _monitor_pic_origins():
             while True:
                 try:
@@ -716,6 +803,8 @@ class PicWorkerMixin:
         # maps seg_token_hash -> this instance for later .direct().
         self._own_instance_id = self.generate_endpoint.connection_id()
 
+        agents = {}
+
         def _on_pic_out(struct):
             is_batch = isinstance(struct, PicControlBatchOut)
             items = struct.items if is_batch else [struct]
@@ -725,6 +814,10 @@ class PicWorkerMixin:
 
             for item in items:
                 if isinstance(item, PicScatterEnvelopeOut):
+                    if item.target_instance_id == -1:
+                        for agent in item.handles:
+                            agents[agent["home_tp_rank"]] = agent["agent_meta_b64"]
+                        continue
                     handles_by_target.setdefault(item.target_instance_id, []).extend(
                         item.handles
                     )
@@ -789,6 +882,13 @@ class PicWorkerMixin:
 
         self.engine.tokenizer_manager.register_pic_out_callback(_on_pic_out)
         self._pic_origin_gc_task = asyncio.ensure_future(_monitor_pic_origins())
+        server = getattr(self.config, "server_args", None)
+        if (self._pic_prefill_endpoints and getattr(server, "disaggregation_transfer_backend", "") == "nixl"
+                and server.dp_size == server.pp_size == server.attn_cp_size == 1):
+            from nebula.integrations.sglang.server_args import is_pic_enabled
+
+            if is_pic_enabled(server):
+                self._pic_start_peers = lambda: _spawn_pic_bg(_bootstrap_peers())
 
 
 class PicPrefillMixin:

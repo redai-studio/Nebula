@@ -178,6 +178,16 @@ def pic_alloc_for_extend(batch, requirements):
     all_slots = alloc_token_slots(full_cache, total_private + total_public + total_hit + total_temporary)
     request_miss_slots = all_slots[:total_private]
     pic_publish_slots = all_slots[total_private:total_private + total_public]
+    pic_publish_slots_cpu = (
+        async_d2h(pic_publish_slots)
+        if (
+            total_public > 0
+            and pic_publish_slots.is_cuda
+            and getattr(batch, "enable_overlap", False)
+            and get_parallel().pp_size == 1
+        )
+        else None
+    )
     request_hit_slots = all_slots[total_private + total_public:total_private + total_public + total_hit]
     workspace_slots = all_slots[total_private + total_public + total_hit:]
 
@@ -212,16 +222,15 @@ def pic_alloc_for_extend(batch, requirements):
                        if miss.private else request_miss_slots[:0])
             if miss.public:
                 public = pic_publish_slots[public_cursor:public_cursor + n].clone()
+                if pic_publish_slots_cpu is not None:
+                    # Public IDs stay fixed; the original result join fences this copy.
+                    public._pic_xfer_indices_cpu = pic_publish_slots_cpu[
+                        public_cursor:public_cursor + n
+                    ]
                 public_cursor += n
             else:
                 public = None
             state = _alloc_one_mamba(mamba_pool, full_cache) if miss.state else None
-            if (public is not None and public.is_cuda and batch.enable_overlap
-                    and mamba_pool is not None
-                    and getattr(req, "pic_scatter_single_seg", False)
-                    and get_parallel().pp_size == 1):
-                # Public IDs stay fixed; the original result join fences this copy.
-                public._pic_xfer_indices_cpu = async_d2h(public)
             req.pic_miss_segment_slots[(start, end)] = (private, public, state)
             if miss.temporary_tokens:
                 req.pic_segment_workspace[(start, end)] = workspace_slots[temporary_cursor:temporary_cursor + miss.temporary_tokens].clone()

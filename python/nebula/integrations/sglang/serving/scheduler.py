@@ -531,6 +531,10 @@ class NebulaSchedulerMixin:
             and recv_req.home_tp_rank != get_parallel().attn_tp_rank
         ):
             return None
+        if recv_req.room == -1:  # Reserved for local IPC; peer RPC rejects negative rooms.
+            from nebula.integrations.sglang.transfer.scatter_xfer import bootstrap_peer
+
+            return bootstrap_peer(self, recv_req, get_parallel().attn_tp_rank)
         if recv_req.terminal_error is not None:
             from nebula.integrations.sglang.transfer.scatter_xfer import handle_scatter_terminal
 
@@ -615,14 +619,15 @@ class NebulaSchedulerMixin:
         gated = combine_gate_hashes(req)
         req._pic_combine_hashes = gated
         req.is_pic_combine = True
-        logger.info(
-            "PIC combine gating: rid=%s n_seg=%s gated=%s present=%s t=%.1f",
-            req.rid,
-            len(req.pic_segments) if req.pic_segments else 0,
-            [h.hex()[:12] for h in gated],
-            [h in self.tree_cache._entries for h in gated],
-            time.time() * 1000,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "PIC combine gating: rid=%s n_seg=%s gated=%s present=%s t=%.1f",
+                req.rid,
+                len(req.pic_segments) if req.pic_segments else 0,
+                [h.hex()[:12] for h in gated],
+                [h in self.tree_cache._entries for h in gated],
+                time.time() * 1000,
+            )
         # attn-TP>1: always park (skip the ready-at-gate fast path) so the
         # park decision is lockstep across ranks — release/terminate is then
         # owned by the every-tick _release_combines_lockstep. TP1 keeps the

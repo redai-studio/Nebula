@@ -150,6 +150,31 @@ def test_fire_write_host_branch_uses_dram_src():
     assert handles == ["h_kv_host", "h_st_host"]
 
 
+def test_bootstrap_error_retries_on_write_and_send_failure_forgets_peer(monkeypatch):
+    mgr, handle = _RecordingManager(), _handle()
+    sched = _make_scheduler(mgr)
+
+    def failed(*args):
+        raise RuntimeError("peer lost")
+
+    mgr.agent.make_connection = failed
+    scatter_xfer.bootstrap_peer(sched, handle, 0)
+    assert not sched._pic_remote_agent_cache
+
+    calls = []
+    monkeypatch.setattr(scatter_xfer, "_fire_write_host", lambda *args: calls.append(args[2]))
+    scatter_xfer._fire_write(sched, handle, None, 1, 0, [], from_host=True)
+    assert calls == ["peer0"]
+    scatter_xfer.bootstrap_peer(sched, handle, 0)
+    assert sched._pic_remote_agent_cache[handle.agent_meta_b64] == "peer0"
+
+    monkeypatch.setattr(scatter_xfer, "_fire_write_host", failed)
+    with pytest.raises(RuntimeError, match="peer lost"):
+        scatter_xfer._fire_write(sched, handle, None, 2, 0, [], from_host=True)
+    assert not sched._pic_remote_agent_cache
+    assert not hasattr(mgr._worker_handles, "value")
+
+
 def test_fire_write_device_branch_stays_vram():
     # inv-5: a device-tier entry takes the EXACT device wrapper path, src "VRAM".
     mgr = _RecordingManager()

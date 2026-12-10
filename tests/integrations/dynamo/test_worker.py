@@ -1069,6 +1069,75 @@ async def test_pic_scatter_handle_rejects_whole_invalid_envelope():
 
 
 @pytest.mark.asyncio
+async def test_prefill_peer_bootstrap_requires_scoped_one_time_proof(monkeypatch):
+    sent, shards = asyncio.Queue(), []
+
+    class Manager:
+        def register_pic_out_callback(self, cb):
+            self.callback = cb
+
+        def auto_create_handle_loop(self):
+            pass
+
+        async def get_internal_state(self):
+            return []
+
+        async def _async_dispatch_to_scheduler(self, req):
+            if req.agent_meta_b64:
+                shards.append((req.home_tp_rank, req.agent_meta_b64))
+            else:
+                self.callback(pic_worker.PicScatterEnvelopeOut(-1, [
+                    dict(home_tp_rank=i, agent_meta_b64=f"local{i}") for i in (1, 0)
+                ]))
+
+    class Peer:
+        def instance_ids(self):
+            return [7, 9]
+
+        async def client(self):
+            return self
+
+        async def direct(self, payload, target):
+            sent.put_nowait((target, payload))
+
+            async def reply():
+                yield {"success": True}
+
+            return reply()
+
+    handler = _pic_handler(Manager())
+    handler._pic_prefill_endpoints = True
+    handler.config.dynamo_args.component = "prefill"
+    vars(handler.config.server_args).update(
+        pic_enable=True, disaggregation_transfer_backend="nixl",
+        tp_size=2, pp_size=1, dp_size=1, attn_cp_size=1,
+    )
+    monkeypatch.setattr(pic_worker, "EventPublisher", lambda *args: object())
+    handler._register_pic_scatter_routes(SimpleNamespace(endpoint=lambda _: Peer()))
+    try:
+        assert not hasattr(handler, "_pic_bootstrap_task")
+        snapshot = await anext(handler.pic_resident_segments(None))
+        assert "agents" not in snapshot
+        target, hello = await asyncio.wait_for(sent.get(), 2)
+        assert target == 7 and "agents" not in hello
+        reply = dict(hello, src=7, dst=9, agents=["remote0", "remote1"])
+        for override in (
+            dict(src=8), dict(dst=7), dict(nonce="x" * 32),
+            dict(scope=["test", "prefill", "other", 2]), dict(agents=["remote0"]),
+        ):
+            assert not await handler._pic_peer_setup({**reply, **override})
+        assert not shards
+        assert await handler._pic_peer_setup(dict(hello, src=7, dst=9, nonce="x" * 32))
+        target, metadata = await asyncio.wait_for(sent.get(), 2)
+        assert target == 7 and metadata["agents"] == ["local0", "local1"]
+        assert await handler._pic_peer_setup(reply)
+        assert not await handler._pic_peer_setup(reply)
+        assert shards == [(0, "remote0"), (1, "remote1")]
+    finally:
+        handler._cleanup_pic_worker()
+
+
+@pytest.mark.asyncio
 async def test_pic_bridge_retries_past_three_and_consumes_final_ack(monkeypatch):
     callbacks = []
     consumed = []

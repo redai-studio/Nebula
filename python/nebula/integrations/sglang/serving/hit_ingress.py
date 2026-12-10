@@ -231,6 +231,8 @@ class PicHitIngress:
 
     async def send_handle(self, handle):
         """Only a never-sent H may fall back directly to the scheduler."""
+        if getattr(handle, 'terminal_error', None) is not None:
+            return False
         rank = getattr(handle, 'home_tp_rank', None)
         ranks = list(range(len(self.connections))) if rank is None else [rank]
         identities = [(item, handle.room, handle.seg_index) for item in ranks]
@@ -512,6 +514,7 @@ class PicHitIngress:
                 meta = request.pic_scatter_meta
                 self._emit(PicScatterEnvelopeOut(target_instance_id=meta['combine_instance_id'], handles=[dict(
                     room=meta['scatter_room'], seg_index=meta['seg_index'],
+                    combine_instance_id=meta['combine_instance_id'],
                     home_tp_rank=rank, terminal_error=error)]))
         else:
             raise ValueError('unknown hit ingress event stage')

@@ -480,6 +480,39 @@ class HitIngressTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_stage3_terminal_includes_combine_instance_id_and_bypasses_native_send(self):
+        worker_path = Path(__file__).resolve().parents[3] / 'python/nebula/integrations/dynamo/worker.py'
+        tree = ast.parse(worker_path.read_text())
+        node = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == '_pic_handle_request')
+        ns = {}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(worker_path), 'exec'), ns)
+        validate = ns['_pic_handle_request']
+
+        path = await self.rank(0, 7)
+        outputs = []
+        manager = SimpleNamespace(server_args=SimpleNamespace(pic_scatter_timeout_s=30),
+            rid_to_state={'r': SimpleNamespace(dispatched=False)}, _pic_out_cb=outputs.append)
+        client = self.module.PicHitIngress(manager, [path], key_fn=lambda req, recipe: b'k' * 16)
+        try:
+            self.assertTrue(await client.try_submit(self.request()))
+            with patch.dict('sys.modules', {'nebula.integrations.sglang.serving.messages':
+                    SimpleNamespace(PicLoadEventOut=SimpleNamespace, PicScatterEnvelopeOut=SimpleNamespace)}):
+                err = b'dma failed'
+                client._event(0, struct.pack('<QBI', 7, 3, len(err)) + err)
+            if client.forward_tasks:
+                await asyncio.gather(*list(client.forward_tasks))
+            self.assertEqual(len(outputs), 1)
+            self.assertEqual(outputs[0].target_instance_id, 8)
+            self.assertEqual(outputs[0].handles, [dict(room=9, seg_index=1,
+                combine_instance_id=8, home_tp_rank=0, terminal_error='dma failed')])
+            validated = validate(lambda **kw: SimpleNamespace(dst_gpu_id=0, **kw), outputs[0].handles[0])
+            self.assertEqual(validated.combine_instance_id, 8)
+            before_ops = len(self.records)
+            self.assertFalse(await client.send_handle(validated))
+            self.assertEqual(len(self.records), before_ops)
+        finally:
+            await client.close()
+
 
 if __name__ == '__main__':
     unittest.main()

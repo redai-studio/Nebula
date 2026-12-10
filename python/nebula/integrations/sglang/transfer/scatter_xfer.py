@@ -56,7 +56,18 @@ def _dst_buf_info(kv_args):
     }
 
 
-def _alloc_dst(
+def _get_dst_meta(scheduler):
+    mgr = _get_manager(scheduler)
+    cached = scheduler.__dict__.get("_pic_dst_meta_cache")
+    if cached is not None and cached[0] is mgr:
+        return cached[1], cached[2]
+    agent_meta_b64 = base64.b64encode(mgr.agent.get_agent_metadata()).decode()
+    dst_buf_info = _dst_buf_info(mgr.kv_args)
+    scheduler._pic_dst_meta_cache = (mgr, agent_meta_b64, dst_buf_info)
+    return agent_meta_b64, dst_buf_info
+
+
+def _alloc_dst_slots(
     scheduler,
     room,
     seg_index,
@@ -64,14 +75,8 @@ def _alloc_dst(
     seg_hash,
     token_ids,
     combine_hold_hashes,
-    combine_instance_id,
-    dst_buf_info,
-    agent_meta_b64,
 ):
-    """Allocate dst KV+mamba slots on the combine node for one scattered seg,
-    stash pending (with seg_hash+token_ids for later inject), and return a
-    handle dict organized by KVArgsRegisterInfo+TransferInfo fields. Rollback
-    order frees kv_slots / mamba_slot / inflight on any mid-alloc failure."""
+    """Allocate dst KV+mamba slots and stash pending state with rollback on failure."""
     tc = scheduler.tree_cache
     mamba_pool = getattr(scheduler.req_to_token_pool, "mamba_allocator", None)
     kv_slots = None
@@ -97,20 +102,6 @@ def _alloc_dst(
             "combine_hold_hashes": combine_hold_hashes,
         }
         stashed = True
-        dst_kv_indices = [int(x) for x in kv_slots.cpu().tolist()]
-        kv_slots._pic_xfer_indices = np.asarray(dst_kv_indices, dtype=np.int32)
-        handle = {
-            "room": room,
-            "seg_index": seg_index,
-            "combine_instance_id": combine_instance_id,
-            "agent_meta_b64": agent_meta_b64,
-            **dst_buf_info,
-            "dst_kv_indices": dst_kv_indices,
-            "dst_state_indices": [int(mamba_slot)] if mamba_slot is not None else [],
-            "notif_kv": f"{room}|{seg_index}|kv",
-            "notif_mamba": f"{room}|{seg_index}|mamba",
-            "segment_cache_key": seg_hash.hex(),
-        }
     except Exception:
         if stashed:
             scheduler._pic_scatter_pending.pop((room, seg_index), None)
@@ -134,7 +125,75 @@ def _alloc_dst(
             except Exception:
                 logger.exception("scatter_xfer: KV allocation rollback failed")
         raise
-    return handle
+    return kv_slots, mamba_slot
+
+
+def _build_dst_handle(
+    room,
+    seg_index,
+    seg_hash,
+    combine_instance_id,
+    dst_buf_info,
+    agent_meta_b64,
+    kv_slots,
+    mamba_slot,
+    dst_kv_indices,
+):
+    kv_slots._pic_xfer_indices = np.asarray(dst_kv_indices, dtype=np.int32)
+    return {
+        "room": room,
+        "seg_index": seg_index,
+        "combine_instance_id": combine_instance_id,
+        "agent_meta_b64": agent_meta_b64,
+        **dst_buf_info,
+        "dst_kv_indices": dst_kv_indices,
+        "dst_state_indices": [int(mamba_slot)] if mamba_slot is not None else [],
+        "notif_kv": f"{room}|{seg_index}|kv",
+        "notif_mamba": f"{room}|{seg_index}|mamba",
+        "segment_cache_key": seg_hash.hex(),
+    }
+
+
+def _alloc_dst(
+    scheduler,
+    room,
+    seg_index,
+    n_tokens,
+    seg_hash,
+    token_ids,
+    combine_hold_hashes,
+    combine_instance_id,
+    dst_buf_info,
+    agent_meta_b64,
+):
+    """Allocate dst KV+mamba slots on the combine node for one scattered seg,
+    stash pending (with seg_hash+token_ids for later inject), and return a
+    handle dict organized by KVArgsRegisterInfo+TransferInfo fields. Rollback
+    order frees kv_slots / mamba_slot / inflight on any mid-alloc failure."""
+    kv_slots, mamba_slot = _alloc_dst_slots(
+        scheduler, room, seg_index, n_tokens, seg_hash, token_ids, combine_hold_hashes
+    )
+    try:
+        dst_kv_indices = [int(x) for x in kv_slots.cpu().tolist()]
+        return _build_dst_handle(
+            room,
+            seg_index,
+            seg_hash,
+            combine_instance_id,
+            dst_buf_info,
+            agent_meta_b64,
+            kv_slots,
+            mamba_slot,
+            dst_kv_indices,
+        )
+    except Exception:
+        info = scheduler._pic_scatter_pending.get((room, seg_index))
+        if info is not None:
+            _drop_pending_segment(scheduler, (room, seg_index), info)
+        raise
+
+
+_DEFAULT_ALLOC_DST = _alloc_dst
 
 
 def prealloc_and_push_handles(scheduler, req):
@@ -211,6 +270,7 @@ def prealloc_and_push_handles(scheduler, req):
 
     handles_by_worker = {}
     allocated_keys = []
+    pending_dsts = []
     agent_meta_b64 = None
     dst_buf_info = None
     allocation_error = None
@@ -293,26 +353,88 @@ def prealloc_and_push_handles(scheduler, req):
                 log_pic_perf("handle_skip", room, seg=seg_index)
                 continue
             if agent_meta_b64 is None:
-                agent_meta_b64 = base64.b64encode(
-                    _get_manager(scheduler).agent.get_agent_metadata()
-                ).decode()
-            if dst_buf_info is None:
-                dst_buf_info = _dst_buf_info(_get_manager(scheduler).kv_args)
-            handle = _alloc_dst(
-                scheduler,
+                agent_meta_b64, dst_buf_info = _get_dst_meta(scheduler)
+            if _alloc_dst is not _DEFAULT_ALLOC_DST:
+                handle = _alloc_dst(
+                    scheduler,
+                    room,
+                    seg_index,
+                    n_tokens,
+                    seg_hash,
+                    token_ids,
+                    hold_hashes,
+                    combine_instance_id,
+                    dst_buf_info,
+                    agent_meta_b64,
+                )
+                allocated_keys.append(key)
+                handles_by_worker.setdefault(target_instance_id, []).append(handle)
+                log_pic_perf("handle_post", room, seg=seg_index)
+            else:
+                kv_slots, mamba_slot = _alloc_dst_slots(
+                    scheduler,
+                    room,
+                    seg_index,
+                    n_tokens,
+                    seg_hash,
+                    token_ids,
+                    hold_hashes,
+                )
+                allocated_keys.append(key)
+                pending_dsts.append(
+                    (
+                        target_instance_id,
+                        room,
+                        seg_index,
+                        seg_hash,
+                        combine_instance_id,
+                        kv_slots,
+                        mamba_slot,
+                    )
+                )
+        if pending_dsts:
+            if len(pending_dsts) == 1:
+                index_lists = [[int(x) for x in pending_dsts[0][5].cpu().tolist()]]
+            elif all(
+                isinstance(item[5], torch.Tensor) for item in pending_dsts
+            ) and len({item[5].device for item in pending_dsts}) == 1:
+                flat_indices = (
+                    torch.cat([item[5] for item in pending_dsts]).cpu().tolist()
+                )
+                index_lists = []
+                offset = 0
+                for item in pending_dsts:
+                    length = item[5].numel()
+                    index_lists.append(
+                        [int(x) for x in flat_indices[offset:offset + length]]
+                    )
+                    offset += length
+            else:
+                index_lists = [
+                    [int(x) for x in item[5].cpu().tolist()] for item in pending_dsts
+                ]
+            for (
+                target_instance_id,
                 room,
                 seg_index,
-                n_tokens,
                 seg_hash,
-                token_ids,
-                hold_hashes,
                 combine_instance_id,
-                dst_buf_info,
-                agent_meta_b64,
-            )
-            allocated_keys.append(key)
-            handles_by_worker.setdefault(target_instance_id, []).append(handle)
-            log_pic_perf("handle_post", room, seg=seg_index)
+                kv_slots,
+                mamba_slot,
+            ), dst_kv_indices in zip(pending_dsts, index_lists):
+                handle = _build_dst_handle(
+                    room,
+                    seg_index,
+                    seg_hash,
+                    combine_instance_id,
+                    dst_buf_info,
+                    agent_meta_b64,
+                    kv_slots,
+                    mamba_slot,
+                    dst_kv_indices,
+                )
+                handles_by_worker.setdefault(target_instance_id, []).append(handle)
+                log_pic_perf("handle_post", room, seg=seg_index)
     except Exception as e:
         allocation_error = f"PIC scatter destination allocation failed: {e}"
         logger.exception("scatter_xfer: %s", allocation_error)
@@ -1525,6 +1647,41 @@ def _fire_write_host(scheduler, mgr, peer, h, entry, room, seg_index):
         )
 
 
+def _remote_agent(scheduler, mgr, metadata):
+    """Reuse a registration only for the exact local manager and remote agent."""
+    if scheduler.__dict__.get("_pic_remote_agent_mgr") is not mgr:
+        scheduler._pic_remote_agent_mgr = mgr
+        scheduler._pic_remote_agent_cache = {}
+    peer_cache = scheduler._pic_remote_agent_cache
+    peer = peer_cache.get(metadata)
+    if peer is None:
+        peer = mgr.agent.add_remote_agent(base64.b64decode(metadata))
+        peer_cache[metadata] = peer
+    return peer
+
+
+def bootstrap_peer(scheduler, request, rank):
+    """Internal startup handshake. A missing registration still loads on first WRITE."""
+    try:
+        mgr = _get_manager(scheduler)
+        if not request.agent_meta_b64:
+            metadata, _ = _get_dst_meta(scheduler)
+            _dispatch_envelope(scheduler, -1, [dict(home_tp_rank=rank, agent_meta_b64=metadata)])
+            return
+        if (getattr(scheduler, "_pic_remote_agent_mgr", None) is mgr
+                and request.agent_meta_b64 in scheduler._pic_remote_agent_cache):
+            return  # A real WRITE has already loaded this peer.
+        peer = _remote_agent(scheduler, mgr, request.agent_meta_b64)
+        try:
+            mgr.agent.make_connection(peer)
+        except Exception:
+            scheduler._pic_remote_agent_cache.pop(request.agent_meta_b64, None)
+            raise
+        logger.info("PIC NIXL peer registered on rank %d", rank)
+    except Exception as exc:
+        logger.warning("PIC NIXL peer setup deferred to first WRITE (%s)", type(exc).__name__)
+
+
 def _fire_write(scheduler, h, entry, room, seg_index, handles, *, from_host):
     """Fire (non-blocking) an RDMA WRITE of one segment's KV+mamba state to the
     combine dst described by handle `h`, reusing the NixlKVManager send
@@ -1532,7 +1689,7 @@ def _fire_write(scheduler, h, entry, room, seg_index, handles, *, from_host):
     the source until drain_transfers observes all posted DMA as terminal."""
     mgr = _get_manager(scheduler)
     log_pic_perf("fire_enter", room, seg=seg_index)
-    peer = mgr.agent.add_remote_agent(base64.b64decode(h.agent_meta_b64))
+    peer = _remote_agent(scheduler, mgr, h.agent_meta_b64)
 
     capture = mgr._worker_handles
     missing = object()
@@ -1596,6 +1753,9 @@ def _fire_write(scheduler, h, entry, room, seg_index, handles, *, from_host):
                     dst_state_item_lens=[h.dst_state_item_lens],
                     dst_state_dim_per_tensor=[_dims if _dims is not None else []],
                 )
+    except Exception:
+        scheduler._pic_remote_agent_cache.pop(h.agent_meta_b64, None)
+        raise
     finally:
         if previous is missing:
             del capture.value
