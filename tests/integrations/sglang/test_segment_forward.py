@@ -687,3 +687,30 @@ def test_lightning_cache_only_compile_keeps_pc_assembly_and_publication():
     assert initial[query].item() == 13
     assert req.pic_miss_segment_slots[(0, 6)][0].numel() == 0
     torch.testing.assert_close(pool.req_to_token, torch.arange(7)[None, :])
+
+
+@pytest.mark.parametrize("with_transition", [False, True])
+def test_query_final_state_writeback_preserves_public_states_and_transitions(with_transition):
+    from nebula.integrations.sglang.attention.gdn import _write_pic_query_state
+
+    backend = SimpleNamespace(
+        _pic_req_dst_indices_long=torch.tensor([5, 2, 4]),
+        _pic_query_destinations=torch.tensor([2, 0]),
+        _pic_query_rows=torch.tensor([3, 1]),
+    )
+    states = torch.arange(24, dtype=torch.float32).view(6, 1, 2, 2)
+    transitions = states.clone() + 1000 if with_transition else None
+    before = states.clone()
+    before_transitions = transitions.clone() if transitions is not None else None
+    h0 = (torch.arange(16, dtype=torch.float32) + 100).view(4, 1, 2, 2)
+    before_h0 = h0.clone()
+
+    _write_pic_query_state(backend, states, transitions, h0)
+
+    expected = before.clone()
+    expected[4] = torch.tensor([[[112., 113.], [114., 115.]]])
+    expected[5] = torch.tensor([[[104., 105.], [106., 107.]]])
+    torch.testing.assert_close(states, expected, rtol=0, atol=0)
+    torch.testing.assert_close(h0, before_h0, rtol=0, atol=0)
+    if transitions is not None:
+        torch.testing.assert_close(transitions, before_transitions, rtol=0, atol=0)

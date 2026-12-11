@@ -167,10 +167,9 @@ def _compose_pic_states(backend, batch, states, transitions, fresh_states, fresh
 
 
 def _write_pic_query_state(backend, states, transitions, h0):
-    if transitions is None:
-        # Addition combines prefix states; the query still evolves that seed.
-        destinations = backend._pic_req_dst_indices_long[backend._pic_query_destinations]
-        states[destinations] = h0[backend._pic_query_rows].to(states.dtype)
+    # The output pass updates h0 in-place to the actual seeded query final state.
+    destinations = backend._pic_req_dst_indices_long[backend._pic_query_destinations]
+    states[destinations] = h0[backend._pic_query_rows].to(states.dtype)
 
 
 class GDNPICMixin:
