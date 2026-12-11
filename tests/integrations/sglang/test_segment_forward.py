@@ -146,7 +146,7 @@ def test_dummy_rows_do_not_change_request_or_logical_kv_map():
 
 
 @pytest.mark.parametrize("dummy", [False, True])
-def test_virtual_rows_resize_native_mrope_buffer_without_changing_logical_batch(dummy):
+def test_virtual_rows_rebase_native_mrope_buffer_without_changing_logical_batch(dummy):
     @dataclass
     class Batch:
         input_ids: object
@@ -173,10 +173,7 @@ def test_virtual_rows_resize_native_mrope_buffer_without_changing_logical_batch(
     runner = SimpleNamespace(kv_index_translator=translator)
     view = segment_batch_view(runner, original, plan)
     assert view.mrope_positions.shape == (3, plan.positions.numel())
-    if dummy:
-        torch.testing.assert_close(view.mrope_positions, plan.positions.expand(3, -1))
-    else:
-        assert view.mrope_positions is mrope
+    torch.testing.assert_close(view.mrope_positions, plan.positions.expand(3, -1))
     assert original.mrope_positions is mrope and mrope.shape == (3, 9)
     translator.bind_own_plan.assert_called_once_with(view)
 

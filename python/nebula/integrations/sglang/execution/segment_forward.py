@@ -251,7 +251,8 @@ def bind_segment_forward(batch, plan, translator):
     batch.extend_prefix_lens = torch.zeros_like(batch.extend_prefix_lens)
     batch.extend_prefix_lens_cpu = [0] * len(plan.extend_lengths)
     mrope = getattr(batch, "mrope_positions", None)
-    if mrope is not None and mrope.shape[-1] != plan.positions.numel():
+    # Graph replay consumes mRoPE directly; equal row counts can still rebase positions.
+    if mrope is not None:
         batch.mrope_positions = plan.positions.expand(mrope.shape[0], -1).contiguous()
     if batch.return_logprob:
         batch.extend_logprob_start_lens_cpu = plan.extend_lengths
