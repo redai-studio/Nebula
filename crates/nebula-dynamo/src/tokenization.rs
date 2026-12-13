@@ -16,14 +16,27 @@ pub(crate) fn tokenize_text(
     let tokenizer = tokenizer.clone();
     let prompt = prompt.to_owned();
     Some(Box::pin(async move {
-        let (encodings, local) = tokio::task::spawn_blocking(move || {
-            let parts = prompt_segments(&prompt).map_err(anyhow::Error::msg)?;
-            let text: Vec<_> = parts.iter().map(|(text, _)| *text).collect();
-            let local: Vec<_> = parts.iter().map(|(_, local)| *local).collect();
-            Ok::<_, anyhow::Error>((tokenizer.encode_batch(&text)?, local))
-        }).await??;
-        let (token_ids, metadata) =
-            assemble_segments(encodings.iter().zip(local).map(|(encoding, local)| (encoding.token_ids(), local)));
+        let parts = prompt_segments(&prompt).map_err(anyhow::Error::msg)?;
+        // Dynamo's L1 tokenizer processes a batch serially. Split long prompts
+        // at segment boundaries and join in input order on the existing pool.
+        let groups = prompt.len().div_ceil(16 * 1024).clamp(1, 4);
+        let width = parts.len().div_ceil(groups).max(1);
+        let mut tasks = Vec::new();
+        for group in parts.chunks(width) {
+            let tokenizer = tokenizer.clone();
+            let texts: Vec<_> = group.iter().map(|(s, _)| s.to_string()).collect();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                let inputs: Vec<_> = texts.iter().map(String::as_str).collect();
+                tokenizer.encode_batch(&inputs)
+            }));
+        }
+        let mut encodings = Vec::with_capacity(parts.len());
+        for task in tasks {
+            encodings.extend(task.await??);
+        }
+        let (token_ids, metadata) = assemble_segments(
+            encodings.iter().zip(parts).map(|(e, (_, local))| (e.token_ids(), local)),
+        );
         let serde_json::Value::Object(extra_args) = metadata else {
             unreachable!("segment metadata is an object")
         };
@@ -83,7 +96,9 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(fixture, None).unwrap();
         let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
 
+        let long = format!("<pic>{}</pic><|eot_id|>", "<|start_header_id|>".repeat(300)).repeat(7);
         for (prompt, token_data, flags) in [
+            (long.as_str(), None, Some([true, false].repeat(7))),
             ("<|begin_of_text|><pic><|start_header_id|></pic><|eot_id|>", None, Some(vec![false, true, false])),
             ("<|begin_of_text|><|end_of_text|>", None, None),
             ("<pic><|begin_of_text|></pic><pic></pic>", None, Some(vec![true])),
