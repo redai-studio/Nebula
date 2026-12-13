@@ -1469,6 +1469,13 @@ class PICache(BasePrefixCache):
                             continue
                     per_seg[i] = entry
 
+            if getattr(req, "_pic_zero_remote_local", False):
+                scheduler = self._pic_scheduler() if hasattr(self, "_pic_scheduler") else None
+                if getattr(scheduler, "tp_size", 1) > 1:
+                    from nebula.integrations.sglang.transfer.scatter_xfer import agree_local_hits
+
+                    agree_local_hits(scheduler, req, per_seg)
+
             # Execution receives borrowed cache data, never entry ownership.
             hit_slot_tensors = prepare_reuse_plan(
                 req,

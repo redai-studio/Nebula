@@ -53,6 +53,8 @@ def _run_segment_prefill(algorithm, model_runner, batch, forward_batch):
 
 def _is_native_mla_suffix(batch, forward_batch):
     """Native MLA aligns queries to a contiguous suffix of each request."""
+    from nebula.integrations.sglang.execution.segment_plan import cache_only_compile_spans
+
     prefixes = forward_batch.extend_prefix_lens_cpu
     fresh = forward_batch.extend_seq_lens_cpu
     if prefixes is None or fresh is None:
@@ -61,6 +63,7 @@ def _is_native_mla_suffix(batch, forward_batch):
         batch.reqs, prefixes, forward_batch.seq_lens_cpu.tolist(), fresh, strict=True,
     ):
         if (req.pic_hit_seam_positions or prefix + fresh_length != length
+                or cache_only_compile_spans(req)
                 or any(span in req.pic_owned_hit_slots
                        for span in getattr(req, "_pic_loading_hit_spans", ()))):
             return False

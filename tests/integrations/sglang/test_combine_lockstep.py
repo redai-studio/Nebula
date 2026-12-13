@@ -7,6 +7,8 @@ import torch.distributed as dist
 from nebula.integrations.sglang.transfer import scatter_xfer as sx
 from nebula.integrations.sglang.transfer.scatter_xfer import _agree_dispositions
 
+from .test_scatter_lifecycle_dynamo import _tree_cache
+
 
 def _reduce(rank_a, rank_b):
     """Mimic all_reduce: MIN on ready, MAX on abort + per-key fail."""
@@ -116,11 +118,11 @@ def test_prealloc_removed_leg_is_recomputed_before_release(monkeypatch):
 def test_write_pin_waits_for_all_tp_shards(monkeypatch):
     from sglang.srt.disaggregation.utils import DisaggregationMode
 
-    entry = SimpleNamespace(lock_ref=1)
+    entry = SimpleNamespace(lock_ref=1, full_kv_slots=torch.tensor([0]), mamba_state_slot=None)
     item = dict(room=5, seg_index=0, handles=["write"], seg_hash=b"segment")
     scheduler = SimpleNamespace(
         disaggregation_mode=DisaggregationMode.PREFILL, attn_tp_cpu_group="tp",
-        tree_cache=SimpleNamespace(_entries={b"segment": entry}),
+        tree_cache=_tree_cache(_entries={b"segment": entry}),
         _pic_write_inflight=[item],
     )
     peer_ready = {}
@@ -135,6 +137,7 @@ def test_write_pin_waits_for_all_tp_shards(monkeypatch):
     peer_ready[(2, 5, 0)] = True
     sx.drain_transfers(scheduler)
     assert entry.lock_ref == 0
+    assert scheduler.tree_cache._locked_full_tokens == 0
     assert scheduler._pic_write_inflight == []
 
 
@@ -187,13 +190,13 @@ def test_empty_transfer_poll_agrees_before_skipping_object_gather(monkeypatch):
 
 
 def test_source_and_destination_completion_share_one_vote(monkeypatch):
-    entry = SimpleNamespace(lock_ref=1)
+    entry = SimpleNamespace(lock_ref=1, full_kv_slots=torch.tensor([0]), mamba_state_slot=None)
     injected = []
     info = dict(seg_hash=b"received", token_ids=[1], kv_slots=torch.tensor([3]),
                 mamba_slot=None, n_tokens=1, combine_hold_hashes=[])
     scheduler = SimpleNamespace(
-        tree_cache=SimpleNamespace(_entries={b"source": entry},
-                                   inject_received_segment=lambda *args: injected.append(args)),
+        tree_cache=_tree_cache(_entries={b"source": entry},
+                               inject_received_segment=lambda *args: injected.append(args)),
         _pic_write_inflight=[dict(room=5, seg_index=0, handles=["write"], seg_hash=b"source")],
         _pic_scatter_pending={(6, 0): info}, _pic_scatter_seen_notifs={b"6|0|kv"},
     )
@@ -206,6 +209,7 @@ def test_source_and_destination_completion_share_one_vote(monkeypatch):
     sx.drain_transfers(scheduler)
     assert votes == [{(0, 6, 0): True, (2, 5, 0): True}]
     assert entry.lock_ref == 0
+    assert scheduler.tree_cache._locked_full_tokens == 0
     assert scheduler._pic_write_inflight == []
     assert scheduler._pic_scatter_pending == {}
     assert len(injected) == 1

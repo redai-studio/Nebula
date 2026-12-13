@@ -365,6 +365,14 @@ class UniCache(BasePrefixCache):
         self.radix.unlock(lock)
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        result = self._match_prefix(params)
+        if getattr(params.req, "_pic_zero_remote_local", False):
+            from nebula.integrations.sglang.transfer.scatter_xfer import classify_local_combine
+
+            classify_local_combine(self, params.req, result)
+        return result
+
+    def _match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         self._pic_drain_hit_touches()
         req = params.req
         if req is None or getattr(req, "pic_segments", None) is None:

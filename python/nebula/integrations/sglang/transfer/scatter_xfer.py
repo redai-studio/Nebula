@@ -196,6 +196,100 @@ def _alloc_dst(
 _DEFAULT_ALLOC_DST = _alloc_dst
 
 
+def prepare_local_combine(req):
+    """Retain an all-inline plan for native admission, without arrival holds."""
+    # Retraction may enqueue a request whose live segments are radix-rebased.
+    # The initial validation owns the immutable original span/index mapping.
+    if getattr(req, "_pic_zero_remote_local", False):
+        return True
+    plan = getattr(req, "pic_combine", None)
+    segments = getattr(req, "pic_segments", None)
+    flags = getattr(req, "pic_segment_cacheable", None)
+    if (not isinstance(plan, (list, tuple)) or not plan
+            or not isinstance(segments, (list, tuple)) or not segments
+            or not isinstance(flags, (list, tuple)) or len(flags) != len(segments)
+            or hasattr(req, "_pic_combine_hold_hashes")):
+        return False
+    spans = []
+    seen = set()
+    for item in plan:
+        if (not isinstance(item, dict) or item.get("inline_local") is not True
+                or item.get("is_local") is not True or item.get("source_load_meta") is not None):
+            return False
+        index = item.get("seg_index")
+        if (type(index) is not int or index in seen or not 0 <= index < len(segments)
+                or index >= len(flags) or not flags[index]
+                or type(item.get("room")) not in (int, str)
+                or type(item.get("seg_token_hash")) is not int
+                or type(item.get("inline_cold", False)) is not bool):
+            return False
+        span = segments[index]
+        if (not isinstance(span, (list, tuple)) or len(span) != 2
+                or any(type(x) is not int for x in span)
+                or not 0 <= span[0] < span[1] <= len(req.origin_input_ids)):
+            return False
+        seen.add(index)
+        spans.append((tuple(span), item["seg_token_hash"], item.get("inline_cold", False)))
+    req._pic_zero_remote_local = True
+    req._pic_local_combine_spans = tuple(spans)
+    req._pic_combine_hashes = []
+    req.is_pic_combine = True
+    return True
+
+
+def agree_local_hits(scheduler, req, entries):
+    """Vote once at native match, before building per-shard reuse plans."""
+    cache = scheduler.tree_cache
+    prefix = int(getattr(req, "uni_radix_prefix_len", 0))
+    covered = {span: cache.segment_key(req, span, original=True) not in cache._entries
+               for span, _, _ in req._pic_local_combine_spans if span[1] <= prefix}
+    # The native radix prefix is shared. Keep the vote width independent of
+    # rebasing so a mismatched prefix cannot hang the collective.
+    width = len(getattr(req, "pic_prebase_segments", None) or req.pic_segments)
+    votes = [entry is None for entry in entries] + list(covered.values())
+    votes += [0] * (2 * width - len(votes))
+    result = _home_takeover_max(scheduler, votes + [prefix, -prefix])
+    if result[-2] != -result[-1]:
+        raise RuntimeError("local combine requires a consistent radix prefix across shards")
+    for i in range(len(entries)):
+        if result[i]:
+            entries[i] = None
+    req._pic_local_prefix_missing = {
+        span for span, missing in zip(covered, result[len(entries):]) if missing
+    }
+
+
+def classify_local_combine(cache, req, matched):
+    """Rebuild local ownership metadata from this native admission attempt."""
+    from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
+
+    hit_spans = {tuple(span) for span, entry in
+                 zip(req.pic_segments, matched.pic_segment_entries or ())
+                 if entry is not None and entry.seg_hash != RADIX_PREFIX_SEG0_HASH}
+    prefix = (int(getattr(req, "uni_radix_prefix_len", 0))
+              if getattr(req, "uni_used_radix", False) else 0)
+    fused, recompute = {}, set()
+    missing = req.__dict__.pop("_pic_local_prefix_missing", None)
+    for span, token_hash, cold in req._pic_local_combine_spans:
+        if span in hit_spans:
+            continue
+        if span[1] <= prefix:
+            # A PC hit needs no independent PIC lookup or lock. Retain a cold
+            # snapshot obligation, or restore a directory hit evicted in queue.
+            if missing is None:
+                if cache.segment_key(req, span, original=True) in cache._entries:
+                    continue
+            elif span not in missing:
+                continue
+        if cold or span[1] <= prefix:
+            fused[span] = token_hash
+        else:
+            recompute.add(span)
+    req._pic_local_native_hit_spans = hit_spans
+    req._pic_home_fused_spans = fused
+    req._pic_inline_recompute_spans = recompute
+
+
 def prealloc_and_push_handles(scheduler, req):
     """Combine side, on combine-request arrival (before self forward): batch
     pre-allocate every remote destination, then dispatch all handles atomically.
@@ -2130,6 +2224,11 @@ def pic_combine_cached_tokens(scheduler, req):
     Current plans list every local/remote leg in req.pic_combine and key its
     result by (room, seg_index). The seg-hash pass remains a compatibility
     fallback for older plans that omitted home-local legs."""
+    if getattr(req, "_pic_zero_remote_local", False):
+        prefix = (int(getattr(req, "uni_radix_prefix_len", 0))
+                  if getattr(req, "uni_used_radix", False) else 0)
+        return prefix + sum(max(0, end - max(start, prefix)) for start, end in
+                            getattr(req, "_pic_local_native_hit_spans", ()))
     flags = scheduler.__dict__.get("_pic_scatter_seg_recomputed", {})
     local_flags = scheduler.__dict__.get("_pic_local_seg_recomputed", {})
     # PIC combine hit-hash fallback: confirmed cross-request hits keyed by

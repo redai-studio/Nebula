@@ -567,12 +567,19 @@ class NebulaSchedulerMixin:
         return None
 
     def _pic_park_combine_until_ready(self, req):
+        from nebula.integrations.sglang.cache.uni_cache import UniCache
         from nebula.integrations.sglang.transfer.scatter_xfer import (
             _attn_tp_gt1,
             combine_gate_hashes,
             combine_ready,
             prealloc_and_push_handles,
+            prepare_local_combine,
         )
+
+        # Eligibility depends only on the broadcast plan. Actual hits are
+        # reconciled at admission, after any eviction while queued.
+        if isinstance(self.tree_cache, UniCache) and prepare_local_combine(req):
+            return False
 
         # Snapshot the combine's leg keys from the (broadcast, identical
         # across ranks) request body BEFORE prealloc — prealloc mutates
@@ -587,7 +594,6 @@ class NebulaSchedulerMixin:
 
         # Preallocation is transactional. Failed/terminal legs are removed
         # first and become ordinary local PIC misses.
-        from nebula.integrations.sglang.cache.uni_cache import UniCache
         from nebula.integrations.sglang.cache.picache import PICache
 
         if (isinstance(self.tree_cache, UniCache) and not _attn_tp_gt1(self)

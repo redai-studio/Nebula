@@ -8,7 +8,10 @@ import types
 import pytest
 
 import nebula.integrations.sglang.transfer.scatter_xfer as sx
+from nebula.integrations.sglang.cache.picache import PICache
 from nebula.integrations.sglang.serving.segments import segment_hash
+
+from .test_scatter_lifecycle_dynamo import _tree_cache as _scatter_cache
 
 
 @pytest.fixture
@@ -18,15 +21,23 @@ def home_rank():
 
 
 class _Entry:
-    def __init__(self, lock_ref=0):
+    def __init__(self, lock_ref=0, n_tokens=4):
         self.lock_ref = lock_ref
-        self.full_kv_slots = list(range(4))
+        self.full_kv_slots = sx.torch.arange(n_tokens)
         self.mamba_state_slot = 5
+        self.last_access_time = -1
+        self.hit_count = 0
+
+
+def _tree_cache(entries, **fields):
+    cache = _scatter_cache(_entries=entries, _hicache_controller=None, **fields)
+    cache._pic_inc_hit_count = types.MethodType(PICache._pic_inc_hit_count, cache)
+    return cache
 
 
 class _Sched:
     def __init__(self, entry, seg_hash):
-        self.tree_cache = types.SimpleNamespace(_entries={seg_hash: entry}, segment_key=lambda req, span, **_: segment_hash(req.origin_input_ids[slice(*span)]))
+        self.tree_cache = _tree_cache({seg_hash: entry})
         # combine on a DIFFERENT port than the meta below → REMOTE branch
         self.server_args = types.SimpleNamespace(port=30001, pic_scatter_timeout_s=30.0)
         self._pic_scatter_handles = {}  # empty → deferred
@@ -54,6 +65,7 @@ def test_deferred_push_takes_pending_hold(monkeypatch):
     sx.maybe_push_after_prefill(req, sched)
 
     assert entry.lock_ref == 1, "pending-hold not taken on deferred push"
+    assert (sched.tree_cache._locked_full_tokens, sched.tree_cache._locked_mamba_slots) == (4, 1)
     assert len(sched._pic_push_pending) == 1
     assert sched._pic_push_pending[0]["seg_hash"] == seg_hash
 
@@ -78,6 +90,7 @@ def test_fire_releases_pending_hold(monkeypatch):
 
     assert fired["n"] == 1, "_start_write not invoked"
     assert entry.lock_ref == 0, "pending-hold not released on fire (net != 0)"
+    assert (sched.tree_cache._locked_full_tokens, sched.tree_cache._locked_mamba_slots) == (0, 0)
     assert sched._pic_push_pending == []
     assert (42, 0) not in sched._pic_scatter_handles
 
@@ -104,7 +117,7 @@ def test_fire_start_write_raises_does_not_leak_hold(monkeypatch):
     assert sched._pic_push_pending == []
 
 
-def test_timeout_drop_releases_pending_hold(monkeypatch):
+def test_timeout_drop_releases_pending_hold(home_rank):
     """#3: past deadline, handle absent → pending-hold released, item removed."""
     req = _make_req()
     seg_hash = segment_hash(list(req.origin_input_ids))
@@ -140,9 +153,8 @@ def test_prealloc_reuses_registered_dma_info(monkeypatch, home_rank):
         get_state_dim_per_tensor=counted("dim", [15]),
     )
     scheduler = types.SimpleNamespace(
-        tree_cache=types.SimpleNamespace(
-            _entries={segment_hash([1, 2]): types.SimpleNamespace(lock_ref=0)},
-            segment_key=lambda req, span, **_: segment_hash(req.origin_input_ids[slice(*span)]),
+        tree_cache=_tree_cache(
+            {segment_hash([1, 2]): _Entry(n_tokens=2), segment_hash([7, 8]): _Entry(n_tokens=2)},
             add_inflight=lambda *_: None,
         ),
         token_to_kv_pool_allocator=types.SimpleNamespace(
@@ -221,8 +233,6 @@ def test_prealloc_reuses_registered_dma_info(monkeypatch, home_rank):
     ]
 
     calls.update(meta=0, kv=0, state=0, dim=0)
-    skip_hash = segment_hash([7, 8])
-    scheduler.tree_cache._entries = {skip_hash: types.SimpleNamespace(lock_ref=0)}
     skip_req = types.SimpleNamespace(
         pic_combine=[
             {
@@ -283,7 +293,6 @@ def test_prealloc_reuses_registered_dma_info(monkeypatch, home_rank):
         sx, "_get_manager", lambda _: types.SimpleNamespace(agent=agent, kv_args=kv_args)
     )
     kv_args.kv_data_ptrs = [object()]
-    scheduler.tree_cache._entries = {}
     pending_before = set(getattr(scheduler, "_pic_scatter_pending", {}))
     descriptor_fail_req = types.SimpleNamespace(
         pic_combine=[
@@ -314,7 +323,7 @@ def test_prealloc_failure_releases_source_waiting_for_handle(monkeypatch):
     sx.maybe_push_after_prefill(req, source)
     assert source_entry.lock_ref == 1
     home = types.SimpleNamespace(
-        tree_cache=types.SimpleNamespace(_entries={}, segment_key=lambda req, span, **_: segment_hash(req.origin_input_ids[slice(*span)])),
+        tree_cache=_tree_cache({}),
         token_to_kv_pool_allocator=types.SimpleNamespace(
             get_kvcache=lambda: types.SimpleNamespace(
                 get_contiguous_buf_infos=lambda: ([1], 0, [1])
@@ -362,7 +371,7 @@ def test_prealloc_existing_remote_entry_respects_skip_transfer(
         monkeypatch.setenv("PIC_SKIP_TRANSFER", setting)
     remote_hash = segment_hash([1, 2])
     local_hash = segment_hash([3, 4])
-    remote_entry, local_entry = _Entry(), _Entry()
+    remote_entry, local_entry = _Entry(n_tokens=2), _Entry(n_tokens=2)
     inflight = []
     kv_pool = types.SimpleNamespace(
         get_contiguous_buf_infos=lambda: ([11], 0, [12]),
@@ -370,9 +379,8 @@ def test_prealloc_existing_remote_entry_respects_skip_transfer(
         get_state_dim_per_tensor=lambda: [15],
     )
     scheduler = types.SimpleNamespace(
-        tree_cache=types.SimpleNamespace(
-            _entries={remote_hash: remote_entry, local_hash: local_entry},
-            segment_key=lambda req, span, **_: segment_hash(req.origin_input_ids[slice(*span)]),
+        tree_cache=_tree_cache(
+            {remote_hash: remote_entry, local_hash: local_entry},
             add_inflight=lambda *counts: inflight.append(counts),
         ),
         token_to_kv_pool_allocator=types.SimpleNamespace(get_kvcache=lambda: kv_pool),
@@ -423,9 +431,9 @@ def test_prealloc_existing_remote_entry_respects_skip_transfer(
         assert not getattr(scheduler, "_pic_scatter_pending", {})
         assert inflight == []
         assert "dst_kv_indices" not in handle
-        source_entry = _Entry()
+        source_entry = _Entry(n_tokens=2)
         source = types.SimpleNamespace(
-            tree_cache=types.SimpleNamespace(_entries={remote_hash: source_entry}),
+            tree_cache=_tree_cache({remote_hash: source_entry}),
             _pic_push_recomputed={(42, 0): False},
         )
         monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: False)
@@ -474,20 +482,15 @@ def test_inline_home_hit_pins_on_arrival_or_recomputes_all_shards(monkeypatch, m
     import torch.distributed as dist
 
     seg_hash = segment_hash([1, 2])
-    entry = types.SimpleNamespace(lock_ref=0, last_access_time=-1, hit_count=0)
+    entry = _Entry(n_tokens=2)
     item = dict(room=70, seg_index=0, worker_instance_id=9,
                 combine_instance_id=9, is_local=True, inline_local=True)
     req = types.SimpleNamespace(pic_combine=[item], pic_segments=[(0, 2)],
                                 pic_segment_cacheable=[True], origin_input_ids=[1, 2])
     scheduler = types.SimpleNamespace(
-        tree_cache=types.SimpleNamespace(_entries={} if missing else {seg_hash: entry},
-            segment_key=lambda *_args, **_kwargs: seg_hash),
+        tree_cache=_tree_cache({} if missing else {seg_hash: entry}),
         disaggregation_mode=DisaggregationMode.PREFILL, attn_tp_cpu_group="tp",
     )
-    from nebula.integrations.sglang.cache.picache import PICache
-    scheduler.tree_cache._hicache_controller = None
-    scheduler.tree_cache._pic_inc_hit_count = types.MethodType(
-        PICache._pic_inc_hit_count, scheduler.tree_cache)
     monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: True)
     monkeypatch.setattr(sx, "_dispatch_envelope", lambda *_: pytest.fail("inline hit sends no RPC"))
     reductions = []
@@ -523,7 +526,7 @@ def test_inline_home_hit_pins_on_arrival_or_recomputes_all_shards(monkeypatch, m
 @pytest.mark.parametrize("allocation_fails", [False, True])
 def test_inline_hit_keeps_remote_leg_and_allocation_failure_notifies_source(monkeypatch, missing, allocation_fails):
     seg_hash = segment_hash([1, 2])
-    entry = types.SimpleNamespace(lock_ref=0, last_access_time=-1, hit_count=0)
+    entry = _Entry(n_tokens=2)
     local = dict(room=70, seg_index=0, worker_instance_id=9,
                  combine_instance_id=9, is_local=True, inline_local=True)
     remote = dict(room=71, seg_index=1, worker_instance_id=2,
@@ -532,14 +535,9 @@ def test_inline_hit_keeps_remote_leg_and_allocation_failure_notifies_source(monk
                                 pic_segment_cacheable=[True, True], origin_input_ids=[1, 2, 3, 4])
     kv_pool = types.SimpleNamespace(get_contiguous_buf_infos=lambda: ([11], 0, [12]))
     scheduler = types.SimpleNamespace(
-        tree_cache=types.SimpleNamespace(_entries={} if missing else {seg_hash: entry},
-            segment_key=lambda req, span, **_: segment_hash(req.origin_input_ids[slice(*span)])),
+        tree_cache=_tree_cache({} if missing else {seg_hash: entry}),
         token_to_kv_pool_allocator=types.SimpleNamespace(get_kvcache=lambda: kv_pool),
     )
-    from nebula.integrations.sglang.cache.picache import PICache
-    scheduler.tree_cache._hicache_controller = None
-    scheduler.tree_cache._pic_inc_hit_count = types.MethodType(
-        PICache._pic_inc_hit_count, scheduler.tree_cache)
     monkeypatch.setattr(sx, "_attn_tp_gt1", lambda _: False)
     monkeypatch.setattr(sx, "get_parallel", lambda: types.SimpleNamespace(attn_tp_rank=0))
     monkeypatch.setattr(sx, "_get_manager", lambda _: types.SimpleNamespace(
@@ -568,14 +566,11 @@ def test_inline_hit_keeps_remote_leg_and_allocation_failure_notifies_source(monk
 
 
 def test_inline_home_hit_replays_original_access_once(monkeypatch):
-    from nebula.integrations.sglang.cache.picache import PICache
     import sglang.srt.mem_cache.unified_cache.components.base as clock
 
     seg_hash = segment_hash([1, 2])
-    entry = types.SimpleNamespace(lock_ref=0, last_access_time=-1, hit_count=0)
-    cache = types.SimpleNamespace(_entries={seg_hash: entry},
-        segment_key=lambda *_args, **_kwargs: seg_hash, _hicache_controller=None)
-    cache._pic_inc_hit_count = types.MethodType(PICache._pic_inc_hit_count, cache)
+    entry = _Entry(n_tokens=2)
+    cache = _tree_cache({seg_hash: entry})
     req = types.SimpleNamespace(pic_combine=[dict(room=70, seg_index=0,
         worker_instance_id=9, combine_instance_id=9, is_local=True, inline_local=True)],
         pic_segments=[(0, 2)], pic_segment_cacheable=[True], origin_input_ids=[1, 2])
