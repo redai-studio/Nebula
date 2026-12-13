@@ -927,6 +927,14 @@ def take_over_late_home_scatter(scheduler, req):
     return False
 
 
+def _remote_gate_hashes(req):
+    hashes = getattr(req, "_pic_combine_seg_hashes", {})
+    early = getattr(req, "_pic_early_pc_keys", ())
+    for item in req.pic_combine:
+        if not item.get("is_local", False) and (item["room"], item["seg_index"]) not in early:
+            yield hashes[item["seg_index"]]
+
+
 def take_over_home_cold(scheduler, parked_entry):
     """Once remote data lands, move unstarted home work into the combine.
 
@@ -942,9 +950,7 @@ def take_over_home_cold(scheduler, parked_entry):
     dependencies = getattr(req, "_pic_home_native_dependencies", {})
     keys = parked_entry.get("combine_keys", sorted(_combine_keys(req)))
     hashes = getattr(req, "_pic_combine_seg_hashes", {})
-    remote_hashes = [hashes[item["seg_index"]] for item in req.pic_combine
-                     if not item.get("is_local", False)
-                     and (item["room"], item["seg_index"]) not in getattr(req, "_pic_early_pc_keys", ())]
+    remote_hashes = list(_remote_gate_hashes(req))
     remote_ready = combine_ready(scheduler, req, remote_hashes, ignore_keys=local)
     queued = {}
     present = set()
@@ -1221,7 +1227,7 @@ def _agree_dispositions(ready_all, abort_any, kfail_any):
     return out
 
 
-def _try_release_combines(scheduler, *, periodic=False):
+def _try_release_combines(scheduler, *, periodic=False, local_publish=False):
     """Release ready combines; safely terminate timed-out/aborted ones."""
     parked = getattr(scheduler, "_pic_combine_parked", None)
     if not parked:
@@ -1238,11 +1244,17 @@ def _try_release_combines(scheduler, *, periodic=False):
         if now < getattr(scheduler, "_pic_combine_next_check", 0.0):
             return
         scheduler._pic_combine_next_check = now + 0.1
+    cp = getattr(scheduler, "attn_cp_cpu_group", None)
+    # Every CP rank must participate in the takeover vote.
+    check_remote = local_publish and not (
+        cp is not None and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size(cp) > 1
+    )
     terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
     manager = _get_manager(scheduler)
     for entry in list(parked):
         req = entry["req"]
-        failed = next(
+        failed = terminal_errors and next(
             (
                 (key, terminal_errors[key])
                 for key in _combine_keys(req)
@@ -1250,7 +1262,7 @@ def _try_release_combines(scheduler, *, periodic=False):
             ),
             None,
         )
-        if failed is not None:
+        if failed:
             failed_key, error = failed
             if not _fallback_terminal_segment(scheduler, entry, failed_key, error):
                 continue
@@ -1284,7 +1296,13 @@ def _try_release_combines(scheduler, *, periodic=False):
                         quarantine=True,
                     )
 
-        take_over_home_cold(scheduler, entry)
+        # A local publication may satisfy another room's remote hash. Check
+        # live entries in order, but skip scanning both home queues while
+        # any required remote hash is absent. The full release gate still runs.
+        if not check_remote or all(
+            h in scheduler.tree_cache._entries for h in _remote_gate_hashes(req)
+        ):
+            take_over_home_cold(scheduler, entry)
         room = getattr(req, "bootstrap_room", None)
         if room is not None and manager.is_room_aborted(room):
             from sglang.srt.managers.io_struct import AbortReq
@@ -2089,7 +2107,7 @@ def maybe_push_after_prefill(req, scheduler, *, seg_hash=None):
                     claim["held"] = True
                     claim["hold_hashes"].append(claim["seg_hash"])
                     claims.pop(key, None)
-            _try_release_combines(scheduler)
+            _try_release_combines(scheduler, local_publish=True)
             return
 
         h = getattr(scheduler, "_pic_scatter_handles", {}).get(key)
