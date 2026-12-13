@@ -165,16 +165,25 @@ def _restore_early_prefix(model_runner, batch, settings):
             continue
         ready = getattr(req, "_pic_restored_prefix", None)
         begin = ready[1] if ready is not None and ready[0] is req.pic_owned_hit_slots else 0
-        targets, sources, deltas = [], [], []
+        targets, sources, offsets, lengths = [], [], [], []
         for start, end, key in req.pic_hit_segments:
             private = req.pic_owned_hit_slots.get((start, end))
             lo, hi = max(start, begin) - start, min(end, cached_end) - start
             if private is not None and lo < hi:
-                targets.append(private[lo:hi])
-                sources.append(req.pic_segment_entries[key].full_kv_slots[lo:hi])
-                deltas.append(torch.full((hi-lo,), start, dtype=torch.int64, device=private.device))
+                public = req.pic_segment_entries[key].full_kv_slots
+                targets.append(private if not lo and hi == len(private) else private[lo:hi])
+                sources.append(public if not lo and hi == len(public) else public[lo:hi])
+                offsets.append(start)
+                lengths.append(hi - lo)
         if targets:
-            target, source, delta = torch.cat(targets).long(), torch.cat(sources).long(), torch.cat(deltas)
+            target, source = torch.cat(targets).long(), torch.cat(sources).long()
+            if len(offsets) > 1:
+                # Supplying the expanded size avoids a device-to-host length read.
+                spans = torch.tensor([offsets, lengths], device="cpu", dtype=torch.int64,
+                                     pin_memory=True).to(target.device, non_blocking=True)
+                delta = torch.repeat_interleave(spans[0], spans[1], output_size=target.numel())
+            else:
+                delta = torch.full_like(target, offsets[0])
             rotary_cache = {}
             restored = False
             first = layers[0]

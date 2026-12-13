@@ -27,7 +27,8 @@ def equal_bytes(a, b):
 
 
 @pytest.mark.parametrize("with_hicache", [False, True])
-def test_worker_restore_two_layers_and_allocation_readiness(monkeypatch, with_hicache):
+@pytest.mark.parametrize("split", [False, True])
+def test_worker_restore_two_layers_and_allocation_readiness(monkeypatch, with_hicache, split):
     monkeypatch.setenv('SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX', '1')
     pool = MHATokenToKVPool(size=49, page_size=1, dtype=torch.bfloat16,
         head_num=2, head_dim=64, layer_num=2, device='cuda',
@@ -74,8 +75,16 @@ def test_worker_restore_two_layers_and_allocation_readiness(monkeypatch, with_hi
             req.pic_owned_hit_slots = {(2, 14): torch.arange(32, 44, device='cuda')}
             req.start_send_idx = 5
         expected = [(k.clone(), v.clone()) for k, v in zip(pool.k_buffer, pool.v_buffer)]
-        target = req.pic_owned_hit_slots[(2, 14)][:8]
+        slots = req.pic_owned_hit_slots[(2, 14)]
+        target = slots[:8]
         delta = torch.full((8,), 2, device='cuda', dtype=torch.int64)
+        if split:
+            # One complete span and one clipped by the cached-prefix boundary.
+            req.pic_hit_segments = [(2, 6, b'first'), (6, 14, b'last')]
+            req.pic_owned_hit_slots = {(2, 6): slots[:4], (6, 14): slots[4:]}
+            req.pic_segment_entries = {b'first': NS(full_kv_slots=source[:4]),
+                                       b'last': NS(full_kv_slots=source[4:])}
+            delta[4:] = 6
         cos, sin = _pic_cos_sin(rope, delta, False, {})
         for k, v in expected:
             assert copy_rope_kv(k, v, source[:8], target, cos, sin, True)
