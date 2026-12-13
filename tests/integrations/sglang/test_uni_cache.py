@@ -2084,3 +2084,89 @@ def test_early_pc_parked_pin_falls_back_without_touching_other_remote_buffer(mon
     radix.evict(EvictParams(num_tokens=2))
     assert allocator.available_size() >= 2 and not ({9, 10} & set(free))
     assert remote_info['kv_slots'].tolist() == [9, 10]
+
+
+@pytest.mark.parametrize("policy", ["lru", "lfu"])
+@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+def test_consecutive_device_reclaims_reuse_only_unchanged_order(policy, p):
+    from nebula.integrations.sglang.cache.picache import LRUStrategy, LFUStrategy
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.mamba_allocator = None
+    pic.eviction_strategy = (LRUStrategy if policy == "lru" else LFUStrategy)()
+    entries = [_entry(pic, key, age=i) for i, key in enumerate((b"a", b"b", b"c", b"d", b"e"))]
+    uni = UniCache.__new__(UniCache)
+    uni.pic, uni.radix = pic, _FakeEvictCache([])
+    uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = "dynamic-cache", p, 1
+    priorities, priority = [], pic.eviction_strategy.get_priority
+    pic.eviction_strategy.get_priority = lambda entry: priorities.append(entry.seg_hash) or priority(entry)
+
+    uni._dynamic_cache_sizes = lambda host: [[0, 0, 0], [pic.total_size(), 0, 0]]
+
+    def evict(victim):
+        result = uni.evict(EvictParams(num_tokens=1))
+        assert result.num_tokens_evicted == 2 and victim.seg_hash not in pic._entries
+        assert "_pic_evict_frontier" not in pic.__dict__
+
+    evict(entries[0])
+    pic._pic_hit_progress.pins[id(entries[1])] = 1
+    evict(entries[2])
+    assert len(priorities) == 5
+    pic._pic_hit_progress.pins.clear()
+    entries[1].last_access_time = 100
+    pic._pic_inc_hit_count(entries[1])
+    evict(entries[3])
+    evict(_entry(pic, b"new", age=0))
+    evict(entries[4])
+    evict(entries[1])
+
+
+def test_device_only_reclaim_drains_before_skipping_the_host_scan():
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    entry = _entry(pic, b"item")
+    progress = pic._pic_hit_progress
+    params = EvictParams(num_tokens=1, host_backed_only=True)
+
+    def unexpected():
+        raise AssertionError("device-only cache has no backed candidates")
+
+    pic._device_entries = unexpected
+    for age, operation in enumerate((pic.has_evictable_device, pic.peek_oldest_evictable, pic.evict), 2):
+        progress.touches.append((entry, age))
+        operation(params)
+        assert entry.last_access_time == age
+        assert pic._entries[entry.seg_hash] is entry
+
+
+@pytest.mark.parametrize("policy", ["lru", "lfu"])
+def test_locked_device_victims_return_in_order_only_on_final_release(policy):
+    from nebula.integrations.sglang.cache.picache import (
+        LRUStrategy, LFUStrategy, acquire_segment_lock, release_segment_lock,
+    )
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.mamba_allocator = None
+    pic.eviction_strategy = (LRUStrategy if policy == "lru" else LFUStrategy)()
+    a, b, c, d, e = [_entry(pic, key) for key in (b"a", b"b", b"c", b"d", b"e")]
+
+    def evict(victim):
+        assert pic.evict(EvictParams(num_tokens=1)).num_tokens_evicted == 2
+        assert victim.seg_hash not in pic._entries
+
+    acquire_segment_lock(pic, a, 2)
+    acquire_segment_lock(pic, b)
+    evict(c)
+    assert set(pic._pic_device_order[3]) == {id(a), id(b)}
+    release_segment_lock(pic, a)
+    evict(d)
+    release_segment_lock(pic, b)
+    release_segment_lock(pic, a)
+    pic._pic_hit_progress.pins[id(a)] = 1
+    evict(b)
+    pic._pic_hit_progress.pins.clear()
+    evict(a)
+    evict(e)

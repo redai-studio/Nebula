@@ -856,9 +856,10 @@ class UniCache(BasePrefixCache):
                 for ct in types
             ]
         if not host and type(self.pic) is PICache:
-            return [pc, [self.pic.total_size(), 0, sum(
+            states = 0 if self.pic.mamba_allocator is None else sum(
                 entry.mamba_state_slot is not None for entry in self.pic._entries.values()
-            )]]
+            )
+            return [pc, [self.pic.total_size(), 0, states]]
         pic = [0, 0, 0]
         for entry in self.pic._entries.values():
             value = entry.host_value if host else entry.full_kv_slots
