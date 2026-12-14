@@ -13,8 +13,8 @@ from sglang.srt.disaggregation.utils import DisaggregationMode
     "now,wait,abort",
     [(299, True, False), (300, True, False), (301, False, False), (601, False, True)],
 )
-@pytest.mark.parametrize("local_publish", [False, True])
-def test_data_deadline_retains_fallback_and_hard_abort(monkeypatch, now, wait, abort, local_publish):
+@pytest.mark.parametrize("periodic", [False, True])
+def test_data_deadline_retains_fallback_and_hard_abort(monkeypatch, now, wait, abort, periodic):
     key = (5, 0)
     req = SimpleNamespace(
         rid="queued-producer",
@@ -47,7 +47,7 @@ def test_data_deadline_retains_fallback_and_hard_abort(monkeypatch, now, wait, a
     monkeypatch.setattr(sx.time, "monotonic", lambda: now)
     monkeypatch.setattr(sx, "_abort_parked_entry", lambda *args: aborted.append(args))
 
-    sx._try_release_combines(scheduler, local_publish=local_publish)
+    sx._try_release_combines(scheduler, periodic=periodic)
 
     assert bool(req.pic_combine) is wait
     assert bool(aborted) is abort
@@ -65,6 +65,7 @@ def test_local_publish_rechecks_other_rooms_without_skipping_writes(monkeypatch,
     entry = dict(req=req, hashes=sx.combine_gate_hashes(req), deadline=float("inf"))
     scheduler = SimpleNamespace(
         attn_cp_cpu_group="cp",
+        waiting_queue=None, result_queue=None,  # Neither queue may be scanned here.
         tree_cache=SimpleNamespace(_entries={b"home": object()}),
         _pic_combine_parked=[entry],
         _pic_scatter_pending={(1, 1): object()},
@@ -73,17 +74,18 @@ def test_local_publish_rechecks_other_rooms_without_skipping_writes(monkeypatch,
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: cp_size)
     monkeypatch.setattr(sx, "_get_manager", lambda _: None)
-    monkeypatch.setattr(sx, "_home_takeover_max", lambda _, v: votes.append(v[0]) or v)
+    monkeypatch.setattr(sx, "_home_takeover_max", lambda _, v: votes.append(v) or v)
     monkeypatch.setattr(sx, "_release_parked_entry", lambda _, parked, e: parked.remove(e))
     source = SimpleNamespace(pic_scatter_meta=dict(scatter_room=2, seg_index=0, is_local=True))
     sx.maybe_push_after_prefill(source, scheduler, seg_hash=b"home")
-    assert votes == ([] if cp_size == 1 else [1])
+    sx._try_release_combines(scheduler, periodic=True)
+    assert votes == ([] if cp_size == 1 else [[1, 0, 0, 0, 0]] * 2)
     scheduler.tree_cache._entries[b"shared"] = object()
     sx.maybe_push_after_prefill(source, scheduler, seg_hash=b"shared")
-    assert votes[-1] == 1 and scheduler._pic_combine_parked == [entry]
+    assert votes[-1] == [1, 0, 0, 0, 0] and scheduler._pic_combine_parked == [entry]
     scheduler._pic_scatter_pending.clear()
     sx.maybe_push_after_prefill(source, scheduler, seg_hash=b"shared")
-    assert votes[-1] == 0 and not scheduler._pic_combine_parked
+    assert votes[-1] == [0, 0, 0, 0, 0] and not scheduler._pic_combine_parked
 
 
 @pytest.mark.parametrize("cp_size", [1, 2])

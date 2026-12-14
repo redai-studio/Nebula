@@ -877,14 +877,18 @@ def combine_ready(scheduler, req, hashes, *, ignore_keys=()):
     """Return true only after this combine's own local/remote arrivals land."""
     if not all(seg_hash in scheduler.tree_cache._entries for seg_hash in hashes):
         return False
+    pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
+    claims = scheduler.__dict__.get("_pic_local_hold_claims", {})
+    if not pending and not claims:
+        return True
     keys = _combine_keys(req) - set(ignore_keys) - set(
         getattr(req, "_pic_home_native_dependencies", {})
     ) - set(getattr(req, "_pic_early_pc_keys", ()))
-    pending = getattr(scheduler, "_pic_scatter_pending", None) or {}
-    if any(key in pending for key in keys):
+    if pending and not pending.keys().isdisjoint(keys):
         return False
+    if not claims:
+        return True
     hold_hashes = getattr(req, "_pic_combine_hold_hashes", [])
-    claims = scheduler.__dict__.get("_pic_local_hold_claims", {})
     return not any(
         (claim := claims.get(key)) is not None
         and claim["hold_hashes"] is hold_hashes
@@ -1009,10 +1013,16 @@ def take_over_home_cold(scheduler, parked_entry):
     if not local:
         return
     dependencies = getattr(req, "_pic_home_native_dependencies", {})
-    keys = parked_entry.get("combine_keys", sorted(_combine_keys(req)))
+    keys = parked_entry.get("combine_keys")
+    if keys is None:
+        keys = sorted(_combine_keys(req))
     hashes = getattr(req, "_pic_combine_seg_hashes", {})
-    remote_hashes = list(_remote_gate_hashes(req))
-    remote_ready = combine_ready(scheduler, req, remote_hashes, ignore_keys=local)
+    remote_ready = combine_ready(scheduler, req, _remote_gate_hashes(req), ignore_keys=local)
+    if not remote_ready or all(hashes.get(k[1]) in scheduler.tree_cache._entries for k in local):
+        # A remote veto prevents takeover everywhere. All-local hits vote
+        # state zero on every leg. Neither case needs to inspect either queue.
+        _home_takeover_max(scheduler, [int(not remote_ready)] + [0] * (2 * len(keys)))
+        return
     queued = {}
     present = set()
     for source in getattr(scheduler, "waiting_queue", ()):
@@ -1048,14 +1058,13 @@ def take_over_home_cold(scheduler, parked_entry):
     # Fixed preallocation key order; both extrema must agree before any
     # rank changes request/slot ownership. Remote completion is also TP/CP-wide.
     values = _home_takeover_max(
-        scheduler, [int(not remote_ready)] + states + [-x for x in states]
+        scheduler, [0] + states + [-x for x in states]
     )
-    remote_ready = not values[0]
+    if values[0]:
+        return
     width = len(states)
     states = [hi if hi == -lo else 0 for hi, lo in
               zip(values[1:1+width], values[1+width:])]
-    if not remote_ready:
-        return
     for key, state in zip(keys, states):
         if state == 2:
             req.__dict__.setdefault("_pic_home_native_dependencies", {})[key] = (
@@ -1288,7 +1297,7 @@ def _agree_dispositions(ready_all, abort_any, kfail_any):
     return out
 
 
-def _try_release_combines(scheduler, *, periodic=False, local_publish=False):
+def _try_release_combines(scheduler, *, periodic=False):
     """Release ready combines; safely terminate timed-out/aborted ones."""
     parked = getattr(scheduler, "_pic_combine_parked", None)
     if not parked:
@@ -1311,7 +1320,6 @@ def _try_release_combines(scheduler, *, periodic=False, local_publish=False):
         cp is not None and torch.distributed.is_initialized()
         and torch.distributed.get_world_size(cp) > 1
     )
-    check_remote = local_publish and single_rank
     terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
     manager = _get_manager(scheduler)
     for entry in list(parked):
@@ -1367,7 +1375,7 @@ def _try_release_combines(scheduler, *, periodic=False, local_publish=False):
             pending = scheduler._pic_scatter_pending
             while writes and writes[-1] not in pending:
                 writes.pop()
-        if not writes and (not check_remote or all(
+        if not writes and (not single_rank or all(
             h in scheduler.tree_cache._entries for h in _remote_gate_hashes(req)
         )):
             take_over_home_cold(scheduler, entry)
@@ -2253,7 +2261,7 @@ def maybe_push_after_prefill(req, scheduler, *, seg_hash=None):
                     claim["held"] = True
                     claim["hold_hashes"].append(claim["seg_hash"])
                     claims.pop(key, None)
-            _try_release_combines(scheduler, local_publish=True)
+            _try_release_combines(scheduler)
             return
 
         h = getattr(scheduler, "_pic_scatter_handles", {}).get(key)
