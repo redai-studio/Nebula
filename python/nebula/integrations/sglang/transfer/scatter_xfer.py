@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.mem_cache.allocation import alloc_token_slots
+from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_parallel
 from nebula.integrations.sglang.serving.control_plane import (
     dispatch_handle_envelope as _dispatch_envelope,
@@ -23,7 +24,7 @@ from nebula.integrations.sglang.serving.control_plane import (
 from nebula.integrations.sglang.serving.messages import PEER_GUARD_BYTES
 from nebula.integrations.sglang.diagnostics.pic_perf import log_pic_perf
 from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
-from nebula.integrations.sglang.cache.prefix_keys import segment_role_index
+from nebula.integrations.sglang.cache.prefix_keys import ScopedTokens, segment_role_index
 from nebula.integrations.sglang.cache.picache import _entry_tier, acquire_segment_lock, release_segment_lock
 
 logger = logging.getLogger(__name__)
@@ -77,16 +78,17 @@ def _alloc_dst_slots(
     seg_hash,
     token_ids,
     combine_hold_hashes,
+    kv_slots=None,
 ):
     """Allocate dst KV+mamba slots and stash pending state with rollback on failure."""
     tc = scheduler.tree_cache
     mamba_pool = getattr(scheduler.req_to_token_pool, "mamba_allocator", None)
-    kv_slots = None
     mamba_slot = None
     inflight = False
     stashed = False
     try:
-        kv_slots = alloc_token_slots(tc, n_tokens).clone()
+        if kv_slots is None:
+            kv_slots = alloc_token_slots(tc, n_tokens).clone()
         # I-1: coerce to Python int at alloc so the except block's
         # torch.tensor([mamba_slot]) can't hit a numpy scalar.
         if mamba_pool is not None:
@@ -369,9 +371,43 @@ def prealloc_and_push_handles(scheduler, req):
     handles_by_worker = {}
     allocated_keys = []
     pending_dsts = []
+    # In the static token allocator, consecutive allocations from free_pages
+    # are slices of the same prefix. Stop before an eviction or a merge/sort.
+    tc = scheduler.tree_cache
+    allocator = getattr(tc, "token_to_kv_pool_allocator", None)
+    batch_free = (
+        type(allocator) is TokenToKVPoolAllocator
+        and getattr(getattr(scheduler, "req_to_token_pool", None), "mamba_allocator", None) is None
+    )
+    group = []
+    count = 0
+
+    def flush_free():
+        nonlocal count
+        raw = alloc_token_slots(tc, count)
+        claimed = 0
+        try:
+            packed = raw.clone()
+            parts = packed.split([len(row[-1]) for row in group]) if len(group) > 1 else (packed,)
+            for (target, room, index, digest, home, ids), slots in zip(group, parts):
+                # _alloc_dst_slots owns this slice even when registration fails.
+                claimed += len(ids)
+                _alloc_dst_slots(scheduler, room, index, len(ids), digest, ids, hold_hashes, slots)
+                allocated_keys.append((room, index))
+                pending_dsts.append((target, room, index, digest, home, slots, None))
+        finally:
+            if claimed < count:
+                allocator.free(raw[claimed:])
+        group.clear()
+        count = 0
+
     agent_meta_b64 = None
     dst_buf_info = None
     allocation_error = None
+    ids = req.origin_input_ids
+    if type(ids) is ScopedTokens:
+        # Pending transfers retain plain token IDs, never radix scopes.
+        ids = memoryview(ids)
     try:
         for item in pic_combine.copy():
             if item.get("inline_local", False):
@@ -379,7 +415,6 @@ def prealloc_and_push_handles(scheduler, req):
             seg_index = item["seg_index"]
             room = item["room"]
             s, t = segments[seg_index]
-            token_ids = list(req.origin_input_ids[s:t])
             n_tokens = t - s
             seg_hash = scheduler.tree_cache.segment_key(req, (s, t), original=True, role_index=role_index)
             seg_hashes[seg_index] = seg_hash
@@ -450,6 +485,7 @@ def prealloc_and_push_handles(scheduler, req):
                 )
                 log_pic_perf("handle_skip", room, seg=seg_index)
                 continue
+            token_ids = list(ids[s:t])
             if agent_meta_b64 is None:
                 agent_meta_b64, dst_buf_info = _get_dst_meta(scheduler)
             if _alloc_dst is not _DEFAULT_ALLOC_DST:
@@ -469,6 +505,14 @@ def prealloc_and_push_handles(scheduler, req):
                 handles_by_worker.setdefault(target_instance_id, []).append(handle)
                 log_pic_perf("handle_post", room, seg=seg_index)
             else:
+                if batch_free:
+                    if len(token_ids) == n_tokens and count + n_tokens <= len(allocator.free_pages):
+                        group.append((target_instance_id, room, seg_index, seg_hash,
+                                      combine_instance_id, token_ids))
+                        count += n_tokens
+                        continue
+                    if group:
+                        flush_free()
                 kv_slots, mamba_slot = _alloc_dst_slots(
                     scheduler,
                     room,
@@ -490,6 +534,8 @@ def prealloc_and_push_handles(scheduler, req):
                         mamba_slot,
                     )
                 )
+        if group:
+            flush_free()
         if pending_dsts:
             if len(pending_dsts) == 1:
                 index_lists = [[int(x) for x in pending_dsts[0][5].cpu().tolist()]]

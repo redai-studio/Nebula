@@ -296,3 +296,54 @@ def test_pic_alloc_for_extend_batches_async_d2h_without_mamba(monkeypatch):
     assert req1.pic_miss_segment_slots[(0, 2)][1]._pic_xfer_indices_cpu.tolist() == [507, 508]
     assert req1.pic_miss_segment_slots[(2, 4)][1]._pic_xfer_indices_cpu.tolist() == [509, 510]
     assert req2.pic_miss_segment_slots[(0, 3)][1]._pic_xfer_indices_cpu.tolist() == [511, 512, 513]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_prealloc_groups_only_the_unsorted_free_prefix(monkeypatch, fail):
+    # The released low IDs cannot displace any slot before the original sort.
+    alloc = sx.TokenToKVPoolAllocator(9, torch.int64, "cpu", None, True)
+    alloc.free_pages = torch.arange(5, 10)
+    alloc.release_pages = torch.arange(1, 5)
+    calls = []
+    original = alloc.alloc
+
+    def counted(n):
+        calls.append(n)
+        return original(n)
+
+    monkeypatch.setattr(alloc, "alloc", counted)
+    pc, _, _ = _pc()
+    pc.token_to_kv_pool_allocator = alloc
+    monkeypatch.setattr(pc, "segment_key", lambda req, span, **kw: bytes(span))
+    monkeypatch.setattr(sx, "_get_dst_meta", lambda _: ("meta", {}))
+    monkeypatch.setattr(sx, "get_parallel", lambda: NS(attn_tp_rank=0))
+    handles = []
+    monkeypatch.setattr(sx, "_dispatch_envelope", lambda s, target, h: handles.extend(h))
+    scheduler = NS(tree_cache=pc, req_to_token_pool=NS(mamba_allocator=None),
+                   token_to_kv_pool_allocator=alloc, disaggregation_mode=None)
+    req = NS(origin_input_ids=sx.ScopedTokens(range(9), [(0, 9, b"a"*16)]),
+             pic_segments=[(0, 1), (1, 3), (3, 5), (5, 9)],
+             pic_segment_cacheable=[True]*4,
+             pic_combine=[dict(room=10+i, seg_index=i, worker_instance_id=2,
+                               combine_instance_id=3) for i in range(4)])
+    if fail:
+        add = pc.add_inflight
+
+        def fail_second(n, m):
+            if pc._inflight_full_tokens:
+                raise RuntimeError("registration failure")
+            add(n, m)
+
+        monkeypatch.setattr(pc, "add_inflight", fail_second)
+    sx.prealloc_and_push_handles(scheduler, req)
+    if fail:
+        assert calls == [5]
+        assert len(handles) == 4 and all(h["skip_transfer"] for h in handles)
+        assert not scheduler._pic_scatter_pending and not pc._inflight_full_tokens
+        assert sorted(alloc.release_pages.tolist()) == list(range(1, 10))
+    else:
+        assert calls == [5, 4]
+        assert [h["dst_kv_indices"] for h in handles] == [[5], [6, 7], [8, 9], [1, 2, 3, 4]]
+        assert [i["token_ids"] for i in scheduler._pic_scatter_pending.values()] == [
+            [0], [1, 2], [3, 4], [5, 6, 7, 8]
+        ]
