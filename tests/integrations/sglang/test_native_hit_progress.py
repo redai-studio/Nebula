@@ -208,11 +208,11 @@ class _Config(C.Structure):
                 ("listen_delay",C.c_uint64),("telemetry",C.c_bool)]
 
 
-def _handle(room, key, destination, state, notification=b"kv"):
+def _handle(room, key, destination, state, notification=b"kv", *, state_indices=(0,)):
     payload=struct.pack("<QIiiQB",room,3,-1,-1,1,0)
     for item in (b"",key.raw.hex().encode(),base64.b64encode(b"existing-target"),notification,b"mamba"):
         payload+=_string(item)
-    for values in ([C.addressof(destination)],[8],[C.addressof(state)],[16],[2],[0,1],[0]):
+    for values in ([C.addressof(destination)],[8],[C.addressof(state)],[16],[2],[0,1],state_indices):
         payload+=_vector(values)
     return payload
 
@@ -602,4 +602,89 @@ def test_blocked_sdk_does_not_block_hit_ingress(tmp_path, native_binaries, block
         sdk.fake_unblock_stage()
         first.close();second.close()
         if p:lib.nb_hit_destroy(p)
+        sdk.nixl_capi_destroy_agent(target)
+
+
+@pytest.mark.parametrize("notif,expected", [(b"kv", 1), (b"post-error", -1)])
+def test_recomputed_device_kv_post_once(tmp_path, native_binaries, notif, expected):
+    # Bind the fake CUDA device only in the isolated SDK test process.
+    library, sdk = native_binaries
+    env = dict(os.environ)
+    env["DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"] = str(sdk.parent)
+    subprocess.run([sys.executable, "-c",
+        "import runpy, sys, pathlib; runpy.run_path(sys.argv[1])['_check_post']("
+        "pathlib.Path(sys.argv[2]),tuple(map(pathlib.Path,sys.argv[3:5])),"
+        "sys.argv[5].encode(),int(sys.argv[6]))",
+        __file__, str(tmp_path), str(library), str(sdk), notif.decode(), str(expected)],
+        env=env, check=True, timeout=10)
+
+
+def _check_post(tmp_path, native_binaries, notif, expected):
+    import threading
+
+    lib, p, _, sdk_path = _runtime(tmp_path, native_binaries)
+    sdk = C.CDLL(str(sdk_path))
+    sdk.fake_last_notification.restype = C.c_char_p
+    target = C.c_void_p()
+    config = _Config(True, False, 0, 1, 0, 0, 0, False)
+    assert sdk.nixl_capi_create_configured_agent(
+        b"existing-target", C.byref(config), C.byref(target)
+    ) == 0
+    lib.nb_hit_post_kv.argtypes = [
+        C.c_void_p, C.c_void_p, C.POINTER(C.c_int32), C.c_uint32, C.c_void_p, C.c_uint32,
+    ]
+    lib.nb_hit_post_kv.restype = C.c_uint64
+    lib.nb_hit_poll_kv.argtypes = [C.c_void_p, C.c_uint64]
+    key = C.create_string_buffer(b"0123456789abcdef", 16)
+    src = (C.c_int64 * 4)(11, 22, 33, 44)
+    dst, state = (C.c_int64 * 2)(), (C.c_int64 * 2)()
+    slots = (C.c_int32 * 2)(3, 1)
+    handle = _handle(500, key, dst, state, notif, state_indices=())
+    base = C.byref(C.c_uint64(C.addressof(src)))
+    zero, size = C.byref(C.c_uint64(0)), C.byref(C.c_uint64(8))
+    watchdog = threading.Timer(3, sdk.fake_unblock_stage)
+    try:
+        assert lib.nb_hit_register_memory(p, 1, base, C.byref(C.c_uint64(C.sizeof(src))), zero, 1) == 0
+        assert lib.nb_hit_geometry(p, 0, base, size, size, zero, 1) == 0
+        assert lib.nb_hit_start(p) == 0
+        sdk.fake_block_stage(2)
+        watchdog.start()
+        ticket = lib.nb_hit_post_kv(p, key, slots, len(slots), handle, len(handle))
+        assert ticket
+        deadline = time.monotonic() + 1
+        while sdk.fake_entered_stage() != 2 and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert sdk.fake_entered_stage() == 2
+        assert lib.nb_hit_poll_kv(p, ticket) == 0
+        assert lib.nb_hit_clear(p) < 0
+        assert list(dst) == [0, 0]
+        sdk.fake_unblock_stage()
+        deadline = time.monotonic() + 2
+        while (result := lib.nb_hit_poll_kv(p, ticket)) == 0 and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert result == expected
+        assert lib.nb_hit_poll_kv(p, ticket) == -2
+        assert lib.nb_hit_clear(p) == 0
+        assert not sdk.fake_live_transfers()
+        lib.nb_hit_destroy(p)
+        p = None
+        assert list(dst) == [44, 22]
+        assert sdk.fake_last_notification(b"existing-target") == notif + b"|r1"
+        assert sdk.fake_notification_source_type(notif + b"|r1") == 1
+
+        # The fake SDK finishes DMA even after a negative post. Never retry it.
+        inbox, agent, count = C.c_void_p(), C.c_char_p(), C.c_size_t()
+        assert sdk.nixl_capi_create_notif_map(C.byref(inbox)) == 0
+        try:
+            assert sdk.nixl_capi_get_notifs(target, inbox, None) == 0
+            assert sdk.nixl_capi_notif_map_get_agent_at(inbox, 0, C.byref(agent)) == 0
+            assert sdk.nixl_capi_notif_map_get_notifs_size(inbox, agent, C.byref(count)) == 0
+            assert count.value == 1
+        finally:
+            sdk.nixl_capi_destroy_notif_map(inbox)
+    finally:
+        watchdog.cancel()
+        sdk.fake_unblock_stage()
+        if p:
+            lib.nb_hit_destroy(p)
         sdk.nixl_capi_destroy_agent(target)

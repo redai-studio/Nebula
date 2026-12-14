@@ -168,7 +168,7 @@ struct Lease {
     std::string error;
     std::vector<uint64_t> tickets;
 };
-struct Transfer {Lease lease;std::vector<Handle> handles;bool started=false;};
+struct Transfer {Lease lease;std::vector<Handle> handles;bool started=false;uint64_t write=0;};
 struct Result {uint64_t client;uint8_t stage;std::string error;bool committed;Room room;};
 struct Prepare {
     uint64_t client,sequence,deadline;
@@ -207,6 +207,10 @@ struct Runtime {
     std::mutex sdk_mutex;
     std::condition_variable sdk_ready;
     std::deque<Transfer> pending_transfers;
+    // These transfers borrow the scheduler's existing source hold. They are
+    // never hit leases, so they neither touch a cache entry nor emit a hit.
+    uint64_t next_write=1;
+    std::map<uint64_t,int> writes; // sdk_mutex
     struct Peer {std::string metadata;std::vector<Buffer> guards;};
     std::deque<Peer> pending_peers;
     std::vector<Buffer> scratch;
@@ -596,7 +600,7 @@ struct Runtime {
     uint64_t dst_address(uint64_t base,uint64_t stride,uint64_t index) {
         return address({base,stride,stride,0},index);
     }
-    void send(Lease& lease,const Handle& h) {
+    void send(Lease& lease,const Handle& h,bool cold) {
         if(!h.error.empty()) throw std::runtime_error(h.error);
         if(!h.key.empty() && h.key!=key_hex(lease.entry->key)) throw std::runtime_error("native hit handle key mismatch");
         if(h.skip) return;
@@ -636,9 +640,9 @@ struct Runtime {
             }
         }
         auto kv_sent=transport.submit(peer->second,source_type,src,target_type,dst,
-            h.kv_notif+(e.state<0?"|r0":""));
+            h.kv_notif+(cold?"|r1":e.state<0?"|r0":""));
         lease.tickets.push_back(kv_sent.ticket);
-        stats[2].fetch_add(1,std::memory_order_relaxed);
+        if(!cold)stats[2].fetch_add(1,std::memory_order_relaxed);
         if(kv_sent.post_status<0) {lease.error="NIXL KV post failed: "+std::to_string(kv_sent.post_status);return;}
         if(e.state>=0) {
             auto& state=geometry[e.tier?3:1];
@@ -700,7 +704,7 @@ struct Runtime {
                 if(!job.started) {
                     job.started=true;
                     bool cancel=false;
-                    {std::lock_guard<std::mutex> lock(mutex);
+                    if(!job.write) {std::lock_guard<std::mutex> lock(mutex);
                         const auto lease=leases.find(snapshot.id);
                         cancel=stopping || lease==leases.end() || lease->second.cancelled || lease->second.deadline<=now_ns();}
                     if(!cancel)try {
@@ -708,7 +712,7 @@ struct Runtime {
                         size_t count=0;
                         for(const auto& h:job.handles)count+=h.skip?0:(snapshot.entry->state>=0?2:1);
                         snapshot.tickets.reserve(count);
-                        for(const auto& h:job.handles)send(snapshot,h);
+                        for(const auto& h:job.handles)send(snapshot,h,job.write!=0);
                     } catch(const std::exception& ex) {snapshot.error=ex.what();}
                 }
                 bool terminal=true;
@@ -723,7 +727,8 @@ struct Runtime {
                 }
                 if(terminal) {
                     std::lock_guard<std::mutex> lock(sdk_mutex);
-                    completed_transfers.push_back(std::move(snapshot));
+                    if(job.write) writes.at(job.write)=snapshot.error.empty()?1:-1;
+                    else completed_transfers.push_back(std::move(snapshot));
                     it=active.erase(it);
                 } else ++it;
             }
@@ -997,6 +1002,41 @@ uint64_t nb_hit_publish(void* p,const uint8_t* key,uint64_t identity,const int32
     });
     return result;
 }
+uint64_t nb_hit_post_kv(void* p,const uint8_t* key,const int32_t* slots,uint32_t n,
+                        const uint8_t* data,uint32_t size) {
+    uint64_t result=0;
+    call(p,[&](Runtime& r){
+        if(!key||!slots||!n||!data||!size||size>max_frame)return;
+        auto h=parse_handle(Bytes(data,data+size));
+        if(h.skip||!h.error.empty()||h.key!=key_hex(read_key(key))||h.kv_indices.size()!=n||
+           h.kv_ptrs.size()!=r.geometry[0].size()||!h.state_indices.empty())return;
+        Transfer job;
+        job.lease.entry=std::make_shared<Entry>();
+        job.lease.entry->key=read_key(key);
+        job.lease.entry->indices.assign(slots,slots+n);
+        job.handles.push_back(std::move(h));
+        std::lock_guard<std::mutex> lock(r.sdk_mutex);
+        if(!r.started||r.sdk_stopping||r.stopping||!r.next_write)return;
+        const auto id=r.next_write++;
+        job.write=id;
+        r.writes.emplace(id,0);
+        try {r.pending_transfers.push_back(std::move(job));}
+        catch(...) {r.writes.erase(id);throw;}
+        result=id;
+        r.sdk_ready.notify_one();
+    });
+    return result;
+}
+int nb_hit_poll_kv(void* p,uint64_t id) {
+    if(!p)return -2;
+    auto& r=runtime(p);
+    std::lock_guard<std::mutex> lock(r.sdk_mutex);
+    auto it=r.writes.find(id);
+    if(it==r.writes.end())return -2;
+    const auto result=it->second;
+    if(result)r.writes.erase(it);
+    return result;
+}
 uint64_t nb_hit_pin_count(void* p,const uint8_t* key,uint64_t generation) {
     uint64_t result=0;
     call(p,[&](Runtime& r){auto value=read_key(key);std::lock_guard<std::mutex> lock(r.mutex);
@@ -1060,7 +1100,13 @@ uint32_t nb_hit_drain_released(void* p,uint64_t* identities,uint32_t maximum) {
     return count;
 }
 int nb_hit_clear(void* p) {
-    return call(p,[](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);for(auto& item:r.entries)for(auto& e:item.second)if(e->eviction_holds())throw std::runtime_error("native hit source is pinned, pending, or has unacknowledged touches");r.entries.clear();r.held_entries.clear();r.touches.clear();r.delivered.clear();r.released.clear();r.local_claims.clear();});
+    return call(p,[](Runtime& r){
+        std::scoped_lock lock(r.mutex, r.sdk_mutex);
+        if(!r.writes.empty())throw std::runtime_error("native scheduler writes are pending");
+        for(auto& item:r.entries)for(auto& e:item.second)
+            if(e->eviction_holds())throw std::runtime_error("native hit source is pinned, pending, or has unacknowledged touches");
+        r.entries.clear();r.held_entries.clear();r.touches.clear();r.delivered.clear();r.released.clear();r.local_claims.clear();
+    });
 }
 uint32_t nb_hit_drain_local(void* p,uint64_t* triples,uint32_t maximum) {
     uint32_t count=0;

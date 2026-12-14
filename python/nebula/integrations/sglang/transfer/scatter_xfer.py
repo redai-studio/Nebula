@@ -1899,6 +1899,14 @@ def _fire_write(scheduler, h, entry, room, seg_index, handles, *, from_host):
             notif_kv = h.notif_kv
             if not has_mamba:
                 notif_kv = notif_kv + ("|r1" if recomputed else "|r0")
+            progress = getattr(scheduler, "_pic_hit_progress", None)
+            if (recomputed and not has_mamba and progress is not None
+                    # No post-forward snapshot copy may still be touching the source.
+                    and progress.cache.algorithm.settings.position_correction
+                    and progress.manager is mgr and src_kv.dtype == np.int32
+                    and src_kv.ndim == 1 and src_kv.flags.c_contiguous
+                    and progress.post_kv(entry, src_kv, h, handles)):
+                return
             mgr.send_kvcache(
                 peer,
                 src_kv,
@@ -2136,7 +2144,9 @@ def _poll_writes(scheduler):
     for item in inflight:
         try:
             agent = _get_manager(scheduler).agent
-            states = [agent.check_xfer_state(h) for h in item["handles"]]
+            from nebula.integrations.sglang.transfer.hit_progress import _SchedulerWrite
+            states = [h.poll() if isinstance(h, _SchedulerWrite) else agent.check_xfer_state(h)
+                      for h in item["handles"]]
         except Exception as e:
             logger.warning(
                 "scatter_xfer: check_xfer_state failed for %s: %s",

@@ -25,6 +25,10 @@ int nb_hit_stats(void* runtime, uint64_t* counters7);
 uint64_t nb_hit_publish(void* runtime, const uint8_t* key16, uint64_t entry_identity,
     const int32_t* tokens, uint32_t token_count, const int64_t* kv_indices,
     uint32_t index_count, int64_t state_index, int tier, uint64_t cuda_event);
+// Scheduler-owned WRITE. Nonzero means the queue accepted the job; keep
+// source slots pinned until poll returns 1 (done) or -1 (failed).
+uint64_t nb_hit_post_kv(void*, const uint8_t*, const int32_t*, uint32_t, const uint8_t*, uint32_t);
+int nb_hit_poll_kv(void*, uint64_t);
 uint64_t nb_hit_pin_count(void* runtime, const uint8_t* key16, uint64_t generation);
 // Export only effective pin counts > 0 as (identity, generation, count).
 // On insufficient capacity: -1, *count=required, triples untouched.

@@ -42,6 +42,8 @@ def _library():
         'set_timeout': ([pointer, u64], C.c_int),
         'publish': ([pointer, pointer, u64, pointer, u32, pointer, u32,
                      C.c_int64, C.c_int, u64], u64),
+        'post_kv': ([pointer, pointer, pointer, u32, pointer, u32], u64),
+        'poll_kv': ([pointer, u64], C.c_int),
         'pin_count': ([pointer, pointer, u64], u64),
         'pin_snapshot': ([pointer, pointer, u32, pointer], C.c_int),
         'retire': ([pointer, pointer, u64], C.c_int),
@@ -72,6 +74,24 @@ def _sdk_library():
 
 def _u64(values):
     return (C.c_uint64 * len(values))(*map(int, values))
+
+
+class _SchedulerWrite:
+    """Cache terminal status across TP votes. The SDK owns the actual DMA handles."""
+    def __init__(self, progress):
+        self.progress = progress
+        self.state = None
+
+    def poll(self):
+        if self.state is None:
+            p = self.progress
+            state = p.lib.nb_hit_poll_kv(p.handle, self.ticket)
+            if state not in (1, -1):
+                if state:
+                    raise RuntimeError("Unknown scheduler WRITE terminal state")
+                return "PROC"
+            self.state = "DONE" if state == 1 else "ERR"
+        return self.state
 
 
 class HitProgress:
@@ -237,6 +257,19 @@ class HitProgress:
         self._pin_view = None
         return True
 
+    def post_kv(self, entry, slots, handle, handles):
+        from nebula.integrations.sglang.serving.hit_ingress import encode_handle
+
+        raw = encode_handle(handle)
+        write = _SchedulerWrite(self)
+        handles.append(write)
+        write.ticket = self.lib.nb_hit_post_kv(
+            self.handle, entry.seg_hash, slots.ctypes.data, slots.size, raw, len(raw))
+        if write.ticket:
+            return True
+        handles.pop()
+        return False
+
     def pin_count(self, entry):
         record = self.records.get(id(entry))
         return 0 if record is None else int(self.lib.nb_hit_pin_count(self.handle,
@@ -312,6 +345,9 @@ class HitProgress:
             for (identity,) in self._drain('drain_released', 1) if identity in self.records]
 
     def clear(self):
+        # Hold the source even after local completion until all TP ranks retire it.
+        if getattr(self.scheduler, "_pic_write_inflight", None):
+            raise RuntimeError("Cannot clear the cache while scatter writes are in flight")
         if self.handle is not None:
             self._check(self.lib.nb_hit_clear(self.handle))
         self.records.clear()
