@@ -170,10 +170,16 @@ class PicWorkerMixin:
                     self.pic_resident_segments,
                 )
             )
-        return [
+        tasks = []
+        if self._pic_prefill_endpoints and getattr(self.config.server_args, "pic_algorithm", None):
+            # Dynamo warms up the engine before serving. Match SGLang's HTTP
+            # lifecycle so later collections need not rescan static model objects.
+            tasks.append(self.engine.tokenizer_manager.freeze_gc())
+        tasks.extend(
             endpoint.serve_endpoint(callback, graceful_shutdown=True)
             for endpoint, callback in endpoints
-        ]
+        )
+        return tasks
 
     async def _pic_native_generate(self, request, *, dispatch_only):
         """Use native Generate validation with the same PIC scheduler handoff."""

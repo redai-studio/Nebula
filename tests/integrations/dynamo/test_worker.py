@@ -1359,11 +1359,17 @@ async def test_pic_bridge_lost_ack_keeps_dma_pending_but_terminalizes_skip_trans
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("handler_type", [_PicTestHandler, PrefillWorkerHandler])
-async def test_pic_plugin_endpoint_registration_preserves_routes(handler_type):
+@pytest.mark.parametrize("algorithm", [None, "epic"])
+async def test_pic_plugin_endpoint_registration_preserves_routes(handler_type, algorithm):
+    from unittest.mock import AsyncMock
+
     handler = object.__new__(handler_type)
     handler.config = SimpleNamespace(
-        dynamo_args=SimpleNamespace(namespace="tenant-a", component="prefill")
+        dynamo_args=SimpleNamespace(namespace="tenant-a", component="prefill"),
+        server_args=SimpleNamespace(pic_algorithm=algorithm),
     )
+    freeze = AsyncMock()
+    handler.engine = SimpleNamespace(tokenizer_manager=SimpleNamespace(freeze_gc=freeze))
     served = []
 
     class Endpoint:
@@ -1375,7 +1381,9 @@ async def test_pic_plugin_endpoint_registration_preserves_routes(handler_type):
 
     tasks = handler.extension_tasks(SimpleNamespace(endpoint=Endpoint))
     assert served == []  # Creation does not start a detached service.
+    freeze.assert_not_awaited()
     await asyncio.gather(*tasks)
+    assert freeze.await_count == int(handler_type is PrefillWorkerHandler and bool(algorithm))
     expected = [
         ("tenant-a.backend.pic_scatter_handle_tenant-a", handler.pic_scatter_handle, True)
     ]
