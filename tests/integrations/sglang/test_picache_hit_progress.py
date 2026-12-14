@@ -48,6 +48,9 @@ class _Progress:
             del self.entries[entry.seg_hash]
         return True
 
+    def has_events(self):
+        return bool(self.touches or self.released)
+
     def drain_touches(self):
         touches, self.touches = self.touches, []
         return touches

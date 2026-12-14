@@ -1084,6 +1084,12 @@ int nb_hit_initialize_clock(void* p,double value) {
     if(!std::isfinite(value)||value<0||value>=double(std::numeric_limits<uint64_t>::max()))return -1;
     return nb_hit_clock_seed(p,static_cast<uint64_t>(std::ceil(value)));
 }
+int nb_hit_has_events(void* p) {
+    if(!p)return 0;
+    auto& r=runtime(p);
+    std::lock_guard<std::mutex> lock(r.mutex);
+    return !r.touches.empty() || !r.released.empty();
+}
 uint32_t nb_hit_drain_touches(void* p,uint64_t* triples,uint32_t maximum) {
     uint32_t count=0;
     call(p,[&](Runtime& r){if(maximum&&!triples)throw std::invalid_argument("touch output is null");std::lock_guard<std::mutex> lock(r.mutex);

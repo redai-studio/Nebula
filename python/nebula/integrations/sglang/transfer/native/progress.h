@@ -39,6 +39,7 @@ int nb_hit_clock_seed(void* runtime, uint64_t next_sequence);
 // Aliases for the SGLang global access-clock hook.
 uint64_t nb_hit_clock(void* runtime);
 int nb_hit_initialize_clock(void* runtime, double next_sequence);
+int nb_hit_has_events(void* runtime);
 uint32_t nb_hit_drain_touches(void* runtime, uint64_t* triples, uint32_t maximum);
 int nb_hit_ack_touches(void* runtime, uint64_t through_sequence);
 uint32_t nb_hit_drain_released(void* runtime, uint64_t* identities, uint32_t maximum);

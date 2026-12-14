@@ -286,6 +286,8 @@ class PICache(BasePrefixCache):
         progress = self.__dict__.get("_pic_hit_progress")
         if progress is None or self.__dict__.get("_pic_draining_hit_touches", False):
             return
+        if not progress.has_events():
+            return
         self._pic_draining_hit_touches = True
         try:
             touches = progress.drain_touches()

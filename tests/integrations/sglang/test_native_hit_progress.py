@@ -92,6 +92,8 @@ def _runtime(tmp_path, native_binaries):
     lib.nb_hit_pin_count.argtypes = [C.c_void_p,C.c_void_p,C.c_uint64]
     lib.nb_hit_pin_count.restype = C.c_uint64
     lib.nb_hit_retire.argtypes = [C.c_void_p,C.c_void_p,C.c_uint64]
+    lib.nb_hit_has_events.argtypes = [C.c_void_p]
+    lib.nb_hit_drain_released.argtypes = [C.c_void_p,C.c_void_p,C.c_uint32]
     lib.nb_hit_drain_touches.argtypes = [C.c_void_p,C.c_void_p,C.c_uint32]
     lib.nb_hit_ack_touches.argtypes = [C.c_void_p,C.c_uint64]
     lib.nb_hit_take_local.argtypes = [C.c_void_p,C.c_uint64]
@@ -140,6 +142,7 @@ def test_native_socket_hit_collision_touch_and_retirement(tmp_path, native_binar
         assert list(values)==[123,generation,1]
         assert lib.nb_hit_publish(p,key,123,tokens,2,indices,2,-1,1,0)==0
         assert lib.nb_hit_retire(p,key,generation)==0
+        assert not lib.nb_hit_has_events(p)
         sock.sendall(_frame(3,3,struct.pack("<Q",lease)))
         events=[]
         while True:
@@ -147,6 +150,7 @@ def test_native_socket_hit_collision_touch_and_retirement(tmp_path, native_binar
             if seq==3: break
             events.append(data)
         assert any(event[8]==1 for event in events)
+        assert lib.nb_hit_has_events(p)  # Touch only; the local lease is still pinned.
         assert lib.nb_hit_take_local(p,lease)==123
         assert lib.nb_hit_take_local(p,lease)==0
         while not any(event[8]==2 for event in events):
@@ -157,6 +161,10 @@ def test_native_socket_hit_collision_touch_and_retirement(tmp_path, native_binar
         assert list(values)==[123,generation,1]
         touches=(C.c_uint64*3)()
         assert lib.nb_hit_drain_touches(p,touches,1)==1
+        assert lib.nb_hit_has_events(p)  # Release only.
+        released=C.c_uint64()
+        assert lib.nb_hit_drain_released(p,C.byref(released),1)==1 and released.value==123
+        assert not lib.nb_hit_has_events(p)
         assert touches[0]==123 and touches[1]==generation and touches[2]==101
         assert lib.nb_hit_clock_next(p)==102
         assert lib.nb_hit_publish(p,key,123,tokens,2,indices,2,-1,1,0)==0

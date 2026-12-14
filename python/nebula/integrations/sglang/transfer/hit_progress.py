@@ -48,6 +48,7 @@ def _library():
         'pin_snapshot': ([pointer, pointer, u32, pointer], C.c_int),
         'retire': ([pointer, pointer, u64], C.c_int),
         'clock': ([pointer], u64), 'initialize_clock': ([pointer, C.c_double], C.c_int),
+        'has_events': ([pointer], C.c_int),
         'drain_touches': ([pointer, pointer, u32], u32),
         'ack_touches': ([pointer, u64], C.c_int),
         'drain_released': ([pointer, pointer, u32], u32),
@@ -334,6 +335,9 @@ class HitProgress:
             result.extend(tuple(values[i * width:(i + 1) * width]) for i in range(n))
             if n < 256:
                 return result
+
+    def has_events(self):
+        return self.handle is not None and self.lib.nb_hit_has_events(self.handle)
 
     def drain_touches(self):
         return [(self.records[identity]['entry'], sequence)
