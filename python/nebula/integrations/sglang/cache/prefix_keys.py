@@ -172,7 +172,12 @@ def segment_cache_key(
             context += b"".join(struct.pack("<I", token) for token in dummy)
     if recurrent_transition:
         context += b"transition-state\0"
-    return segment_hash(req.origin_input_ids[span[0]:span[1]], context=context)
+    # The PIC digest reads IDs and the recipe above. Scoped slices would
+    # rescan every radix scope for each segment, only to discard the scopes.
+    ids = req.origin_input_ids
+    if type(ids) is ScopedTokens:
+        return segment_hash(array.__getitem__(ids, slice(span[0], span[1])), context=context)
+    return segment_hash(ids[span[0]:span[1]], context=context)
 
 
 def scope_request_tokens(req, algorithm, *, dummy_ids=(), contextual_only=False):

@@ -115,3 +115,18 @@ def test_segment_role_index_is_local_to_one_layout():
         index = segment_role_index(req, original=original)
         key = segment_cache_key(req, (0, 2), original=original, role_index=index, **args)
         assert (key == chunk) is original
+
+
+def test_segment_key_ignores_radix_scopes_but_reads_current_ids():
+    from nebula.integrations.sglang.cache.prefix_keys import ScopedTokens, segment_cache_key
+
+    spans = [(0, 2), (2, 4)]
+    req = SimpleNamespace(origin_input_ids=[1, 2, 1, 2], pic_segments=spans,
+                          pic_segment_cacheable=[True, True])
+    key = segment_cache_key(req, spans[0], dummy_ids=(7,))
+    req.origin_input_ids = ScopedTokens(req.origin_input_ids, [(0, 2, b"a"*16), (2, 4, b"b"*16)])
+    assert req.origin_input_ids[:2] != req.origin_input_ids[2:]
+    assert segment_cache_key(req, spans[1], dummy_ids=(7,)) == key
+    assert segment_cache_key(req, spans[1], dummy_ids=(8,)) != key
+    req.origin_input_ids[3] = 9
+    assert segment_cache_key(req, spans[1], dummy_ids=(7,)) != key
