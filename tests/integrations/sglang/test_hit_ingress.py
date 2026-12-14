@@ -95,6 +95,55 @@ class HitIngressTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_concurrent_readiness_shares_decline_until_ack(self):
+        client = self.module.PicHitIngress(None, [await self.rank(0, 0)])
+        try:
+            await client._ready()
+            entered, release = asyncio.Event(), asyncio.Event()
+            async def delayed(op, payload):
+                entered.set()
+                await release.wait()
+                return b''
+            with patch.object(client.connections[0], 'call', side_effect=delayed) as call:
+                owner = asyncio.create_task(client._decline(self.request().pic_scatter_meta))
+                await entered.wait()
+                waiter = asyncio.create_task(client._ready())
+                cancelled = asyncio.create_task(client._ready())
+                await asyncio.sleep(0)
+                cancelled.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancelled
+                self.assertFalse(waiter.done())
+                self.assertTrue(client.pending_declines)
+                release.set()
+                await owner
+                self.assertTrue(await waiter)
+                call.assert_awaited_once_with(6, struct.pack('<QI', 9, 1))
+                self.assertFalse(client.pending_declines)
+        finally:
+            await client.close()
+
+    async def test_cancelled_decline_can_be_replayed(self):
+        client = self.module.PicHitIngress(None, [await self.rank(0, 0)])
+        try:
+            await client._ready()
+            entered = asyncio.Event()
+            async def pending(op, payload):
+                entered.set()
+                await asyncio.Future()
+            with patch.object(client.connections[0], 'call', pending):
+                owner = asyncio.create_task(client._decline(self.request().pic_scatter_meta))
+                await entered.wait()
+                owner.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await owner
+            self.assertTrue(client.pending_declines)
+            self.assertTrue(await client._ready())
+            self.assertFalse(client.pending_declines)
+            self.assertEqual(self.records[-1], (0, 6, struct.pack('<QI', 9, 1)))
+        finally:
+            await client.close()
+
     async def test_partial_tp_hit_rolls_back_before_original_path(self):
         paths = [await self.rank(0, 7), await self.rank(1, 0)]
         manager = SimpleNamespace(server_args=SimpleNamespace(pic_scatter_timeout_s=30), rid_to_state={})

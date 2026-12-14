@@ -231,15 +231,14 @@ class PicHitIngress:
         self.terminal_acks = set()
         self.handle_acks = set()
         self.handle_ranks = set()
-        self.pending_declines = set()
+        self.pending_declines = {}
         self.pending_handles = {}
         self.closing = False
 
     async def _ready(self):
         await _peer_calls(*(connection.connect() for connection in self.connections))
-        for rank, room, segment in list(self.pending_declines):
-            await self.connections[rank].call(6, struct.pack('<QI', room, segment))
-            self.pending_declines.discard((rank, room, segment))
+        for identity in list(self.pending_declines):
+            await self._send_decline(identity)
         recipes = [connection.recipe for connection in self.connections]
         return bool(recipes) and all(recipe == recipes[0] and recipe.get('ready') is True for recipe in recipes)
 
@@ -362,9 +361,7 @@ class PicHitIngress:
                 # Transfer ownership back before resending ambiguous H or commits.
                 for identity in list(self.pending_declines):
                     if identity[0] == rank:
-                        _, room, segment = identity
-                        await connection.call(6, struct.pack('<QI', room, segment))
-                        self.pending_declines.discard(identity)
+                        await self._send_decline(identity)
                 for identity, body in list(self.pending_handles.items()):
                     if identity[0] == rank:
                         await connection.call(5, body)
@@ -451,19 +448,35 @@ class PicHitIngress:
         task.add_done_callback(self._forward_done)
         return task
 
+    async def _send_decline(self, identity):
+        # Readiness and recovery can race the original miss. Only an ACK
+        # removes the entry. Cancellation or connection loss permits a retry.
+        while identity in self.pending_declines:
+            sending = self.pending_declines[identity]
+            if sending is not None:
+                await sending.wait()
+                continue
+            rank, room, segment = identity
+            sending = self.pending_declines[identity] = asyncio.Event()
+            try:
+                await self.connections[rank].call(6, struct.pack('<QI', room, segment))
+            finally:
+                self.pending_declines[identity] = None
+                sending.set()
+            del self.pending_declines[identity]
+
     async def _decline(self, meta):
         if 'scatter_room' not in meta or 'seg_index' not in meta:
             return
         room, segment = meta['scatter_room'], meta['seg_index']
         identities = [(rank, room, segment) for rank in range(len(self.connections))]
-        self.pending_declines.update(identities)
+        for identity in identities:
+            self.pending_declines.setdefault(identity, None)
         async def send(identity):
-            rank, _, _ = identity
             try:
-                await self.connections[rank].call(6, struct.pack('<QI', room, segment))
-                self.pending_declines.discard(identity)
+                await self._send_decline(identity)
             except (OSError, ConnectionError):
-                self._lost(rank)
+                self._lost(identity[0])
         await _peer_calls(*(send(identity) for identity in identities))
 
     async def _forward_handle(self, values, rank):
