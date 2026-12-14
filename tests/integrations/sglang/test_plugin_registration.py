@@ -7,6 +7,7 @@ from unittest.mock import ANY, Mock, patch
 from nebula.integrations.sglang.cache.radix import NebulaRadixCache
 from nebula.integrations.sglang.models.ring import adapt_ring_config
 from nebula.integrations.sglang.plugin import (
+    _allocate_peer_guards,
     _configure_mamba_pool,
     _create_decode_req_pool,
     _create_hybrid_req_pool,
@@ -15,6 +16,7 @@ from nebula.integrations.sglang.plugin import (
     _get_prefill_adder_class,
     _get_replay_forward_context_batch,
     _create_unified_cache,
+    _prefill_lm_head,
     _register_attention_backends,
     _wrap_attention_backend,
     register,
@@ -81,7 +83,17 @@ def test_cache_plugin_registration():
         forward_token_selection_graph,
         HookType.AROUND,
     )
-    assert registration.call_count == 21
+    registration.assert_any_call(
+        "sglang.srt.mem_cache.memory_pool.MHATokenToKVPool._create_buffers_normal",
+        _allocate_peer_guards,
+        HookType.AROUND,
+    )
+    registration.assert_any_call(
+        "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
+        _prefill_lm_head,
+        HookType.AROUND,
+    )
+    assert registration.call_count == 23
     registration.assert_any_call(
         "sglang.srt.utils.hf_transformers.config.get_config",
         adapt_ring_config,
@@ -392,3 +404,29 @@ def test_ring_config_reuses_native_shapes_without_adding_mla_defaults():
     assert adapt_ring_config(config) is config
     other = PretrainedConfig(model_type="qwen3")
     assert adapt_ring_config(other) is other
+
+@pytest.mark.parametrize("mode,rows,expected", [
+    ("prefill", 1, 1), ("prefill", 12, 32), ("prefill", 32, 32),
+    ("prefill", 33, 64), ("decode", 33, 33),
+])
+def test_dense_output_padding_only_in_prefill(monkeypatch, mode, rows, expected):
+    import torch
+    from sglang.srt import runtime_context
+
+    monkeypatch.setattr(runtime_context, "get_disagg", lambda: SimpleNamespace(disaggregation_mode=mode))
+    monkeypatch.setattr(runtime_context, "get_server_args", lambda: SimpleNamespace(pic_enable=True))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    processor = SimpleNamespace(use_fp32_lm_head=False, rl_on_policy_target=None)
+    head = SimpleNamespace(weight=torch.eye(8, dtype=torch.bfloat16))
+    hidden = torch.arange(rows * 8).reshape(rows, 8).bfloat16()
+    calls = []
+
+    def project(processor, x, head, bias):
+        calls.append(len(x))
+        return x @ head.weight.T
+
+    assert torch.equal(_prefill_lm_head(project, processor, hidden, head), hidden)
+    assert calls == [expected]
+    head.quant_method = Mock()
+    assert torch.equal(_prefill_lm_head(project, processor, hidden, head), hidden)
+    assert calls[-1] == rows

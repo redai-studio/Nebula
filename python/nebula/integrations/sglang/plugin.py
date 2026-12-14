@@ -9,6 +9,30 @@ from nebula.integrations.sglang.server_args import is_pic_enabled, resolve_algor
 logger = logging.getLogger(__name__)
 
 
+def _prefill_lm_head(original, processor, hidden_states, lm_head, embedding_bias=None):
+    """Bucket only the rows of the dense output projection, after attention."""
+    import torch
+
+    rows = hidden_states.shape[0]
+    pad = -rows % 32
+    if rows >= 12 and pad and hidden_states.ndim == 2 and hidden_states.is_cuda:
+        from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+        from sglang.srt.runtime_context import get_disagg, get_server_args
+
+        if (get_disagg().disaggregation_mode == "prefill"
+                and is_pic_enabled(get_server_args())
+                and embedding_bias is None and not hasattr(lm_head, "set_lora")
+                and not processor.use_fp32_lm_head and processor.rl_on_policy_target is None
+                and hidden_states.dtype == torch.bfloat16
+                and getattr(getattr(lm_head, "weight", None), "dtype", None) == hidden_states.dtype
+                and not should_apply_lm_head_quant_method(lm_head, getattr(lm_head, "quant_method", None))):
+            # The graph covers the transformer. The eager head selects a GEMM
+            # for each new request count, even with a fixed token bucket.
+            padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad))
+            return original(processor, padded, lm_head, embedding_bias)[:rows]
+    return original(processor, hidden_states, lm_head, embedding_bias)
+
+
 def _linear_settings(server_args):
     algorithm = resolve_algorithm(server_args)
     if not isinstance(algorithm, LinearAttentionPIC):
@@ -287,6 +311,11 @@ def register():
         HookRegistry.register(
             "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.PrefillCudaGraphRunner._execute_body_capture",
             forward_token_selection_graph,
+            HookType.AROUND,
+        )
+        HookRegistry.register(
+            "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
+            _prefill_lm_head,
             HookType.AROUND,
         )
         HookRegistry.register(
