@@ -352,6 +352,43 @@ def test_gqa_paged_read_preserves_independent_query_groups(positions, device):
         torch.testing.assert_close(output, dense, atol=0.005, rtol=0.005)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_epic_packed_cold_and_mixed_pages_preserve_rotary_and_fallback(device):
+    from nebula.algorithms.epic import EPICSetting
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    backend.use_mla = False
+    backend.page_size, backend.fa_impl_ver, backend.kv_cache_dtype = 1, 3, torch.bfloat16
+    for mixed in (False, True):
+        slots = torch.arange(30, device=device, dtype=torch.int32)
+        public = torch.arange(40, 64, device=device)
+        spans = [(i, i + 3) for i in range(0, 24, 3)]
+        rows = [("compile", span, "chunk", 0, tuple(range(*span))) for span in spans]
+        if mixed:
+            rows.append(link((27, 30), range(27, 30), "query"))
+        backend.has_swa = True  # Reference uses the original per-group construction.
+        batch = init_metadata(backend, slots, rows, settings=EPICSetting(recompute_tokens=0),
+            out_cache_loc=torch.cat([public, slots[27:]]) if mixed else public,
+            pic_miss_segment_slots={(s, e): (slots[s:e], public[s:e], None) for s, e in spans},
+            pic_hit_segments=[(24, 27, b"hit")] if mixed else [],
+            pic_owned_hit_slots={(24, 27): slots[24:27]},
+            pic_segment_entries={b"hit": SimpleNamespace(full_kv_slots=torch.arange(80, 83, device=device))})
+        ref = backend.pic_forward_metadata
+        backend.has_swa = False
+        with patch.object(torch.nn.utils.rnn, "pad_sequence", side_effect=AssertionError):
+            backend.init_forward_metadata(batch)
+        slots.fill_(99)
+        public.fill_(98)
+        for key, expected in vars(ref).items():
+            actual = getattr(backend.pic_forward_metadata, key)
+            if isinstance(expected, torch.Tensor):
+                assert expected.dtype == actual.dtype and torch.equal(actual, expected), key
+            else:
+                assert expected == actual, key
+
+
 @pytest.mark.parametrize('case', ['eligible', 'alias', 'dummy', 'swa', 'other_budget', 'cuda'])
 def test_epic_r16_cold_paged_keeps_seam_and_isolated_public_rows(case):
     from nebula.algorithms.epic import EPICSetting

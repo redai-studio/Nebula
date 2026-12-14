@@ -154,7 +154,7 @@ class FlashAttentionPICMixin:
                 copy_private.append(private.long())
                 copy_public.append(source.long())
                 if settings.position_correction:
-                    copy_delta.append(torch.full((private.numel(),), delta, dtype=torch.int64, device=device))
+                    copy_delta.append(delta)
 
         for index, work in enumerate(plan.works):
             if work.kind == "compile":
@@ -229,8 +229,6 @@ class FlashAttentionPICMixin:
         if copy_private:
             metadata.pic_hit_priv = torch.cat(copy_private)
             metadata.pic_hit_pub = torch.cat(copy_public)
-            if copy_delta:
-                metadata.pic_hit_new_pos = torch.cat(copy_delta)
 
         contexts = {**local_contexts, **global_contexts}
         direct_layout = (
@@ -255,6 +253,20 @@ class FlashAttentionPICMixin:
                  or (isinstance(settings, EPICSetting) and settings.recompute_tokens == 16
                      and all_cold_public and not getattr(self, "has_swa", True)))
         ))
+        # Amortize small launches only on fragmented EPIC D0/R0 batches.
+        pack_pages = (direct_paged and local_contexts and len(groups) >= 8
+                      and isinstance(settings, EPICSetting) and not settings.has_recompute_budget
+                      and self.kv_cache_dtype == torch.bfloat16 and not getattr(self, "has_swa", True))
+        if copy_delta:
+            if pack_pages:
+                runs = torch.tensor([copy_delta, [v.numel() for v in copy_private]],
+                                    dtype=torch.int64, device="cpu").to(device, non_blocking=True)
+                metadata.pic_hit_new_pos = torch.repeat_interleave(
+                    runs[0], runs[1], output_size=metadata.pic_hit_priv.numel())
+            else:
+                metadata.pic_hit_new_pos = torch.cat([
+                    torch.full((v.numel(),), delta, dtype=torch.int64, device=device)
+                    for v, delta in zip(copy_private, copy_delta)])
         expanded = sum(length for _, _, _, length in groups)
         if (direct_layout and not scoring and settings.correction_kind == "token"
                 and getattr(forward_batch, "pic_token_selection", None) is not None
@@ -305,7 +317,21 @@ class FlashAttentionPICMixin:
             )
         metadata.pic_max_seqlen_q = max(q_lengths)
         metadata.pic_max_seqlen_k = max(k_lengths)
-        if direct_paged:
+        if pack_pages:
+            # Use the same compact snapshot and order for paged FA3 and its
+            # varlen fallback. Never reread live request slots after this step.
+            width = metadata.pic_max_seqlen_k
+            bases = [offsets[key] for _, _, key, _ in groups]
+            starts, lengths = torch.tensor([bases, k_lengths], dtype=torch.int64,
+                                           device="cpu").to(device, non_blocking=True)
+            metadata.pic_cache_seqlens = lengths.int()
+            rows = torch.repeat_interleave(lengths, output_size=expanded)
+            cols = torch.arange(expanded, device=device) - metadata.pic_cu_seqlens_k.index_select(0, rows)
+            table = torch.zeros((len(groups), width), dtype=torch.int32, device=device)
+            slots = torch.cat([contexts[key][:length] for _, _, key, length in groups])
+            table.view(-1).index_copy_(0, rows * width + cols, slots.int())
+            metadata.pic_gqa_page_table = table
+        elif direct_paged:
             metadata.pic_gqa_page_table = torch.nn.utils.rnn.pad_sequence(
                 [contexts[key][:length].int() for _, _, key, length in groups],
                 batch_first=True, padding_value=0,
@@ -338,6 +364,8 @@ class FlashAttentionPICMixin:
                   start == offsets[key] and end-start == length == contexts[key].numel()
                   for start, end, key, length in groups)):
             pass  # Canonical groups already cover compact KV in physical-row order.
+        elif pack_pages:
+            metadata.pic_k_gather_index = starts.index_select(0, rows) + cols
         elif (getattr(self, "use_mla", False) and getattr(self, "fa_impl_ver", None) == 3
               and settings.correction_kind not in ("head", "token")
               and (bases := [offsets[key] for _, _, key, _ in groups]) == sorted(bases)):
