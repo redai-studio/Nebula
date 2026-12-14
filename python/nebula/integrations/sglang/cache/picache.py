@@ -540,9 +540,6 @@ class PICache(BasePrefixCache):
         host backup requires the shared hicache controller.
         """
         entry.hit_count += 1
-        self._pic_device_order = None
-        if (frontier := self.__dict__.get("_pic_evict_frontier")) is not None:
-            frontier["dirty"] = True
         if self._hicache_controller is None:
             return
         if not self._should_back_to_host(entry):
@@ -1731,7 +1728,7 @@ class PICache(BasePrefixCache):
         if frontier["heap"] is None or frontier["dirty"]:
             heap = [
                 (not e.is_replica if self._replica_evict_first else False,
-                 self.eviction_strategy.get_priority(e), index, e)
+                 self.eviction_strategy.get_priority(e), index, e.hit_count, e)
                 for index, e in enumerate(self._entries.values())
                 if e.full_kv_slots is not None
             ]
@@ -1753,6 +1750,12 @@ class PICache(BasePrefixCache):
             # DMA pins and pending transfers must be rechecked on every reclaim.
             if entry.lock_ref > 0 and saved is not None and saved[2] is heap:
                 saved[3][id(entry)] = item
+                continue
+            # Hits only raise LRU/LFU keys. Refresh a stale lower bound at
+            # the heap head, keeping the original insertion order on ties.
+            if item[3] != entry.hit_count:
+                heapq.heappush(heap, (item[0], self.eviction_strategy.get_priority(entry),
+                                      item[2], entry.hit_count, entry))
                 continue
             held.append(item)
             if not self._pic_entry_pinned(entry, pins) and id(entry) not in inflight:

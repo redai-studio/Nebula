@@ -1116,7 +1116,7 @@ def test_dynamic_device_frontier_preserves_repeated_sort_victims(policy, replica
         assert actual[-1] == 5 and actual[-1] < expected[-1]
         assert actual[0].index(b"b") < actual[0].index(b"c")
     if change == "touch":
-        assert actual[-1] == 9  # Initial five entries, then one rebuild of the remaining four.
+        assert actual[-1] == 6  # Initial five entries plus only the touched candidate.
     if change in ("unpin", "retire", "fallback"):
         assert b"a" in actual[0]
 
@@ -2116,7 +2116,9 @@ def test_consecutive_device_reclaims_reuse_only_unchanged_order(policy, p):
     pic._pic_hit_progress.pins.clear()
     entries[1].last_access_time = 100
     pic._pic_inc_hit_count(entries[1])
+    pic._pic_inc_hit_count(entries[1])
     evict(entries[3])
+    assert priorities[5:] == [b"b"]
     evict(_entry(pic, b"new", age=0))
     evict(entries[4])
     evict(entries[1])
