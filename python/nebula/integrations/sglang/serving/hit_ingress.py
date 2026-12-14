@@ -44,20 +44,21 @@ def encode_handle(handle):
     """Keep peer handle field meanings and rank ownership unchanged."""
     rank = getattr(handle, 'home_tp_rank', None)
     target = getattr(handle, 'combine_instance_id', None)
-    body = struct.pack('<QIiiQB', handle.room, handle.seg_index,
+    header = struct.pack('<QIiiQB', handle.room, handle.seg_index,
         -1 if rank is None else rank, getattr(handle, 'dst_gpu_id', 0),
         (1 << 64) - 1 if target is None else target,
         bool(getattr(handle, 'skip_transfer', False)))
+    parts = [header]
     for name in ('terminal_error', 'segment_cache_key', 'agent_meta_b64', 'notif_kv', 'notif_mamba'):
-        body += _string(getattr(handle, name, None))
+        value = (getattr(handle, name, None) or '').encode()
+        parts.append(struct.pack('<I', len(value)))
+        parts.append(value)
     for name in ('dst_kv_ptrs', 'dst_kv_item_len', 'dst_state_data_ptrs',
                  'dst_state_item_lens', 'dst_state_dim_per_tensor',
                  'dst_kv_indices', 'dst_state_indices'):
         values = getattr(handle, name, None) or ()
-        body += struct.pack('<I', len(values))
-        if values:
-            body += struct.pack(f'<{len(values)}Q', *values)
-    return body
+        parts.append(struct.pack(f'<I{len(values)}Q', len(values), *values))
+    return b''.join(parts)
 
 
 def decode_handle(body):
@@ -147,10 +148,9 @@ class _RankConnection:
         sequence = self.sequence
         future = asyncio.get_running_loop().create_future()
         self.pending[sequence] = (opcode | 0x80, future)
-        body = struct.pack('<BQ', opcode, sequence) + payload
         try:
             async with self.write_lock:
-                self.writer.write(struct.pack('<I', len(body)) + body)
+                self.writer.write(struct.pack('<IBQ', 9 + len(payload), opcode, sequence) + payload)
                 await self.writer.drain()
             try:
                 return await asyncio.wait_for(future, self.timeout)
