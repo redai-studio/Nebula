@@ -1202,10 +1202,9 @@ def test_prealloc_frontier_reuses_inner_evictions_and_closes_before_takeover(mon
     assert closed == [True] and pic._pic_hit_progress.snapshot_calls == evictions * (2 if p == 0.5 else 1)
     if evictions:
         assert heaps[0] is heaps[1]
-    # An independent call rebuilds priorities and leaves no scope.
-    before = len(priorities)
+    # A new scope reuses only the order, including one built by preallocation.
     assert evict_once().num_tokens_evicted == 2
-    assert len(priorities) == before + len(pic._entries) + 1
+    assert len(priorities) == 3
     assert "_pic_evict_frontier" not in pic.__dict__
 
 
@@ -2122,6 +2121,41 @@ def test_consecutive_device_reclaims_reuse_only_unchanged_order(policy, p):
     evict(_entry(pic, b"new", age=0))
     evict(entries[4])
     evict(entries[1])
+
+
+@pytest.mark.parametrize("policy", ["lru", "lfu"])
+def test_incremental_order_across_prealloc_and_admission(policy, monkeypatch):
+    from nebula.integrations.sglang.cache.picache import (
+        LRUStrategy, LFUStrategy, acquire_segment_lock, release_segment_lock,
+    )
+    from .test_picache_hit_progress import _cache, _entry
+
+    pic = _cache()
+    pic.mamba_allocator = None
+    pic.eviction_strategy = (LRUStrategy if policy == "lru" else LFUStrategy)()
+    a, b, c = [_entry(pic, key) for key in (b"a", b"b", b"c")]
+    params = EvictParams(num_tokens=1)
+    pic.evict(params)
+    saved = pic._pic_device_order
+    assert a.seg_hash not in pic._entries
+    _entry(pic, b"d")  # Equal to c, despite a gap in insertion order.
+    acquire_segment_lock(pic, b)
+    pic._pic_prealloc_frontier = True
+    with monkeypatch.context() as patch:
+        def reject(entry):
+            raise RuntimeError("retire failed")
+        patch.setattr(pic._pic_hit_progress, "retire", reject)
+        with pytest.raises(RuntimeError, match="retire failed"):
+            pic.evict(params)
+    assert pic._pic_evict_frontier["heap"] is saved[2] and id(b) in saved[3]
+    del pic._pic_evict_frontier, pic._pic_prealloc_frontier
+    release_segment_lock(pic, b)
+    pic.evict(params)
+    assert list(pic._entries) == [b"c", b"d"]
+    pic.evict(params)
+    assert pic._pic_device_order is saved and list(pic._entries) == [b"d"]
+    _entry(pic, b"d")
+    assert pic._pic_device_order is None
 
 
 def test_device_only_reclaim_drains_before_skipping_the_host_scan():

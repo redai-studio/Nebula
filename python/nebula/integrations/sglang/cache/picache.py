@@ -10,6 +10,7 @@ import heapq
 import os
 import time
 from dataclasses import dataclass
+from itertools import count
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -1159,8 +1160,16 @@ class PICache(BasePrefixCache):
             self._account_locked_entry(entry, delta)
 
     def _store_entry(self, entry):
-        self._disable_eviction_frontier()
         previous = self._entries.get(entry.seg_hash)
+        saved = self.__dict__.get("_pic_device_order")
+        if (saved is not None and previous is None and not entry.transient
+                and entry.full_kv_slots is not None and entry.mamba_state_slot is None
+                and self.__dict__.get("_pic_evict_frontier") is None):
+            # Registration records its first hit after storage. Read the actual
+            # priority at the next reclaim instead of pushing stale zero-hit keys.
+            saved[4].append(entry)
+        else:
+            self._disable_eviction_frontier()
         if previous is not None:
             self._account_device_entry(previous, -1)
         self._entries[entry.seg_hash] = entry
@@ -1737,12 +1746,22 @@ class PICache(BasePrefixCache):
         inflight = {id(e) for e, _, _ in self._pic_pending.values()}
         # Consecutive admissions can reclaim just one segment each. Reuse only
         # the order; locks, DMA pins and pending transfers are checked afresh.
-        # A preallocation transaction always owns its own heap.
-        reuse_order = self.mamba_allocator is None and not self.__dict__.get("_pic_prealloc_frontier")
+        reuse_order = self.mamba_allocator is None and self._hicache_controller is None
         if frontier["heap"] is None and reuse_order:
             saved = self.__dict__.get("_pic_device_order")
             if saved is not None and saved[:2] == (self.eviction_strategy, self._replica_evict_first):
-                frontier["heap"] = saved[2]
+                policy, replicas_first, heap, _, appended, indices = saved
+                if appended:
+                    # A failed insertion must not expose a partially extended heap.
+                    self._pic_device_order = None
+                    for entry in appended:
+                        heapq.heappush(heap, (
+                            not entry.is_replica if replicas_first else False,
+                            policy.get_priority(entry), next(indices), entry.hit_count, entry,
+                        ))
+                    appended.clear()
+                    self._pic_device_order = saved
+                frontier["heap"] = heap
         if frontier["heap"] is None or frontier["dirty"]:
             heap = [
                 (not e.is_replica if self._replica_evict_first else False,
@@ -1753,7 +1772,9 @@ class PICache(BasePrefixCache):
             heapq.heapify(heap)
             frontier["heap"], frontier["dirty"] = heap, False
             if reuse_order:
-                self._pic_device_order = (self.eviction_strategy, self._replica_evict_first, heap, {})
+                # Deletions leave gaps, so a fresh key needs a monotonic tie index.
+                self._pic_device_order = (self.eviction_strategy, self._replica_evict_first,
+                                          heap, {}, [], count(len(self._entries)))
         return frontier["heap"], pins, inflight
 
     def _pop_device_frontier(self, heap, pins, inflight, held):
