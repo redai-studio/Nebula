@@ -127,7 +127,7 @@ def test_identical_pin_snapshot_still_polls_native_and_checks_retirement(runtime
     entry = NS(seg_hash=b'k' * 16)
     identity = id(entry)
     runtime.records[identity] = dict(generation=3)
-    generations = iter([3, 3, 4, 3, 3])
+    generations = iter([3, 3, 3, 4, 3, 3])
 
     def snapshot(handle, values, capacity, count):
         C.cast(count, C.POINTER(C.c_uint32))[0] = 1
@@ -137,6 +137,10 @@ def test_identical_pin_snapshot_still_polls_native_and_checks_retirement(runtime
     runtime.lib = NS(nb_hit_pin_snapshot=snapshot, nb_hit_retire=lambda *_: 1)
     first = runtime.pin_snapshot()
     assert first == {identity} and runtime.pin_snapshot() is first
+    unrelated = NS(seg_hash=b'x' * 16)
+    runtime.records[id(unrelated)] = dict(generation=7)
+    assert runtime.retire(unrelated)
+    assert runtime.pin_snapshot() is first
     assert not runtime.pin_snapshot()
     assert runtime.pin_snapshot() == first
     assert runtime.retire(entry)

@@ -315,7 +315,9 @@ class HitProgress:
         self._check(status)
         if status:
             self.records.pop(id(entry))
-            self._pin_view = None
+            # Removing an unrelated owner cannot change a decoded pin set.
+            if (view := getattr(self, "_pin_view", None)) and id(entry) in view[1]:
+                self._pin_view = None
         return bool(status)
 
     def _drain(self, name, width):
