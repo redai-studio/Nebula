@@ -488,7 +488,7 @@ impl
         request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-        let (req, context) = request.into_parts();
+        let (mut req, context) = request.into_parts();
 
         // Parse the per-segment ranges. Absent -> non-PIC: forward verbatim
         // (mirror PrefillRouter's fallthrough).
@@ -811,7 +811,7 @@ impl
         });
 
         // Pure decision: one sub-request per scattered seg (rooms from rand).
-        let (subs, mut pic_combine) = plan_fanout(
+        let (mut subs, mut pic_combine) = plan_fanout(
             &req.token_ids,
             &segments,
             &seg_hashes,
@@ -850,30 +850,31 @@ impl
             );
         }
 
+        // Keep the full segment table for combine, not in each scatter clone.
+        let combine_args = req.extra_args.take();
+        let scatter_request = |(tokens, extra): (Vec<u32>, serde_json::Value)| {
+            let mut sub = req.clone();
+            sub.token_ids = tokens.into();
+            sub.extra_args = Some(extra);
+            sub
+        };
         // Batch only this prompt's same-worker legs; each keeps its reservation owner.
         let mut groups: HashMap<u64, Vec<_>> = HashMap::new();
-        for (i, (tokens, extra)) in subs.iter().enumerate() {
-            if pic_combine[i]["inline_local"] == true {
-                continue;
+        for (i, item) in pic_combine.iter().enumerate() {
+            if item["inline_local"] != true {
+                groups.entry(assignment.per_seg_holder[i]).or_default().push(i);
             }
-            let mut sub = req.clone();
-            sub.token_ids = tokens.clone().into();
-            sub.extra_args = Some(extra.clone());
-            groups
-                .entry(assignment.per_seg_holder[i])
-                .or_default()
-                .push((i, sub));
         }
         let mut batched_admissions = HashMap::new();
-        for (holder, group) in groups.into_iter().filter(|(_, legs)| legs.len() > 1) {
-            let indices: Vec<_> = group.iter().map(|(i, _)| *i).collect();
+        for (holder, indices) in groups.into_iter().filter(|(_, legs)| legs.len() > 1) {
             let mut pending = Vec::with_capacity(indices.len());
-            for &index in &indices {
+            let mut requests = Vec::with_capacity(indices.len());
+            for index in indices {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 pending.push(Some(tx));
                 batched_admissions.insert(index, rx);
+                requests.push(scatter_request(std::mem::take(&mut subs[index])));
             }
-            let requests: Vec<_> = group.into_iter().map(|(_, req)| req).collect();
             let batch_client = self.scatter_batch.clone();
             let generate_client = prefill.client.clone();
             let namespace = namespace.to_string();
@@ -947,18 +948,19 @@ impl
             .into_iter()
             .enumerate()
             .filter(|(i, _)| pic_combine[*i]["inline_local"] != true)
-            .map(|(i, (seg_tokens, extra_args))| {
+            .map(|(i, segment)| {
+                if let Some(admission) = batched_admissions.remove(&i) {
+                    return spawn_admission_owner(
+                        request_reservations.clone(),
+                        self.state.clone(),
+                        i,
+                        async move { admission.await.unwrap_or(AdmissionOutcome::Unknown) },
+                    );
+                }
                 let holder = assignment.per_seg_holder[i];
-                let mut sub_req = req.clone();
-                sub_req.token_ids = seg_tokens.into();
-                sub_req.extra_args = Some(extra_args);
-                let sub = Context::new(sub_req);
+                let sub = Context::new(scatter_request(segment));
                 let prefill = prefill.clone();
-                let batch = batched_admissions.remove(&i);
                 let admission = async move {
-                    if let Some(admission) = batch {
-                        return admission.await.unwrap_or(AdmissionOutcome::Unknown);
-                    }
                     match tokio::time::timeout(SCATTER_ADMISSION_TIMEOUT, async {
                         let mut stream = prefill.direct(sub, holder).await?;
                         let Some(ack) = stream.next().await else {
@@ -1017,6 +1019,7 @@ impl
         // and self-classifies its reservation inside spawn_admission_owner — the
         // reservation ledger stays fully intact without the join_all barrier.
         drop(admission_handles);
+        req.extra_args = combine_args;
 
         // Publish an optimistic placement for EVERY planned scattered leg at
         // dispatch time so concurrent misses reuse the in-flight holder. The short
