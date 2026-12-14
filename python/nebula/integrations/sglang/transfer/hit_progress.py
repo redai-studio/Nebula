@@ -236,6 +236,7 @@ class HitProgress:
             if indices is None or indices.dtype != torch.int64 or not indices.is_contiguous():
                 indices = torch.empty(slots.numel(), dtype=torch.int64, device='cpu', pin_memory=True)
                 indices.copy_(slots, non_blocking=True)
+                ready_event = None  # This new D2H is later than the original forward.
             retained.append(indices)
             index_ptr = indices.data_ptr()
         if ready_event is None and device:

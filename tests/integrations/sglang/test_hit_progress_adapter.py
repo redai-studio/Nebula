@@ -80,6 +80,28 @@ def _bare_runtime(runtime_module):
     return runtime
 
 
+@pytest.mark.parametrize("direct", [True, False])
+def test_publication_waits_for_last_index_writer(runtime_module, monkeypatch, direct):
+    import numpy as np
+    calls = []
+    event = NS(cuda_event=77)
+    later = NS(cuda_event=88, record=lambda stream: calls.append("record"))
+    indices = NS(dtype="int64", is_contiguous=lambda: direct, data_ptr=lambda: 500)
+    copy = NS(data_ptr=lambda: 600, copy_=lambda *a, **k: calls.append("copy"))
+    monkeypatch.setitem(sys.modules, "torch", NS(
+        cuda=NS(Event=lambda: later, current_stream=lambda: object()),
+        int64="int64", empty=lambda *a, **k: copy))
+    slots = NS(device=NS(type="cuda"), data_ptr=lambda: 100, numel=lambda: 2,
+               _pic_xfer_indices_cpu=indices)
+    entry = NS(seg_hash=b"k"*16, full_kv_slots=slots, mamba_state_slot=None,
+               token_ids=NS(numpy=lambda: np.array([1, 2], dtype=np.int32)))
+    runtime = _bare_runtime(runtime_module)
+    runtime.lib = NS(nb_hit_publish=lambda *args: calls.append((args[5], args[-1])) or 1)
+    assert runtime.publish(entry, ready_event=event)
+    assert calls == ([(500, 77)] if direct else ["copy", "record", (600, 88)])
+    assert runtime.records[id(entry)]["event"] is (event if direct else later)
+
+
 def test_pin_snapshot_filters_generations_and_reads_fresh_state(runtime_module):
     runtime = _bare_runtime(runtime_module)
     runtime.records = {11: dict(generation=3), 22: dict(generation=4)}

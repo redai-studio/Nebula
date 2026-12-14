@@ -81,6 +81,51 @@ def _scheduler():
               result_queue=deque(), disagg_prefill_inflight_queue=[], process_batch_result=Mock())
 
 
+@pytest.mark.parametrize("case", ["ok", "tp", "abort", "delayed", "retry", "postcopy",
+                                  "missing", "other_rank", "partial", "host", "unrecorded"])
+def test_scatter_publication_fence_is_local_to_completed_result(methods, case):
+    _, _, mode, parallel = methods
+    parallel.tp_size = 2 if case == "tp" else 1
+    parallel.dcp_size = 1
+    event = NS(cuda_event=0 if case == "unrecorded" else 7, device="cuda:0")
+    result = NS(copy_done=event, delay_sample_func=object() if case == "delayed" else None)
+    indices = NS(device=NS(type="cpu"), numel=lambda: 2)
+    slots = NS(device="cuda:1" if case == "other_rank" else "cuda:0", is_cuda=True,
+               numel=lambda: 2, _pic_xfer_indices_cpu=None if case == "missing" else indices)
+    req = _req("cold")
+    req.is_pic_combine = False
+    req.pic_scatter_single_seg = True
+    req.extend_batch_idx = 2 if case == "retry" else 1
+    req.pending_bootstrap = False
+    req._pic_independent_compile_spans = set() if case == "partial" else {(0, 2)}
+    req.pic_miss_segment_slots = {(0, 2): (None, slots, None)}
+    scheduler = _scheduler()
+    scheduler._pic_hit_progress = object()
+    scheduler.enable_overlap = True
+    scheduler.tree_cache = NS(_hicache_controller=object() if case == "host" else None,
+        mamba_allocator=None, algorithm=NS(name="epic", settings=NS(position_correction=case != "postcopy")))
+
+    def retire(batch, result):
+        assert getattr(slots, "_pic_scatter_ready", None) is (
+            event if case in ("ok", "tp", "abort") else None)
+        if case == "abort":
+            raise RuntimeError("failed retirement")
+        return True
+
+    path = Path(__file__).resolve().parents[3] / "python/nebula/integrations/sglang/serving/scheduler.py"
+    process = _method(path, "NebulaSchedulerMixin", "process_batch_result_disagg_prefill",
+                      {"get_parallel": lambda: parallel,
+                       "super": lambda: NS(process_batch_result_disagg_prefill=retire)})
+    batch = _batch(req, mode)
+    batch.reqs.append(_req("combine"))
+    if case == "abort":
+        with pytest.raises(RuntimeError, match="failed retirement"):
+            process(scheduler, batch, result)
+    else:
+        assert process(scheduler, batch, result)
+    assert not hasattr(slots, "_pic_scatter_ready")
+
+
 def test_ready_final_combine_retires_fifo_once(methods):
     helper, _, mode, _ = methods
     old = _batch(_req("old"), mode)

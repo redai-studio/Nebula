@@ -253,6 +253,49 @@ class NebulaSchedulerMixin:
                 return super().maybe_send_cached_prefix_chunk(req)
         return super().maybe_send_cached_prefix_chunk(req)
 
+    def process_batch_result_disagg_prefill(self, batch, result):
+        retire = super().process_batch_result_disagg_prefill
+        if not getattr(self, "_pic_hit_progress", None) or not self.enable_overlap:
+            return retire(batch, result)
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        event = result.copy_done
+        cache = getattr(self.tree_cache, "pic", self.tree_cache)
+        parallel = get_parallel()
+        if (batch.forward_mode != ForwardMode.EXTEND or result.delay_sample_func is not None
+                or not getattr(event, "cuda_event", None) or not self.spec_algorithm.is_none()
+                or parallel.pp_size != 1 or parallel.attn_cp_size != 1 or parallel.dcp_size != 1
+                or cache._hicache_controller is not None or cache.mamba_allocator is not None
+                or cache.algorithm.name != "epic" or not cache.algorithm.settings.position_correction):
+            return retire(batch, result)
+
+        # Schedule-stream index D2H -> forward on public slots -> this rank's
+        # result copy. Native retirement joins it before checkpointing.
+        marked = []
+        try:
+            for req in batch.reqs:
+                if (not getattr(req, "pic_scatter_single_seg", False) or req.pending_bootstrap
+                        or req.inflight_middle_chunks or req.extend_batch_idx != 1
+                        or req.extend_end != len(req.origin_input_ids)):
+                    continue
+                span = (0, req.extend_end)
+                if span not in getattr(req, "_pic_independent_compile_spans", ()):
+                    continue
+                record = (getattr(req, "pic_miss_segment_slots", None) or {}).get(span)
+                if record is None:
+                    continue
+                _, slots, state = record
+                indices = getattr(slots, "_pic_xfer_indices_cpu", None)
+                if (state is None and indices is not None and indices.device.type == "cpu"
+                        and indices.numel() == slots.numel() == req.extend_end
+                        and slots.is_cuda and slots.device == event.device):
+                    slots._pic_scatter_ready = event
+                    marked.append(slots)
+            return retire(batch, result)
+        finally:
+            for slots in marked:
+                del slots._pic_scatter_ready
+
     def _pic_process_ready_final_result(self, next_batch=None):
         # With a younger result, its delayed sampling still owns the loop locals.
         parallel = get_parallel()

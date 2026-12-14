@@ -1385,7 +1385,9 @@ class PICache(BasePrefixCache):
         # Host backup is dormant unless hierarchical; reuse counts remain active.
         if retained:
             self._pic_inc_hit_count(entry)
-        self._pic_publish_ready(entry)
+        # Native DMA uses the pre-forward CPU indices, never the cloned GPU slot list.
+        event = None if is_replica else getattr(full_kv_slots, "_pic_scatter_ready", None)
+        self._pic_publish_ready(entry, ready_event=event)
         return entry
 
     def inject_received_segment(self, seg_hash, token_ids, full_kv_slots, mamba_state_slot):
