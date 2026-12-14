@@ -295,7 +295,8 @@ def classify_local_combine(cache, req, matched):
 def prealloc_and_push_handles(scheduler, req):
     """Combine side, on combine-request arrival (before self forward): batch
     pre-allocate every remote destination, then dispatch all handles atomically.
-    Local legs take a request-owned cache hold but allocate no transfer target."""
+    Local legs take a request-owned cache hold but allocate no transfer target.
+    Return the allocated remote keys for polling while the combine is parked."""
     pic_combine = getattr(req, "pic_combine", None)
     if not pic_combine:
         return
@@ -609,6 +610,7 @@ def prealloc_and_push_handles(scheduler, req):
             for h in handles:
                 h["home_tp_rank"] = home_tp_rank
             _dispatch_envelope(scheduler, target_instance_id, handles)
+    return allocated_keys if not allocation_failed else None
 
 
 def combine_gate_hashes(req):
@@ -1249,10 +1251,11 @@ def _try_release_combines(scheduler, *, periodic=False, local_publish=False):
         scheduler._pic_combine_next_check = now + 0.1
     cp = getattr(scheduler, "attn_cp_cpu_group", None)
     # Every CP rank must participate in the takeover vote.
-    check_remote = local_publish and not (
+    single_rank = not (
         cp is not None and torch.distributed.is_initialized()
         and torch.distributed.get_world_size(cp) > 1
     )
+    check_remote = local_publish and single_rank
     terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
     manager = _get_manager(scheduler)
     for entry in list(parked):
@@ -1299,12 +1302,18 @@ def _try_release_combines(scheduler, *, periodic=False, local_publish=False):
                         quarantine=True,
                     )
 
-        # A local publication may satisfy another room's remote hash. Check
-        # live entries in order, but skip scanning both home queues while
-        # any required remote hash is absent. The full release gate still runs.
-        if not check_remote or all(
+        # A destination still owned by this request vetoes both takeover and
+        # release, even when another request has published the same hash.
+        # The allocation list only shrinks. Always recheck the full gate once
+        # the last WRITE leaves pending, including after terminal fallback.
+        writes = entry.get("write_keys") if single_rank else None
+        if writes:
+            pending = scheduler._pic_scatter_pending
+            while writes and writes[-1] not in pending:
+                writes.pop()
+        if not writes and (not check_remote or all(
             h in scheduler.tree_cache._entries for h in _remote_gate_hashes(req)
-        ):
+        )):
             take_over_home_cold(scheduler, entry)
         room = getattr(req, "bootstrap_room", None)
         if room is not None and manager.is_room_aborted(room):
@@ -1331,7 +1340,7 @@ def _try_release_combines(scheduler, *, periodic=False, local_publish=False):
                     abort_message="PIC scatter timed out waiting for segments",
                 ),
             )
-        elif combine_ready(scheduler, req, entry["hashes"]):
+        elif not writes and combine_ready(scheduler, req, entry["hashes"]):
             _release_parked_entry(scheduler, parked, entry)
 
 

@@ -621,7 +621,7 @@ class NebulaSchedulerMixin:
         if owns_frontier:
             pic._pic_prealloc_frontier = True
         try:
-            prealloc_and_push_handles(self, req)
+            write_keys = prealloc_and_push_handles(self, req)
         except BaseException:
             if isinstance(self.tree_cache, UniCache):
                 self.tree_cache.release_combine_prefix(req)
@@ -663,6 +663,7 @@ class NebulaSchedulerMixin:
                     # Rank-invariant snapshot for the TP>1 lockstep reduce
                     # width (see _release_combines_lockstep).
                     "combine_keys": orig_combine_keys,
+                    "write_keys": write_keys,
                     # Short per-leg data deadline: a still-missing gated leg
                     # falls back to LOCAL RECOMPUTE past this (barrier-less
                     # safety). The longer `deadline` below stays the hard

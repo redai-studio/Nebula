@@ -27,6 +27,7 @@ def test_data_deadline_retains_fallback_and_hard_abort(monkeypatch, now, wait, a
     )
     entry = {
         "req": req,
+        "write_keys": [key],
         "hashes": [b"segment"],
         "data_deadline": 300.0,
         "deadline": 600.0,
@@ -83,3 +84,33 @@ def test_local_publish_rechecks_other_rooms_without_skipping_writes(monkeypatch,
     scheduler._pic_scatter_pending.clear()
     sx.maybe_push_after_prefill(source, scheduler, seg_hash=b"shared")
     assert votes[-1] == 0 and not scheduler._pic_combine_parked
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_parked_writes_keep_ordered_release_and_cp_votes(monkeypatch, cp_size):
+    keys = [(7, 0), (8, 1)]
+    req = SimpleNamespace(pic_combine=[dict(room=k[0], seg_index=k[1]) for k in keys],
+                          _pic_combine_seg_hashes={0: b"x", 1: b"y"})
+    entry = dict(req=req, hashes=[b"x", b"y"], deadline=float("inf"), write_keys=keys.copy())
+    scheduler = SimpleNamespace(
+        attn_cp_cpu_group="cp", tree_cache=SimpleNamespace(_entries={b"x": 1, b"y": 2}),
+        _pic_combine_parked=[entry], _pic_scatter_pending=dict.fromkeys(keys),
+    )
+    checks = []
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: cp_size)
+    monkeypatch.setattr(sx, "_get_manager", lambda _: None)
+    monkeypatch.setattr(sx, "take_over_home_cold", lambda *_: checks.append(True))
+    monkeypatch.setattr(sx, "_release_parked_entry", lambda _, parked, e: parked.remove(e))
+    # Another request already supplied the same hashes. Both writes still matter.
+    for key in reversed(keys):
+        sx._try_release_combines(scheduler)
+        assert scheduler._pic_combine_parked
+        del scheduler._pic_scatter_pending[key]
+    assert len(checks) == (0 if cp_size == 1 else 2)
+    del scheduler.tree_cache._entries[b"x"]
+    sx._try_release_combines(scheduler)
+    assert scheduler._pic_combine_parked
+    scheduler.tree_cache._entries[b"x"] = 1
+    sx._try_release_combines(scheduler)
+    assert not scheduler._pic_combine_parked
