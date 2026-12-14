@@ -7,7 +7,7 @@ import torch
 
 from sglang.srt.mem_cache.allocation import alloc_req_slots, alloc_token_slots
 from sglang.srt.runtime_context import get_parallel, get_server_args
-from sglang.srt.utils.common import async_d2h
+from sglang.srt.utils.common import async_d2h, is_pin_memory_available
 
 from nebula.algorithms.interface import FullAttentionPIC
 from nebula.integrations.sglang.cache.prefix_keys import RADIX_PREFIX_SEG0_HASH
@@ -154,6 +154,37 @@ def alloc_for_extend(batch):
     return result
 
 
+def _scatter_runs(batch, requirements, rows):
+    """Adjacent cold scatter rows have the same layout in both slot ranges."""
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+    pool = batch.req_to_token_pool
+    if type(pool) is not ReqToTokenPool or len(set(rows)) != len(rows):
+        return {}
+    table = pool.req_to_token
+    if (not table.is_contiguous() or table.dtype != torch.int32
+            or batch.seq_lens.device != table.device
+            or not all(0 < row < table.shape[0] for row in rows)):
+        return {}
+    runs = {}
+    lengths = []
+    width = table.shape[1]
+    for i, (req, storage, n) in enumerate(zip(batch.reqs, requirements, batch.seq_lens_cpu.tolist())):
+        miss = storage.misses[0] if len(storage.misses) == 1 else None
+        if (getattr(req, "pic_scatter_single_seg", False) and not storage.hits
+                and miss and miss.private and miss.public and not miss.state
+                and not miss.temporary_tokens and miss.start == 0 and miss.end == n
+                and 0 < n <= width):
+            lengths.append(n)
+        else:
+            if len(lengths) >= 16:
+                runs[i - len(lengths)] = lengths
+            lengths = []
+    if len(lengths) >= 16:
+        runs[len(rows) - len(lengths)] = lengths
+    return runs
+
+
 def pic_alloc_for_extend(batch, requirements):
     """Allocate request KV, publishable segment KV, and workspace from one allocator.
 
@@ -168,7 +199,9 @@ def pic_alloc_for_extend(batch, requirements):
     req_pool_indices = alloc_req_slots(
         batch.req_to_token_pool, batch.reqs, full_cache
     )
-    req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
+    req_pool_indices_cpu = torch.tensor(
+        req_pool_indices, dtype=torch.int64, pin_memory=is_pin_memory_available(device)
+    )
     req_pool_indices_device = req_pool_indices_cpu.to(device, non_blocking=True)
 
     total_private = sum(m.end - m.start for r in requirements for m in r.misses if m.private)
@@ -192,8 +225,14 @@ def pic_alloc_for_extend(batch, requirements):
     workspace_slots = all_slots[total_private + total_public + total_hit:]
 
     mamba_pool = getattr(batch.req_to_token_pool, "mamba_allocator", None)
+    runs = {}
+    if (len(requirements) >= 16 and pic_publish_slots_cpu is not None
+            and mamba_pool is None and all_slots.is_contiguous()
+            and all_slots.ndim == 1 and all_slots.dtype == torch.int64):
+        runs = _scatter_runs(batch, requirements, req_pool_indices)
     private_cursor = public_cursor = hit_cursor = temporary_cursor = total_mamba = 0
-    for req, req_idx, storage in zip(batch.reqs, req_pool_indices, requirements):
+    run_end = 0
+    for i, (req, req_idx, storage) in enumerate(zip(batch.reqs, req_pool_indices, requirements)):
         req.pic_miss_segment_slots = {}
         req.pic_segment_workspace = {}
         req.pic_owned_hit_slots = {}
@@ -201,6 +240,37 @@ def pic_alloc_for_extend(batch, requirements):
         req.pic_settled_miss_segments = set()
         req.pic_inflight_tokens = 0
         req.pic_inflight_mamba = 0
+        if i in runs:
+            from sglang.kernels.ops.memory.common import write_req_to_token_pool_triton
+
+            lengths = runs[i]
+            count = sum(lengths)
+            run_end = i + len(lengths)
+            private_range = slice(private_cursor, private_cursor + count)
+            public_range = slice(public_cursor, public_cursor + count)
+            # Keep only the compact request-owned buffers, never allocator views.
+            src = request_miss_slots[private_range].clone()
+            packed = zip(
+                src.split(lengths),
+                pic_publish_slots[public_range].clone().split(lengths),
+                pic_publish_slots_cpu[public_range].split(lengths),
+            )
+            table = batch.req_to_token_pool.req_to_token
+            sizes = batch.seq_lens[i:run_end]
+            zeros = torch.zeros_like(sizes)
+            write_req_to_token_pool_triton[(len(lengths),)](
+                table, req_pool_indices_device[i:run_end], zeros, zeros,
+                sizes, sizes, src, table.shape[1]
+            )
+            private_cursor += count
+            public_cursor += count
+        if i < run_end:
+            private, public, cpu = next(packed)
+            public._pic_xfer_indices_cpu = cpu
+            end = storage.misses[0].end
+            req.pic_miss_segment_slots[(0, end)] = (private, public, None)
+            req.pic_inflight_tokens = 2 * end
+            continue
         for hit in storage.hits:
             start, end = hit.start, hit.end
             n = end - start
