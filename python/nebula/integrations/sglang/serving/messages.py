@@ -64,6 +64,7 @@ class PicScatterHandleFields:
     dst_gpu_id: int = 0
     # Private bootstrap only. These read-only ranges lie outside logical KV.
     probe_guards: List[int] = field(default_factory=list)
+    pd_bootstrap_addrs: List[str] = field(default_factory=list)
 
 
 @dataclass

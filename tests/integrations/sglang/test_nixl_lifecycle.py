@@ -331,3 +331,62 @@ def test_private_guard_keeps_logical_slot_count(monkeypatch, guarded):
         manager.register_buffer_to_engine()
     assert seen == ([[4352, 4352]] if guarded else [lengths])
     assert manager.kv_args.kv_data_lens is lengths
+
+
+def test_decode_preconnect_stops_before_normal_notification_progress():
+    manager = _manager()
+    manager.disaggregation_mode = DisaggregationMode.DECODE
+    manager._pd_stop = threading.Event()
+    manager._pd_until = float("inf")
+    manager._pd_next = 0
+    manager.update_transfer_status = MagicMock()
+    assert manager.progress_connect()
+    manager.update_status(123, KVPoll.Bootstrapping)
+    assert not manager.progress_connect()
+    assert not manager.connect_prefills(["unreachable"])
+    manager.update_transfer_status.assert_called_once_with()
+    assert manager.request_status == {123: KVPoll.Bootstrapping}
+
+
+@pytest.mark.parametrize("tail", [0, 255, 256, 257])
+def test_pd_read_uses_decoder_geometry_and_only_private_destinations(tail):
+    manager = _manager()
+    manager._pd_lock = threading.Lock()
+    manager._pd_lock.acquire()
+    manager._pd_stop = threading.Event()
+    manager._pd_read = None
+    manager._pic_guard_ready = SimpleNamespace(query=lambda: True)
+    manager._pic_guard_scratch = ([None, SimpleNamespace(data_ptr=lambda: 40960)], object())
+    manager.kv_args = SimpleNamespace(gpu_id=0, kv_data_lens=[16384, 16384])
+    agent = manager.agent = MagicMock()
+    agent.get_xfer_descs.side_effect = lambda rows, kind: rows
+    agent.check_remote_metadata.side_effect = lambda peer, rows: all(
+        any(base <= p and p + n <= base + 4096 + tail for base in (8192, 16384))
+        for p, n, gpu in rows)
+    agent.check_xfer_state.return_value = "DONE"
+    info = SimpleNamespace(agent_name="decoder", gpu_id=3, dst_num_slots=8,
+                           dst_kv_item_lens=[512, 512], dst_kv_ptrs=[8192, 16384])
+    manager._read_decoder(info)
+    assert not manager._pd_lock.locked()
+    if tail != 256:
+        agent.initialize_xfer.assert_not_called()
+        agent.transfer.assert_not_called()
+        return
+    agent.initialize_xfer.assert_called_once_with(
+        "READ", [(40960, 256, 0), (41216, 256, 0)], [(12288, 256, 3), (20480, 256, 3)],
+        "decoder", b"")
+    agent.release_xfer_handle.assert_called_once_with(agent.initialize_xfer.return_value)
+
+
+def test_pd_registration_socket_never_enters_the_request_pool():
+    import zmq
+    from nebula.integrations.sglang.transfer.nixl import _Registration
+
+    with _Registration._ctx.socket(zmq.PULL) as target:
+        endpoint = "inproc://pd-registration"
+        target.bind(endpoint)
+        sock, scope = _Registration._connect(endpoint)
+        with scope:
+            assert endpoint not in _Registration._socket_cache
+            sock.send(b"registration")
+        assert sock.closed and target.poll(500) and target.recv() == b"registration"

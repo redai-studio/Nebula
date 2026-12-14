@@ -1775,14 +1775,8 @@ def _remote_agent(scheduler, mgr, metadata):
     return peer
 
 
-def _read_peer_guards(scheduler, mgr, peer, request):
-    guards = getattr(request, "probe_guards", ())
-    if not guards or not getattr(mgr, "_pic_guard_slots", None):
-        return
-    lengths = mgr.kv_args.kv_data_lens
-    if len(guards) != len(lengths) or not mgr._pic_guard_ready.query():
-        return
-    agent, gpu, width = mgr.agent, request.dst_gpu_id, PEER_GUARD_BYTES
+def _prepare_guard_read(mgr, peer, gpu, guards, lengths, slot):
+    agent, width = mgr.agent, PEER_GUARD_BYTES
     # Require each guard at a registration's end. A shifted pointer into
     # regular KV either lacks the necessary prefix or still has a suffix.
     if any(p <= n for p, n in zip(guards, lengths)):
@@ -1794,12 +1788,22 @@ def _read_peer_guards(scheduler, mgr, peer, request):
            for p in guards):
         return
 
-    slot = mgr._pic_guard_slots[-1]
     dst = mgr._pic_guard_scratch[0][slot].data_ptr()
     local = [(dst + i * width, width, int(mgr.kv_args.gpu_id)) for i in range(len(guards))]
     remote = [(p, width, gpu) for p in guards]
-    handle = agent.initialize_xfer("READ", agent.get_xfer_descs(local, "VRAM"),
-                                   agent.get_xfer_descs(remote, "VRAM"), peer, b"")
+    return agent.initialize_xfer("READ", agent.get_xfer_descs(local, "VRAM"),
+                                 agent.get_xfer_descs(remote, "VRAM"), peer, b"")
+
+
+def _read_peer_guards(scheduler, mgr, peer, request):
+    guards = getattr(request, "probe_guards", ())
+    if not guards or not getattr(mgr, "_pic_guard_slots", None):
+        return
+    lengths = mgr.kv_args.kv_data_lens
+    if len(guards) != len(lengths) or not mgr._pic_guard_ready.query():
+        return
+    slot = mgr._pic_guard_slots[-1]
+    handle = _prepare_guard_read(mgr, peer, request.dst_gpu_id, guards, lengths, slot)
     if not handle:
         return
     # Retain the handle and private destination even if posting raises after DMA.
@@ -1807,7 +1811,7 @@ def _read_peer_guards(scheduler, mgr, peer, request):
         (mgr, handle, slot, request.agent_meta_b64, peer)
     )
     mgr._pic_guard_slots.pop()
-    agent.transfer(handle)
+    mgr.agent.transfer(handle)
     return guards
 
 

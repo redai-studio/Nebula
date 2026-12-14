@@ -524,7 +524,19 @@ class NebulaSchedulerMixin:
         self._pic_hit_retire.append((req, seg_hash))
         return True
 
+    def process_decode_queue(self):
+        # Decode has no NIXL progress thread. Keep exactly one consumer:
+        # the scheduler's normal notification path, even while idle at startup.
+        if getattr(self, "_pd_connecting", None) and not self._pd_connecting.progress_connect():
+            self._pd_connecting = None
+        return super().process_decode_queue()
+
     def handle_pic_scatter_handle(self, recv_req: PicScatterHandleReq) -> None:
+        if recv_req.room == -2:  # Local IPC only; peer RPC rejects negative rooms.
+            manager = getattr(self.disagg_decode_prealloc_queue, "kv_manager", None)
+            if hasattr(manager, "connect_prefills") and manager.connect_prefills(recv_req.pd_bootstrap_addrs):
+                self._pd_connecting = manager
+            return None
         # A source rank's terminal ACK fences only its matching destination shard.
         if (
             recv_req.home_tp_rank is not None

@@ -11,6 +11,7 @@ import logging
 import os
 import secrets
 import threading
+from ipaddress import ip_address
 from typing import Any, Dict, Tuple
 
 from dynamo._core import EventPublisher
@@ -31,6 +32,49 @@ logger = logging.getLogger(__name__)
 _PIC_BRIDGE_ACK_TIMEOUT_S = 2.0
 _PIC_BRIDGE_RETRY_DELAY_S = 0.05
 _PIC_ORIGIN_GC_INTERVAL_S = 1.0
+
+
+def _prefill_addresses(cards, active, model, source):
+    """Use only live, same-model prefill cards from the local namespace."""
+    for worker, payload in cards.items():
+        try:
+            card = json.loads(payload)
+            if (int(worker) not in active or card["worker_type"] != "prefill"
+                    or card["display_name"] != model or (card.get("source_path") or model) != source):
+                continue
+            endpoint = card["runtime_config"]["disaggregated_endpoint"]
+            port = endpoint["bootstrap_port"]
+            ip = ip_address(endpoint["bootstrap_host"].strip("[]"))
+            if ip.is_unspecified or ip.is_multicast or type(port) is not int or not 0 < port < 65536:
+                continue
+            yield f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+
+
+async def _connect_prefills(runtime, namespace, model, source, manager):
+    from dynamo.llm import FpmEventSubscriber
+    from sglang.srt.managers.io_struct import PicScatterHandleReq
+
+    endpoint = runtime.endpoint(f"{namespace}.prefill.generate")
+    peers = await endpoint.client()
+    subscriber = FpmEventSubscriber(endpoint)
+    try:
+        subscriber.start_tracking()
+        # One startup snapshot. Late joiners use the native on-demand path.
+        for _ in range(40):
+            await asyncio.sleep(0.25)
+            addresses = set(_prefill_addresses(
+                subscriber.get_model_cards(), set(peers.instance_ids()), model, source,
+            ))
+            if addresses:
+                manager.auto_create_handle_loop()
+                await manager._async_dispatch_to_scheduler(PicScatterHandleReq(
+                    room=-2, seg_index=0, pd_bootstrap_addrs=sorted(addresses),
+                ))
+                return
+    finally:
+        subscriber.shutdown()
 
 
 def _pic_scatter_route(namespace: str) -> str:
@@ -945,6 +989,14 @@ class PicWorkerMixin:
 
             if is_pic_enabled(server):
                 _install_peer_setup()
+        elif (getattr(server, "disaggregation_mode", None) == "decode"
+              and server.disaggregation_transfer_backend == "nixl"
+              and server.dp_size == server.pp_size == server.attn_cp_size == server.tp_size == 1):
+            self._pic_bootstrap_task = _spawn_pic_bg(_connect_prefills(
+                runtime, ns, server.served_model_name or server.model_path,
+                getattr(self.config.dynamo_args, "model_source_uri", None) or server.model_path,
+                self.engine.tokenizer_manager,
+            ))
 
 
 class PicPrefillMixin:

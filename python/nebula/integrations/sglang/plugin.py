@@ -155,9 +155,10 @@ def _allocate_peer_guards(original, pool):
     if type(pool) is not MHATokenToKVPool or pool.kv_cache_layout != "nhd" or pool.page_size != 1:
         return original(pool)
     try:
-        enabled = (is_pic_enabled(get_server_args())
-                   and get_disagg().disaggregation_mode == "prefill"
-                   and get_disagg().disaggregation_transfer_backend == "nixl")
+        mode = get_disagg().disaggregation_mode
+        enabled = (get_disagg().disaggregation_transfer_backend == "nixl" and (
+            (mode == "prefill" and is_pic_enabled(get_server_args()))
+            or (mode == "decode" and get_server_args().tp_size == 1)))
     except (ValueError, AttributeError):
         enabled = False
     if not enabled:

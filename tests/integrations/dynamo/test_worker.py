@@ -64,6 +64,17 @@ async def test_scatter_batch_preserves_individual_admission_and_failures():
     assert started == []
 
 
+def test_pd_discovery_requires_live_matching_prefill_and_valid_endpoint():
+    def card(role="prefill", model="m", source="s", port=1234):
+        return json.dumps(dict(worker_type=role, display_name=model, source_path=source,
+                               runtime_config=dict(disaggregated_endpoint=dict(
+                                   bootstrap_host="2001:db8::1", bootstrap_port=port))))
+
+    cards = {"1": card(), "2": card(role="decode"), "3": card(model="other"),
+             "4": card(source="other"), "5": card(port=False), "6": "{}", "7": card(port=4321)}
+    assert list(pic_worker._prefill_addresses(cards, set(range(1, 7)), "m", "s")) == ["[2001:db8::1]:1234"]
+
+
 def test_namespace_qualified_pic_route_is_distinct_and_consistent():
     assert (
         pic_worker._pic_scatter_route("tenant-a_1")
