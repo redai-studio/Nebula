@@ -2264,7 +2264,7 @@ def pic_scatter_retire(scheduler, req, seg_hash, *, recomputed: bool):
     from sglang.srt.managers.schedule_batch import FINISH_LENGTH
     from sglang.srt.mem_cache.common import release_kv_cache
 
-    emit_pic_compute_done_once(scheduler, req)
+    done = emit_pic_compute_done_once(scheduler, req)
 
     # Record ground-truth hit/miss for this segment so the combine engine can
     # bill cached_tokens correctly (exclude segments this request recomputed).
@@ -2309,7 +2309,24 @@ def pic_scatter_retire(scheduler, req, seg_hash, *, recomputed: bool):
             release_segment_lock(scheduler.tree_cache, ent)
     req.finished_reason = FINISH_LENGTH(length=0)
     req._pic_home_retired = True
-    scheduler.output_streamer.stream_output([req], req.return_logprob)
+    streamer = scheduler.output_streamer
+    if (done and getattr(req, "pic_retire_only", False) and not req.return_logprob
+            and not req.return_sampling_mask and req.beam_group is None
+            and not req.return_hidden_states and not req.return_routed_experts
+            and not req.return_indexer_topk and not req.return_pooled_hidden_states
+            and streamer.spec_algorithm.is_none()
+            and not streamer.has_additional_customized_info and streamer.rust_server is None):
+        # The RPC already returned at admission. Finish via that request's queued
+        # compute event only after normal transfer submission and KV release.
+        assert not req.finished_output
+        req.finished_output = True
+        if req.finished_len is None:
+            req.finished_len = len(req.output_ids)
+        done.retired = (req.rid, len(req.origin_input_ids), len(req.output_ids_through_stop),
+                        req.cached_tokens, streamer.get_cached_tokens_details(req))
+        streamer._maybe_log_time_stats(req=req)
+        return
+    streamer.stream_output([req], req.return_logprob)
 
 
 def pic_combine_cached_tokens(scheduler, req):

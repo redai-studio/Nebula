@@ -102,3 +102,44 @@ def test_retire_without_load_metadata_emits_no_load_event(monkeypatch):
     sx.pic_scatter_retire(sched, req, seg_hash, recomputed=False)
 
     assert sched._pic_out_queue == []
+
+
+def test_dispatch_only_completion_preserves_metrics_and_owner(monkeypatch):
+    import msgspec
+    from unittest.mock import Mock
+    from nebula.integrations.sglang.serving.messages import PicControlBatchOut
+    from nebula.integrations.sglang.serving.tokenizer_manager import PicTokenizerMixin
+
+    key = segment_hash([1, 2, 3])
+    sched, req = _Sched(_Entry(), key), _Req()
+    vars(req).update(pic_retire_only=True, return_sampling_mask=False, beam_group=None,
+                     return_hidden_states=False, return_routed_experts=False,
+                     return_indexer_topk=False, return_pooled_hidden_states=False,
+                     finished_output=False, finished_len=None, output_ids=[2],
+                     output_ids_through_stop=[2], cached_tokens=1, log_metrics=True)
+    vars(sched.output_streamer).update(
+        has_additional_customized_info=False, rust_server=None,
+        spec_algorithm=types.SimpleNamespace(is_none=lambda: True),
+        get_cached_tokens_details=lambda r: {"device": 1}, _maybe_log_time_stats=Mock(),
+    )
+    monkeypatch.setattr(sx, "maybe_push_after_prefill", lambda *args, **kw: None)
+    sx.pic_scatter_retire(sched, req, key, recomputed=False)
+    assert req.finished_output and not sched.streamed
+    payload = msgspec.msgpack.encode(PicControlBatchOut(sched._pic_out_queue))
+    batch = msgspec.msgpack.decode(payload, type=PicControlBatchOut)
+    manager = PicTokenizerMixin()
+    manager.enable_metrics = True
+    manager.collect_metrics = Mock()
+    manager._release_lora_once = Mock()
+    state = types.SimpleNamespace(obj=req, time_stats=Mock())
+    manager.rid_to_state = {req.rid: state}
+    manager._pic_handle_control(batch)
+    assert state.finished and not manager.rid_to_state
+    manager._release_lora_once.assert_called_once_with(state)
+    _, out, i = manager.collect_metrics.call_args.args
+    assert (out.prompt_tokens[i], out.completion_tokens[i], out.cached_tokens[i]) == (3, 1, 1)
+    assert out.cached_tokens_details[i] == {"device": 1}
+    manager.rid_to_state[req.rid] = types.SimpleNamespace(obj=types.SimpleNamespace(pic_load_meta={}))
+    manager._pic_handle_control(batch)
+    assert req.rid in manager.rid_to_state
+    manager.collect_metrics.assert_called_once()

@@ -148,6 +148,7 @@ def attach_request(req, recv_req, server_args):
     req.pic_scatter_meta = getattr(recv_req, "pic_scatter_meta", None)
     req.pic_combine = getattr(recv_req, "pic_combine", None)
     req.pic_load_meta = getattr(recv_req, "pic_load_meta", None)
+    req.pic_retire_only = getattr(recv_req, "pic_retire_only", False)
 
     req.pic_segment_roles = getattr(recv_req, "pic_segment_roles", None)
     if getattr(req, "pic_segments", None) is not None:

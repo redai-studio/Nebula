@@ -1,6 +1,7 @@
 """TokenizerManager hooks for PIC tokenization and scheduler IPC handoff."""
 
 import asyncio
+from types import SimpleNamespace
 
 from nebula.integrations.sglang.serving.segments import resolve_segment_roles, split_and_tokenize
 
@@ -80,6 +81,12 @@ class PicIPCHandoff:
             if self.dispatch_only and ingress is not None:
                 if await ingress.try_submit(tokenized_obj):
                     return
+                if (getattr(tokenized_obj, "pic_load_meta", None) and manager._pic_out_cb
+                        and "cache_feedback" not in tokenized_obj.pic_load_meta
+                        and manager.tokenizer_ipc_name is None
+                        and not manager.enable_trace and not manager.dump_requests_folder
+                        and not manager.crash_dump_folder and tokenized_obj.http_worker_ipc is None):
+                    tokenized_obj.pic_retire_only = True
             await manager._send_one_request(tokenized_obj)
 
         send_future = asyncio.ensure_future(handoff())
@@ -122,6 +129,23 @@ class PicTokenizerMixin:
             PicControlBatchOut, PicScatterEnvelopeOut, PicResidencyDeltaOut, PicLoadEventOut,
         )):
             return False
+        for item in recv_obj.items if isinstance(recv_obj, PicControlBatchOut) else (recv_obj,):
+            if not isinstance(item, PicLoadEventOut) or item.retired is None:
+                continue
+            rid, prompt, completion, cached, details = item.retired
+            state = self.rid_to_state.get(rid)
+            if state is None or getattr(state.obj, "pic_load_meta", None) != item.pic_load_meta:
+                continue
+            del self.rid_to_state[rid]
+            state.finished = True
+            state.time_stats.set_finished_time()
+            self._release_lora_once(state)
+            if self.enable_metrics and state.obj.log_metrics:
+                self.collect_metrics(state, SimpleNamespace(
+                    prompt_tokens=[prompt], completion_tokens=[completion],
+                    cached_tokens=[cached], cached_tokens_details=[details],
+                    finished_reasons=[{"type": "length"}],
+                ), 0)
         self._pic_out_cb and self._pic_out_cb(recv_obj)
         return True
 

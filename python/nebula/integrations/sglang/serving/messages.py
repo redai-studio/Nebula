@@ -92,6 +92,9 @@ def pic_struct_fields(namespace, field_type=_PicRequestFields):
     else:
         for name in field_type.__annotations__:
             namespace[name] = getattr(field_type, name)
+        # Internal handoff only. Never accept this flag from GenerateReqInput.
+        namespace["__annotations__"]["pic_retire_only"] = bool
+        namespace["pic_retire_only"] = False
 
 
 # PIC C2 sender-escape: the Scheduler subprocess emits this over send_to_tokenizer
@@ -127,6 +130,8 @@ class PicResidencyDeltaOut(msgspec.Struct, tag=True, array_like=True):
 
 class PicLoadEventOut(msgspec.Struct, tag=True, array_like=True):
     pic_load_meta: dict
+    # Completed dispatch-only scatter: rid, prompt, completion, cache count/detail.
+    retired: tuple[str, int, int, int, dict | None] | None = None
 
 
 class PicControlBatchOut(msgspec.Struct, tag=True, array_like=True):

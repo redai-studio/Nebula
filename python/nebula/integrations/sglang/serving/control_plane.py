@@ -62,10 +62,9 @@ def emit_pic_compute_done_once(scheduler, req):
             "pc_end": int(getattr(req, "uni_radix_prefix_len", 0))
             if getattr(req, "uni_used_radix", False) else 0,
         }
-    scheduler.__dict__.setdefault("_pic_out_queue", []).append(
-        PicLoadEventOut(pic_load_meta=meta)
-    )
-    return True
+    event = PicLoadEventOut(pic_load_meta=meta)
+    scheduler.__dict__.setdefault("_pic_out_queue", []).append(event)
+    return event
 
 
 def emit_deferred_pic_compute_done_once(scheduler, req):

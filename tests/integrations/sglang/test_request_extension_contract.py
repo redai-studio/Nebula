@@ -38,6 +38,8 @@ def test_request_types_retain_fields_annotations_and_pickle_identity():
         names = ([f.name for f in fields(cls)] if cls is GenerateReqInput
                  else list(cls.__struct_fields__))
         pic_fields = list(pic_request_values(object()))
+        if cls is TokenizedGenerateReqInput:
+            assert names.pop() == "pic_retire_only"
         assert names[-len(pic_fields):] == pic_fields
         assert set(pic_fields) <= get_type_hints(cls).keys()
     request = GenerateReqInput(
