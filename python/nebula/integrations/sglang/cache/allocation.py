@@ -271,14 +271,38 @@ def pic_alloc_for_extend(batch, requirements):
             req.pic_miss_segment_slots[(0, end)] = (private, public, None)
             req.pic_inflight_tokens = 2 * end
             continue
-        for hit in storage.hits:
+        hits = storage.hits
+        width = 0
+        if len(hits) > 1 and getattr(req, "is_pic_combine", False):
+            from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+            if type(batch.req_to_token_pool) is ReqToTokenPool and request_hit_slots.ndim == 1:
+                width = batch.req_to_token_pool.req_to_token.shape[1]
+        j = 0
+        while j < len(hits):
+            first, hit = j, hits[j]
+            j += 1
             start, end = hit.start, hit.end
-            n = end - start
             if hit.private:
-                # Persisted slot lists must not pin the allocator's backing tensor.
+                # The allocator packs private slot lists in hit order. Copy the
+                # run once, retaining a disjoint view per logical span.
+                while 0 <= start < end <= width and j < len(hits):
+                    following = hits[j]
+                    if (not following.private or following.start != end
+                            or not end < following.end <= width):
+                        break
+                    end = following.end
+                    j += 1
+                n = end - start
                 slots = request_hit_slots[hit_cursor:hit_cursor + n].clone()
                 hit_cursor += n
-                req.pic_owned_hit_slots[(start, end)] = slots
+                if j == first + 1:
+                    req.pic_owned_hit_slots[(start, end)] = slots
+                else:
+                    run = hits[first:j]
+                    parts = slots.split([h.end - h.start for h in run])
+                    for h, part in zip(run, parts):
+                        req.pic_owned_hit_slots[(h.start, h.end)] = part
                 req.pic_inflight_tokens += n
             else:
                 slots = hit.source.to(device)
