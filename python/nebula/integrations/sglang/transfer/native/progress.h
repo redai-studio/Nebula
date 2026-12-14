@@ -16,6 +16,9 @@ int nb_hit_geometry(void* runtime, int kind, const uint64_t* bases,
 // Existing server pic_scatter_timeout_s converted to ns, configured before start.
 int nb_hit_set_timeout(void* runtime, uint64_t timeout_ns);
 int nb_hit_start(void* runtime);
+int nb_hit_peer_scratch(void* runtime, uint64_t dst, uint32_t gpu, uint32_t count, uint32_t width);
+int nb_hit_prime_peer(void* runtime, const char* metadata, uint32_t gpu,
+    const uint64_t* guards, uint32_t count);
 // Seven cumulative/read-only counters: accepted PREPARE, committed hit, remote
 // write job, local claim, terminal success, terminal failure, active lease.
 int nb_hit_stats(void* runtime, uint64_t* counters7);

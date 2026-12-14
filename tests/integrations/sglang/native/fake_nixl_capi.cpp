@@ -22,6 +22,7 @@ struct nixl_capi_xfer_req_s { nixl_capi_agent_t source,target; std::vector<Desc>
 struct nixl_capi_notif_map_s { std::map<std::string,std::vector<std::string>> items; };
 static std::map<std::string,nixl_capi_agent_t> agents;
 static std::map<std::string,int> source_types;
+static std::atomic<int> loads{0}, connections{0}, fail_connect{0};
 static std::atomic<int> blocked_stage{0}, entered_stage{0};
 static void wait_stage(int stage) {
     if(blocked_stage.load()!=stage)return;
@@ -29,6 +30,14 @@ static void wait_stage(int stage) {
     while(blocked_stage.load()==stage)std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 extern "C" {
+int fake_loads() {return loads.load();}
+int fake_connections() {return connections.load();}
+void fake_fail_connect(int value) {fail_connect.store(value);}
+nixl_capi_status_t nixl_capi_agent_make_connection(nixl_capi_agent_t,const char*,nixl_capi_opt_args_t) {
+    const auto status = fail_connect.load() ? NIXL_CAPI_ERROR_BACKEND : NIXL_CAPI_SUCCESS;
+    ++connections;
+    return status;
+}
 void fake_block_stage(int stage) {entered_stage.store(0);blocked_stage.store(stage);}
 int fake_entered_stage() {return entered_stage.load();}
 void fake_unblock_stage() {blocked_stage.store(0);}
@@ -48,7 +57,7 @@ nixl_capi_status_t nixl_capi_register_mem(nixl_capi_agent_t,nixl_capi_reg_dlist_
 nixl_capi_status_t nixl_capi_deregister_mem(nixl_capi_agent_t a,nixl_capi_reg_dlist_t,nixl_capi_opt_args_t) { assert(a->live==0); return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_destroy_reg_dlist(nixl_capi_reg_dlist_t p) { delete p; return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_get_local_md(nixl_capi_agent_t a,void** p,size_t* l) { *l=a->name.size(); *p=malloc(*l); memcpy(*p,a->name.data(),*l); return NIXL_CAPI_SUCCESS; }
-nixl_capi_status_t nixl_capi_load_remote_md(nixl_capi_agent_t,const void* p,size_t l,char** n) { wait_stage(1);auto name=std::string(static_cast<const char*>(p),l); assert(agents.count(name)); *n=strdup(name.c_str()); return NIXL_CAPI_SUCCESS; }
+nixl_capi_status_t nixl_capi_load_remote_md(nixl_capi_agent_t,const void* p,size_t l,char** n) { ++loads;wait_stage(1);auto name=std::string(static_cast<const char*>(p),l); assert(agents.count(name)); *n=strdup(name.c_str()); return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_create_xfer_dlist(nixl_capi_mem_type_t type,nixl_capi_xfer_dlist_t* p) { *p=new nixl_capi_xfer_dlist_s{{},type}; return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_xfer_dlist_add_desc(nixl_capi_xfer_dlist_t p,uintptr_t a,size_t l,uint64_t) { p->descs.push_back({a,l}); return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_destroy_xfer_dlist(nixl_capi_xfer_dlist_t p) { delete p; return NIXL_CAPI_SUCCESS; }
@@ -56,7 +65,15 @@ nixl_capi_status_t nixl_capi_create_opt_args(nixl_capi_opt_args_t* p) { *p=new n
 nixl_capi_status_t nixl_capi_opt_args_set_notif_msg(nixl_capi_opt_args_t p,const void* d,size_t l) { p->notif.assign(static_cast<const char*>(d),l); return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_opt_args_set_has_notif(nixl_capi_opt_args_t p,bool b) { p->enabled=b; return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_destroy_opt_args(nixl_capi_opt_args_t p) { delete p; return NIXL_CAPI_SUCCESS; }
-nixl_capi_status_t nixl_capi_create_xfer_req(nixl_capi_agent_t a,nixl_capi_xfer_op_t op,nixl_capi_xfer_dlist_t s,nixl_capi_xfer_dlist_t t,const char* name,nixl_capi_xfer_req_t* r,nixl_capi_opt_args_t p) { assert(op==NIXL_CAPI_XFER_OP_WRITE); source_types[p->notif]=s->type; *r=new nixl_capi_xfer_req_s{a,agents.at(name),s->descs,t->descs,p->enabled?p->notif:""}; ++a->live; return NIXL_CAPI_SUCCESS; }
+nixl_capi_status_t nixl_capi_create_xfer_req(nixl_capi_agent_t a,nixl_capi_xfer_op_t op,nixl_capi_xfer_dlist_t s,nixl_capi_xfer_dlist_t t,const char* name,nixl_capi_xfer_req_t* r,nixl_capi_opt_args_t p) {
+    if(op==NIXL_CAPI_XFER_OP_READ) {
+        assert(!p->enabled && p->notif.empty());
+        std::swap(s,t);
+    } else {
+        assert(op==NIXL_CAPI_XFER_OP_WRITE);
+        source_types[p->notif]=s->type;
+    }
+    *r=new nixl_capi_xfer_req_s{a,agents.at(name),s->descs,t->descs,p->enabled?p->notif:""}; ++a->live; return NIXL_CAPI_SUCCESS; }
 nixl_capi_status_t nixl_capi_post_xfer_req(nixl_capi_agent_t,nixl_capi_xfer_req_t r,nixl_capi_opt_args_t) { wait_stage(2);if(r->notif.rfind("slow",0)==0)r->ready=std::chrono::steady_clock::now()+std::chrono::milliseconds(80);return r->notif.rfind("post-error",0)==0?NIXL_CAPI_ERROR_BACKEND:NIXL_CAPI_IN_PROG; }
 nixl_capi_status_t nixl_capi_get_xfer_status(nixl_capi_agent_t,nixl_capi_xfer_req_t r) {
     if(std::chrono::steady_clock::now()<r->ready)return NIXL_CAPI_IN_PROG;

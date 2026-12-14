@@ -172,9 +172,13 @@ def test_peer_guard_reads_only_registered_tails_and_reuses_completed_scratch():
         req.probe_guards = guards
         scatter_xfer._read_peer_guards(sched, mgr, "peer0", req)
     assert not sent
+    primed = []
+    sched._pic_hit_progress = types.SimpleNamespace(
+        handle=1, manager=mgr, prime_peer=lambda *args: primed.append(args))
     req.probe_guards = [5120, 9216]
     scatter_xfer.bootstrap_peer(sched, req, 0)
     scatter_xfer.bootstrap_peer(sched, req, 0)
+    assert primed == [(req.agent_meta_b64, 3, [5120, 9216])]
     assert sent == [("READ", [(40960, 256, 1), (41216, 256, 1)],
                      [(5120, 256, 3), (9216, 256, 3)], "peer0", b"")]
     agent.check_xfer_state = lambda h: "PROC"

@@ -243,7 +243,8 @@ def _until_terminal(sock,events):
     return [item for item in events if item[8] in (2,3)][0]
 
 
-def test_native_remote_dma_cancel_and_early_handle_fallback(tmp_path,native_binaries):
+@pytest.mark.parametrize("connect_error", [False, True])
+def test_native_remote_dma_cancel_and_early_handle_fallback(tmp_path,native_binaries,connect_error):
     lib,p,path,sdk_path=_runtime(tmp_path,native_binaries)
     sdk=C.CDLL(str(sdk_path))
     sdk.nixl_capi_create_configured_agent.argtypes=[C.c_char_p,C.POINTER(_Config),C.POINTER(C.c_void_p)]
@@ -268,11 +269,37 @@ def test_native_remote_dma_cancel_and_early_handle_fallback(tmp_path,native_bina
     for kind in (1,3):
         assert lib.nb_hit_geometry(p,kind,u64(C.addressof(state)),u64(16),u64(16),u64(0),1)==0
     generation=lib.nb_hit_publish(p,key,123,tokens,2,indices,2,1,1,0)
+    scratch = u64(0, 0)
+    guard = u64(1234, 31, 5678, 32)
+    tails = u64(C.addressof(guard) + 8, C.addressof(guard) + 24)
+    lib.nb_hit_peer_scratch.argtypes = [C.c_void_p, C.c_uint64, C.c_uint32, C.c_uint32, C.c_uint32]
+    assert lib.nb_hit_peer_scratch(p, C.addressof(source), 0, 2, 8) < 0
+    assert lib.nb_hit_peer_scratch(p, C.addressof(scratch), 0, 2, 8) == 0
     assert generation and lib.nb_hit_start(p)==0
     admission=socket.socket(socket.AF_UNIX)
     control=socket.socket(socket.AF_UNIX)
     for sock in (admission,control):sock.settimeout(3);sock.connect(path)
     try:
+        lib.nb_hit_prime_peer.argtypes = [C.c_void_p, C.c_char_p, C.c_uint32, C.c_void_p, C.c_uint32]
+        loads, connects = sdk.fake_loads(), sdk.fake_connections()
+        sdk.fake_fail_connect(int(connect_error))
+        try:
+            peer = base64.b64encode(b"existing-target")
+            assert lib.nb_hit_prime_peer(p, peer, 0, tails, 1) < 0
+            assert lib.nb_hit_prime_peer(p, peer, 0, tails, 2) == 0
+            deadline = time.monotonic() + 2
+            while sdk.fake_connections() == connects and time.monotonic() < deadline:
+                time.sleep(.001)
+            assert sdk.fake_connections() == connects + 1
+            assert sdk.fake_loads() == loads + 1
+            expected = [0, 0] if connect_error else [31, 32]
+            while (list(scratch) != expected or sdk.fake_live_transfers()) and time.monotonic() < deadline:
+                time.sleep(.001)
+            assert list(scratch) == expected and list(guard) == [1234, 31, 5678, 32]
+            assert not sdk.fake_live_transfers() and not sdk.fake_last_notification(b"existing-target")
+            assert lib.nb_hit_pin_count(p, key, generation) == 0
+        finally:
+            sdk.fake_fail_connect(0)
         # An H on a separate connection can arrive before PREPARE/COMMIT.
         raw=_handle(200,key,dst,dst_state)
         control.sendall(_frame(5,10,raw))
@@ -284,6 +311,7 @@ def test_native_remote_dma_cancel_and_early_handle_fallback(tmp_path,native_bina
         events=_until_reply(admission,2)
         terminal=_until_terminal(admission,events)
         assert terminal[8]==2
+        assert sdk.fake_loads() == loads + 1 + int(connect_error)
         assert list(dst)==[10,30]  # interleaved host gaps are never transmitted.
         assert list(dst_state)==[3,4]
         assert sdk.fake_last_notification(b"existing-target")==b"mamba|r0_0"

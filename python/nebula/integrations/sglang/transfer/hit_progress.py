@@ -37,6 +37,8 @@ def _library():
         'register_memory': ([pointer, C.c_int, pointer, pointer, pointer, u32], C.c_int),
         'geometry': ([pointer, C.c_int, pointer, pointer, pointer, pointer, u32], C.c_int),
         'start': ([pointer], C.c_int),
+        'peer_scratch': ([pointer, u64, u32, u32, u32], C.c_int),
+        'prime_peer': ([pointer, C.c_char_p, u32, pointer, u32], C.c_int),
         'set_timeout': ([pointer, u64], C.c_int),
         'publish': ([pointer, pointer, u64, pointer, u32, pointer, u32,
                      C.c_int64, C.c_int, u64], u64),
@@ -97,6 +99,7 @@ class HitProgress:
             raise RuntimeError('Could not create native PIC hit transport')
         try:
             self._register_pools(self.manager.kv_args)
+            self._reserve_peer_scratch()
             self._check(self.lib.nb_hit_set_timeout(self.handle,
                 int(scheduler.server_args.pic_scatter_timeout_s * 1e9)))
             self._check(self.lib.nb_hit_initialize_clock(self.handle,
@@ -147,6 +150,28 @@ class HitProgress:
             self._register(kind, 0, bases, [n * mult for n in spans], spans,
                 [0] * len(bases), getattr(args, f'host_{prefix}_reg_ptrs', ()) or (),
                 getattr(args, f'host_{prefix}_reg_lens', ()) or ())
+
+    def _reserve_peer_scratch(self):
+        from nebula.integrations.sglang.serving.messages import PEER_GUARD_BYTES
+
+        # This row belongs exclusively to the SDK worker until teardown.
+        # Keep its manager alive until nb_hit_destroy drains outstanding DMA.
+        self._peer_scratch = None
+        slots = getattr(self.manager, "_pic_guard_slots", None)
+        if slots:
+            row = self.manager._pic_guard_scratch[0][slots[-1]]
+            count = len(self.manager.kv_args.kv_data_lens)
+            if row.nbytes == count * PEER_GUARD_BYTES and self.lib.nb_hit_peer_scratch(
+                self.handle, row.data_ptr(), self.manager.kv_args.gpu_id, count, PEER_GUARD_BYTES
+            ) == 0:
+                slots.pop()
+                self._peer_scratch = row
+
+    def prime_peer(self, metadata, gpu, guards):
+        if self._peer_scratch is None:
+            guards = ()
+        self._check(self.lib.nb_hit_prime_peer(
+            self.handle, metadata.encode(), gpu, _u64(guards), len(guards)))
 
     def clock(self):
         return int(self.lib.nb_hit_clock(self.handle))

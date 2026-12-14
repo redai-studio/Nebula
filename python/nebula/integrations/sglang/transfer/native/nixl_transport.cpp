@@ -152,16 +152,24 @@ std::string NixlTransport::metadata() {
     std::unique_ptr<void, decltype(&std::free)> owner(data, std::free);
     return length ? std::string(static_cast<const char*>(data), length) : std::string();
 }
-std::string NixlTransport::load_remote_metadata(const std::string& metadata) {
+std::string NixlTransport::load_remote_metadata(const std::string& metadata, bool connect) {
     char* name = nullptr;
     check(impl_->api.load_remote_md(impl_->agent, metadata.data(), metadata.size(), &name), "load remote metadata");
     std::unique_ptr<void, decltype(&std::free)> owner(name, std::free);
+    if (connect && name && *name) {
+        using Fn = decltype(&nixl_capi_agent_make_connection);
+        auto fn = reinterpret_cast<Fn>(dlsym(impl_->api.library, "nixl_capi_agent_make_connection"));
+        if (fn) {
+            auto status = fn(impl_->agent, name, nullptr);
+            if (status != NIXL_CAPI_IN_PROG) check(status, "connect peer");
+        }
+    }
     return name ? std::string(name) : std::string();
 }
 
 SubmitResult NixlTransport::submit(const std::string& remote_agent,
     MemoryType source_type, const std::vector<Buffer>& source,
-    MemoryType target_type, const std::vector<Buffer>& target, const std::string& notification) {
+    MemoryType target_type, const std::vector<Buffer>& target, const std::string& notification, bool read) {
     validate(source);
     validate(target);
     if (remote_agent.empty() || total(source) != total(target))
@@ -178,7 +186,7 @@ SubmitResult NixlTransport::submit(const std::string& remote_agent,
         check(p.api.create_opt_args(&args), "create transfer options");
         check(p.api.opt_args_set_notif_msg(args, notification.data(), notification.size()), "set transfer notification");
         check(p.api.opt_args_set_has_notif(args, !notification.empty()), "enable transfer notification");
-        check(p.api.create_xfer_req(p.agent, NIXL_CAPI_XFER_OP_WRITE, local, remote,
+        check(p.api.create_xfer_req(p.agent, read ? NIXL_CAPI_XFER_OP_READ : NIXL_CAPI_XFER_OP_WRITE, local, remote,
             remote_agent.c_str(), &record->second.handle, args), "create transfer request");
     } catch (...) {
         if (args) p.api.destroy_opt_args(args);

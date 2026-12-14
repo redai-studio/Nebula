@@ -33,11 +33,11 @@ public:
 
     void register_memory(MemoryType type, const std::vector<Buffer>& buffers);
     std::string metadata();
-    std::string load_remote_metadata(const std::string& metadata);
+    std::string load_remote_metadata(const std::string& metadata, bool connect = false);
     SubmitResult submit(const std::string& remote_agent,
                         MemoryType source_type, const std::vector<Buffer>& source,
                         MemoryType target_type, const std::vector<Buffer>& target,
-                        const std::string& notification);
+                        const std::string& notification, bool read = false);
     // 0 = complete, 1 = in progress, negative = terminal SDK failure.
     int poll(uint64_t ticket);
     // Returns false until poll has observed terminal and SDK releases safely.

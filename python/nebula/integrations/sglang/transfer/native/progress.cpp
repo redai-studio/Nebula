@@ -207,6 +207,9 @@ struct Runtime {
     std::mutex sdk_mutex;
     std::condition_variable sdk_ready;
     std::deque<Transfer> pending_transfers;
+    struct Peer {std::string metadata;std::vector<Buffer> guards;};
+    std::deque<Peer> pending_peers;
+    std::vector<Buffer> scratch;
     std::deque<Lease> completed_transfers;
     bool sdk_stopping=false;
     int listener=-1;
@@ -663,14 +666,32 @@ struct Runtime {
         // CUDA IPC transfer. It never owns the ingress/index mutex while doing so.
         std::vector<Transfer> active;
         bool device_set=false;
+        uint64_t reading=0;
         while(true) {
             {
                 std::unique_lock<std::mutex> lock(sdk_mutex);
-                if(active.empty())sdk_ready.wait(lock,[&]{return sdk_stopping||!pending_transfers.empty();});
+                if(!reading && active.empty())sdk_ready.wait(lock,[&]{
+                    return sdk_stopping || !pending_transfers.empty() || !pending_peers.empty();
+                });
                 if(sdk_stopping && active.empty() && pending_transfers.empty())break;
                 if(!pending_transfers.empty()) {
                     active.push_back(std::move(pending_transfers.front()));
                     pending_transfers.pop_front();
+                } else if(!reading && active.empty() && !pending_peers.empty()) {
+                    auto peer=std::move(pending_peers.front());
+                    pending_peers.pop_front();
+                    lock.unlock();
+                    if(!stopping && !peers.count(peer.metadata)) try {
+                        ensure_cuda_device(&device_set);
+                        auto name=transport.load_remote_metadata(decode64(peer.metadata), true);
+                        if(name.empty())continue;
+                        peers.emplace(std::move(peer.metadata),name);
+                        if(!peer.guards.empty())
+                            reading=transport.submit(name,MemoryType::VRAM,scratch,
+                                MemoryType::VRAM,peer.guards,"",true).ticket;
+                    } catch(const std::exception&) {
+                        // Keep the normal first-hit load path on failed setup.
+                    }
                 }
             }
             for(auto it=active.begin();it!=active.end();) {
@@ -706,7 +727,12 @@ struct Runtime {
                     it=active.erase(it);
                 } else ++it;
             }
-            if(!active.empty())std::this_thread::yield();
+            // Only one READ owns the scratch. Never reuse it on an uncertain
+            // completion. The transport also drains its tickets at teardown.
+            if(reading) try {
+                if(transport.poll(reading)!=1 && transport.release(reading))reading=0;
+            } catch(const std::exception&) {}
+            if(reading || !active.empty())std::this_thread::yield();
         }
     }
     void progress() {
@@ -888,6 +914,35 @@ int nb_hit_set_timeout(void* p,uint64_t value) {
     return call(p,[&](Runtime& r){std::lock_guard<std::mutex> lock(r.mutex);
         if(!value||r.started)throw std::invalid_argument("positive room timeout must be configured before start");
         r.timeout_ns=value;
+    });
+}
+int nb_hit_peer_scratch(void* p,uint64_t dst,uint32_t gpu,uint32_t count,uint32_t width) {
+    return call(p,[&](Runtime& r){
+        std::lock_guard<std::mutex> lock(r.mutex);
+        const size_t bytes=static_cast<size_t>(count)*width;
+        if(r.started || !r.scratch.empty() || !dst || !bytes || dst>UINTPTR_MAX-bytes)
+            throw std::invalid_argument("invalid peer scratch");
+        for(const auto& range:r.registered)
+            if(dst<range.end && dst+bytes>range.begin)
+                throw std::invalid_argument("peer scratch overlaps registered pool");
+        std::vector<Buffer> rows;
+        for(size_t i=0;i<count;++i)rows.push_back({dst+i*width,width,gpu});
+        r.transport.register_memory(MemoryType::VRAM,{{dst,bytes,gpu}});
+        r.scratch=std::move(rows);
+    });
+}
+int nb_hit_prime_peer(void* p,const char* metadata,uint32_t gpu,const uint64_t* guards,uint32_t count) {
+    return call(p,[&](Runtime& r){
+        if(!metadata || !*metadata)throw std::invalid_argument("empty peer metadata");
+        Runtime::Peer peer{metadata,{}};
+        if(count && (!guards || count!=r.scratch.size()))throw std::invalid_argument("invalid peer guards");
+        for(size_t i=0;i<count;++i)peer.guards.push_back({guards[i],r.scratch[i].length,gpu});
+        {
+            std::lock_guard<std::mutex> lock(r.sdk_mutex);
+            if(!r.started || r.stopping)throw std::runtime_error("inactive hit runtime");
+            r.pending_peers.push_back(std::move(peer));
+        }
+        r.sdk_ready.notify_one();
     });
 }
 int nb_hit_start(void* p) {

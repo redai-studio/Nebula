@@ -1808,6 +1808,7 @@ def _read_peer_guards(scheduler, mgr, peer, request):
     )
     mgr._pic_guard_slots.pop()
     agent.transfer(handle)
+    return guards
 
 
 def bootstrap_peer(scheduler, request, rank):
@@ -1831,7 +1832,12 @@ def bootstrap_peer(scheduler, request, rank):
         except Exception:
             scheduler._pic_remote_agent_cache.pop(request.agent_meta_b64, None)
             raise
-        _read_peer_guards(scheduler, mgr, peer, request)
+        # Pass only tails verified against this exact registration by the
+        # Python agent. The native agent imports the same metadata.
+        guards = _read_peer_guards(scheduler, mgr, peer, request)
+        native = getattr(scheduler, "_pic_hit_progress", None)
+        if native is not None and native.manager is mgr and native.handle:
+            native.prime_peer(request.agent_meta_b64, request.dst_gpu_id, guards or ())
         logger.info("PIC NIXL peer registered on rank %d", rank)
     except Exception as exc:
         logger.warning("PIC NIXL peer setup deferred to first WRITE (%s)", type(exc).__name__)
