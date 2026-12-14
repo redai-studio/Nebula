@@ -63,7 +63,7 @@ def test_only_chunk_roles_receive_dummy(flags, explicit, scatter, meta, expected
         assert segment_dummy_ids((7, 7), role, local=flags[index]) == ((7, 7) if flags[index] and role == 'chunk' else ())
 
 
-@pytest.mark.parametrize('roles', [['chunk'], ['query', 'chunk'], ['chunk', 'system'], ['system', 'bad']])
+@pytest.mark.parametrize('roles', [['chunk'], ['query', 'chunk'], ['chunk', 'system'], ['system', 'bad'], ['global', 'query']])
 def test_invalid_role_layout_is_rejected(roles):
     from nebula.integrations.sglang.serving.segments import resolve_segment_roles
 
@@ -96,3 +96,22 @@ def test_cache_identity_depends_on_compilation_recipe_not_placement():
     req.pic_segment_roles = ['system']
     req.pic_segment_cacheable = [False]
     assert segment_cache_key(req,(2,4),dummy_ids=(7,7),original=True) == chunk
+
+
+def test_segment_role_index_is_local_to_one_layout():
+    from nebula.integrations.sglang.cache.prefix_keys import segment_cache_key, segment_role_index
+
+    req = SimpleNamespace(
+        origin_input_ids=[1, 2, 3, 4], pic_segments=[(0, 2), (2, 4)],
+        pic_segment_roles=['chunk', 'query'], pic_segment_cacheable=[True, False],
+    )
+    args = dict(dummy_ids=(7,), recurrent_prefix=1)
+    chunk = segment_cache_key(req, (0, 2), **args)
+    req.pic_prebase_segments = req.pic_segments
+    req.pic_prebase_roles = req.pic_segment_roles
+    req.pic_prebase_cacheable = req.pic_segment_cacheable
+    req.pic_segment_roles = ['system', 'query']
+    for original in (True, False):
+        index = segment_role_index(req, original=original)
+        key = segment_cache_key(req, (0, 2), original=original, role_index=index, **args)
+        assert (key == chunk) is original

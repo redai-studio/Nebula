@@ -28,8 +28,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.evict_policy import EvictionStrategy, LFUStrategy, LRUStrategy
 from sglang.srt.mem_cache.unified_cache.components import get_and_increase_time_counter
-from nebula.integrations.sglang.cache.prefix_keys import segment_cache_key
-from nebula.integrations.sglang.serving.segments import seg_is_cacheable
+from nebula.integrations.sglang.cache.prefix_keys import segment_cache_key, segment_role_index
+from nebula.integrations.sglang.serving.segments import resolve_segment_roles, seg_is_cacheable
 from nebula.integrations.sglang.execution.segment_plan import (
     prepare_reuse_plan, reset_reuse_plan,
 )
@@ -1417,7 +1417,7 @@ class PICache(BasePrefixCache):
         acquire_segment_lock(self, entry)
         return entry
 
-    def segment_key(self, req, span, *, original=False):
+    def segment_key(self, req, span, *, original=False, role_index=None):
         settings = self.algorithm.settings
         has_state = self.mamba_pool is not None
         recurrent_prefix = self.algorithm.cold_recompute_prefix_tokens(span[1] - span[0]) if has_state else 0
@@ -1425,7 +1425,7 @@ class PICache(BasePrefixCache):
             recurrent_prefix=recurrent_prefix,
             position_correction=settings.position_correction,
             recurrent_transition=settings.needs_transition_state if has_state else None,
-            original=original)
+            original=original, role_index=role_index)
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         """Caller-writes; temporary match pins leave lock_ref unchanged on return.
@@ -1455,6 +1455,8 @@ class PICache(BasePrefixCache):
         )
         per_seg: List[Optional[SegmentEntry]] = [None] * len(segments)
         reset_reuse_plan(req, self.algorithm.settings)
+        roles = resolve_segment_roles(req)
+        role_index = None
 
         # A later host load can evict any earlier hit from the shared pool.
         pinned = []
@@ -1469,7 +1471,9 @@ class PICache(BasePrefixCache):
                 seg_token_ids = _segment_token_ids(req.origin_input_ids, start, end)
                 h_bytes = prepared_keys.get(i)
                 if h_bytes is None:
-                    h_bytes = self.segment_key(req, (start, end))
+                    if role_index is None:
+                        role_index = segment_role_index(req, roles=roles)
+                    h_bytes = self.segment_key(req, (start, end), role_index=role_index)
                 entry = self._match_segment(h_bytes, seg_token_ids)
                 if entry is not None:
                     acquire_segment_lock(self, entry)
@@ -1495,6 +1499,7 @@ class PICache(BasePrefixCache):
                 self.algorithm,
                 [entry.full_kv_slots if entry is not None else None for entry in per_seg],
                 has_state=self.mamba_pool is not None,
+                roles=roles,
             )
 
             if hit_slot_tensors:

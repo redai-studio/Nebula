@@ -139,16 +139,29 @@ class ScopedTokens(array):
         return result
 
 
+def segment_role_index(req, *, original=False, roles=None):
+    """Index one lookup pass. A radix rebase changes the segment layout."""
+    segments = getattr(req, "pic_prebase_segments", None) if original else None
+    if original:
+        roles = getattr(req, "pic_prebase_roles", None)
+    if roles is None:
+        roles = resolve_segment_roles(req)
+    indices = {}
+    for i, span in enumerate(segments if segments is not None else req.pic_segments):
+        indices.setdefault(tuple(span), i)  # Preserve list.index on repeated spans.
+    return indices, roles
+
+
 def segment_cache_key(
     req, span, *, dummy_ids=(), recurrent_prefix=0, position_correction=True,
-    recurrent_transition=None, original=False,
+    recurrent_transition=None, original=False, role_index=None,
 ) -> bytes:
     """Compilation recipe is part of identity; placement is deliberately absent."""
-    segments = getattr(req, "pic_prebase_segments", None) if original else None
-    roles = getattr(req, "pic_prebase_roles", None) if original else None
-    segments = segments if segments is not None else req.pic_segments
-    roles = roles if roles is not None else resolve_segment_roles(req)
-    index = list(map(tuple, segments)).index(tuple(span))
+    indices, roles = role_index or segment_role_index(req, original=original)
+    try:
+        index = indices[tuple(span)]
+    except KeyError:
+        raise ValueError(f"{tuple(span)!r} is not in list") from None
     context = b""
     if roles[index] == "chunk":
         flags = getattr(req, "pic_prebase_cacheable", None) if original else None

@@ -56,22 +56,28 @@ def resolve_segment_roles(req) -> List[str]:
     roles = getattr(req, "pic_segment_roles", None)
     if roles is None:
         roles = ["chunk" if seg_is_cacheable(req, i) else "global" for i in range(len(segments))]
-        if roles and not seg_is_cacheable(req, 0):
+        if roles and roles[0] == "global":
             roles[0] = "system"
-        if roles and not seg_is_cacheable(req, len(roles)-1):
+        if roles and roles[-1] != "chunk":
             roles[-1] = "query"
-        if len(roles) == 1 and seg_is_cacheable(req, 0):
+        if len(roles) == 1 and roles[0] == "chunk":
             meta = getattr(req, "pic_scatter_meta", None) or {}
             if meta.get("segment_role") is not None:
                 roles[0] = meta["segment_role"]
-    if len(roles) != len(segments) or any(role not in ("system", "chunk", "global", "query") for role in roles):
+    else:
+        roles = list(roles)
+    if len(roles) != len(segments):
         raise ValueError("pic_segment_roles must match segments and contain system, chunk, global or query")
-    if any(role == "system" and i != 0 or role == "query" and i != len(roles)-1
-           for i, role in enumerate(roles)):
-        raise ValueError("system must be first and query must be last")
-    if any(role in ("global", "query") and seg_is_cacheable(req,i) for i,role in enumerate(roles)):
-        raise ValueError("global/query segments cannot be cacheable")
-    return list(roles)
+    for i, role in enumerate(roles):
+        if role == "chunk":
+            continue
+        if role not in ("system", "global", "query"):
+            raise ValueError("pic_segment_roles must match segments and contain system, chunk, global or query")
+        if role == "system" and i != 0 or role == "query" and i != len(roles) - 1:
+            raise ValueError("system must be first and query must be last")
+        if role in ("global", "query") and seg_is_cacheable(req, i):
+            raise ValueError("global/query segments cannot be cacheable")
+    return roles
 
 
 def segment_dummy_ids(dummy_ids: Tuple[int, ...], role: str, *, local: bool) -> Tuple[int, ...]:

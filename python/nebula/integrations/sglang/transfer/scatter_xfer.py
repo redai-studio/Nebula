@@ -23,6 +23,7 @@ from nebula.integrations.sglang.serving.control_plane import (
 from nebula.integrations.sglang.serving.messages import PEER_GUARD_BYTES
 from nebula.integrations.sglang.diagnostics.pic_perf import log_pic_perf
 from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
+from nebula.integrations.sglang.cache.prefix_keys import segment_role_index
 from nebula.integrations.sglang.cache.picache import _entry_tier, acquire_segment_lock, release_segment_lock
 
 logger = logging.getLogger(__name__)
@@ -307,6 +308,7 @@ def prealloc_and_push_handles(scheduler, req):
         raise ValueError("Only local PIC segments may be scattered or independently reused")
     if hasattr(req, "_pic_combine_hold_hashes"):
         return
+    role_index = segment_role_index(req, original=True)
     original_combine = list(pic_combine)
 
     terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
@@ -349,7 +351,7 @@ def prealloc_and_push_handles(scheduler, req):
     inline_entries = []
     for item in inline_items:
         seg_index = item["seg_index"]
-        seg_hash = scheduler.tree_cache.segment_key(req, segments[seg_index], original=True)
+        seg_hash = scheduler.tree_cache.segment_key(req, segments[seg_index], original=True, role_index=role_index)
         seg_hashes[seg_index] = seg_hash
         entry = scheduler.tree_cache._entries.get(seg_hash)
         inline_entries.append(entry)
@@ -378,7 +380,7 @@ def prealloc_and_push_handles(scheduler, req):
             s, t = segments[seg_index]
             token_ids = list(req.origin_input_ids[s:t])
             n_tokens = t - s
-            seg_hash = scheduler.tree_cache.segment_key(req, (s, t), original=True)
+            seg_hash = scheduler.tree_cache.segment_key(req, (s, t), original=True, role_index=role_index)
             seg_hashes[seg_index] = seg_hash
             key = (room, seg_index)
             entry = scheduler.tree_cache._entries.get(seg_hash)

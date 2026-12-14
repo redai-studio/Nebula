@@ -158,7 +158,7 @@ def test_prealloc_batches_d2h_and_caches_dst_metadata(monkeypatch):
     monkeypatch.setattr(sx, 'alloc_token_slots', fake_alloc)
     monkeypatch.setattr(sx, '_dispatch_envelope', lambda _s, target, handles: dispatched.append((target, handles)))
     monkeypatch.setattr(torch.Tensor, 'cpu', counted_cpu)
-    monkeypatch.setattr(pc, 'segment_key', lambda _req, span, original=True: f'{span}'.encode())
+    monkeypatch.setattr(pc, 'segment_key', lambda _req, span, original=True, role_index=None: f'{span}'.encode())
 
     scheduler = NS(
         tree_cache=pc,

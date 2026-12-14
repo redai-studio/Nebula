@@ -99,6 +99,7 @@ def prepare_reuse_plan(
     cached_slots: Sequence[Optional[torch.Tensor]],
     *,
     has_state: bool = False,
+    roles: Optional[Sequence[str]] = None,
 ) -> List[torch.Tensor]:
     """Set seam positions and return the slots reused without recompute.
 
@@ -106,7 +107,8 @@ def prepare_reuse_plan(
     ``None`` marks a miss. This function neither allocates nor releases slots.
     """
     segments = req.pic_segments
-    roles = resolve_segment_roles(req)
+    if roles is None:
+        roles = resolve_segment_roles(req)
 
     is_redknot = policy.settings.correction_kind == "head"
 
