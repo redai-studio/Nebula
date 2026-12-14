@@ -125,7 +125,6 @@ class _RankConnection:
         self.pending = {}
         self.sequence = 0
         self.connect_lock = asyncio.Lock()
-        self.write_lock = asyncio.Lock()
         self.recipe = None
 
     async def connect(self):
@@ -149,9 +148,10 @@ class _RankConnection:
         future = asyncio.get_running_loop().create_future()
         self.pending[sequence] = (opcode | 0x80, future)
         try:
-            async with self.write_lock:
-                self.writer.write(struct.pack('<IBQ', 9 + len(payload), opcode, sequence) + payload)
-                await self.writer.drain()
+            # One synchronous write per frame on this event loop. A stalled
+            # drain must not serialize unrelated leases behind the first writer.
+            self.writer.write(struct.pack('<IBQ', 9 + len(payload), opcode, sequence) + payload)
+            await self.writer.drain()
             try:
                 return await asyncio.wait_for(future, self.timeout)
             except asyncio.TimeoutError as error:

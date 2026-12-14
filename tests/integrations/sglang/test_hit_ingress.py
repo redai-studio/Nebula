@@ -41,6 +41,25 @@ class HitIngressTest(unittest.IsolatedAsyncioTestCase):
             await server.wait_closed()
         self.tmp.cleanup()
 
+    async def test_stalled_drain_preserves_whole_frames_and_reply_identity(self):
+        conn = self.module._RankConnection('', None, None, 1)
+        ready = asyncio.Event()
+        frames = []
+        conn.writer = SimpleNamespace(write=frames.append, drain=ready.wait)
+        first = asyncio.create_task(conn.call(2, b'prepare'))
+        second = asyncio.create_task(conn.call(3, b'commit'))
+        await asyncio.sleep(0)
+        try:
+            self.assertEqual(frames, [struct.pack('<IBQ', 16, 2, 1) + b'prepare',
+                                      struct.pack('<IBQ', 15, 3, 2) + b'commit'])
+            self.assertFalse(first.done() or second.done())
+        finally:
+            for seq, (_, response) in reversed(list(conn.pending.items())):
+                response.set_result(seq)
+            ready.set()
+        self.assertEqual(await asyncio.gather(first, second), [1, 2])
+        self.assertFalse(conn.pending)
+
     async def rank(self, index, lease):
         path = f'{self.tmp.name}/{index}.sock'
         async def serve(reader, writer):
