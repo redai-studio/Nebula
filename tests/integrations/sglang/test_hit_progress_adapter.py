@@ -100,6 +100,27 @@ def test_pin_snapshot_filters_generations_and_reads_fresh_state(runtime_module):
     assert buffers[0] == buffers[1]
 
 
+def test_identical_pin_snapshot_still_polls_native_and_checks_retirement(runtime_module):
+    runtime = _bare_runtime(runtime_module)
+    entry = NS(seg_hash=b'k' * 16)
+    identity = id(entry)
+    runtime.records[identity] = dict(generation=3)
+    generations = iter([3, 3, 4, 3, 3])
+
+    def snapshot(handle, values, capacity, count):
+        C.cast(count, C.POINTER(C.c_uint32))[0] = 1
+        values[:3] = identity, next(generations), 1
+        return 0
+
+    runtime.lib = NS(nb_hit_pin_snapshot=snapshot, nb_hit_retire=lambda *_: 1)
+    first = runtime.pin_snapshot()
+    assert first == {identity} and runtime.pin_snapshot() is first
+    assert not runtime.pin_snapshot()
+    assert runtime.pin_snapshot() == first
+    assert runtime.retire(entry)
+    assert not runtime.pin_snapshot()
+
+
 def test_pin_snapshot_retries_explicit_capacity_failure(runtime_module):
     runtime = _bare_runtime(runtime_module)
     runtime.records = {11: dict(generation=3)}

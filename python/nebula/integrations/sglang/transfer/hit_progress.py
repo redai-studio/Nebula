@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 
@@ -208,6 +209,7 @@ class HitProgress:
             return False
         self.records[id(entry)] = dict(entry=entry, generation=generation,
             fingerprint=fingerprint, retained=retained, event=ready_event)
+        self._pin_view = None
         return True
 
     def pin_count(self, entry):
@@ -231,11 +233,19 @@ class HitProgress:
                 continue
             self._check(status)
             break
-        values = self._pin_values
-        return frozenset(values[i * 3] for i in range(self._pin_count.value)
-            if (record := self.records.get(values[i * 3])) is not None
-            and record['generation'] == values[i * 3 + 1]
-            and values[i * 3 + 2] > 0)
+        if not self._pin_count.value:
+            return frozenset()
+        # Read native holds on every call. Reuse only the Python conversion of
+        # identical (identity, generation, holds) triples under the same owners.
+        data = memoryview(self._pin_values).cast('B')[:24 * self._pin_count.value].tobytes()
+        view = getattr(self, '_pin_view', None)
+        if view is not None and data == view[0]:
+            return view[1]
+        pins = frozenset(identity for identity, generation, holds in struct.iter_unpack('=QQQ', data)
+            if holds and (record := self.records.get(identity)) is not None
+            and record['generation'] == generation)
+        self._pin_view = data, pins
+        return pins
 
     def retire(self, entry):
         record = self.records.get(id(entry))
@@ -246,6 +256,7 @@ class HitProgress:
         self._check(status)
         if status:
             self.records.pop(id(entry))
+            self._pin_view = None
         return bool(status)
 
     def _drain(self, name, width):
@@ -279,6 +290,7 @@ class HitProgress:
         if self.handle is not None:
             self._check(self.lib.nb_hit_clear(self.handle))
         self.records.clear()
+        self._pin_view = None
 
     def drain_local(self):
         from nebula.integrations.sglang.cache.picache import acquire_segment_lock

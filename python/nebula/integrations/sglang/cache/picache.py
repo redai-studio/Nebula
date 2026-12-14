@@ -1136,6 +1136,8 @@ class PICache(BasePrefixCache):
         )
 
     def _account_locked_entry(self, entry, delta):
+        if (view := self.__dict__.get("_pic_protected_view")) and id(entry) in view[0]:
+            self._pic_protected_view = None
         if (self._entries.get(entry.seg_hash) is entry
                 and entry.full_kv_slots is not None):
             self._locked_full_tokens += delta * int(entry.full_kv_slots.numel())
@@ -1146,6 +1148,8 @@ class PICache(BasePrefixCache):
                     heapq.heappush(saved[2], item)
 
     def _account_device_entry(self, entry, delta):
+        if (view := self.__dict__.get("_pic_protected_view")) and id(entry) in view[0]:
+            self._pic_protected_view = None
         if (self._entries.get(entry.seg_hash) is not entry
                 or entry.full_kv_slots is None):
             return
@@ -1173,6 +1177,11 @@ class PICache(BasePrefixCache):
         # Only native/pending protection outside Python locks remains dynamic.
         # Resolve native identities through the existing generation-checked view.
         pins = self._pic_pin_snapshot()
+        # Only an identical, generation-checked native snapshot can reuse
+        # accounting. Changes to overlapping locks or slots invalidate it.
+        saved = self.__dict__.get("_pic_protected_view")
+        if saved and saved[0] is pins and not self._pic_pending:
+            return saved[1]
         entries = {id(entry): entry for entry, _, _ in self._pic_pending.values()}
         if pins:
             records = self._pic_hit_progress.records
@@ -1186,6 +1195,8 @@ class PICache(BasePrefixCache):
                     and entry.full_kv_slots is not None and entry.lock_ref <= 0):
                 tokens += int(entry.full_kv_slots.numel())
                 states += int(entry.mamba_state_slot is not None)
+        if pins and not self._pic_pending:
+            self._pic_protected_view = pins, (tokens, states)
         return tokens, states
 
     def evictable_size(self) -> int:

@@ -104,6 +104,27 @@ def _entry(cache, key, age=1, *, host=False, transient=False):
     return entry
 
 
+def test_same_native_view_rechecks_python_locks_device_slots_and_pending():
+    cache = _cache()
+    a = _entry(cache, b"a")
+    b = _entry(cache, b"b")
+    pins = frozenset([id(a)])
+    cache._pic_hit_progress.pin_snapshot = lambda: pins
+    assert cache._extra_device_protected() == (2, 0)
+    assert cache._extra_device_protected() == (2, 0)
+    acquire_segment_lock(cache, a)
+    assert cache._extra_device_protected() == (0, 0)
+    release_segment_lock(cache, a)
+    assert cache._extra_device_protected() == (2, 0)
+    cache._pic_pending["b"] = (b, "load", None)
+    assert cache._extra_device_protected() == (4, 0)
+    cache._pic_pending.clear()
+    cache._set_device_slots(a, a.full_kv_slots, 1)
+    assert cache._extra_device_protected() == (2, 1)
+    cache._set_device_slots(a, None, None)
+    assert cache._extra_device_protected() == (0, 0)
+
+
 def test_ready_device_pin_prevents_reclamation_and_counts_protection():
     cache = _cache()
     source = _entry(cache, b"source", age=1)
