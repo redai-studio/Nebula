@@ -310,3 +310,24 @@ def test_scatter_abort_query_preserves_tombstone_and_active_dma_lifetime():
     assert not sender.is_transfer_active()
     assert sender.poll() == KVPoll.Failed
     assert manager.is_room_aborted(room)
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_private_guard_keeps_logical_slot_count(monkeypatch, guarded):
+    from nebula.integrations.sglang.transfer import nixl
+
+    manager = _manager()
+    lengths = manager.kv_args.kv_data_lens = [4096, 4096]
+    seen = []
+    monkeypatch.setattr(nixl, "_guard_views", lambda _: [object()] if guarded else [])
+    monkeypatch.setattr(nixl.NixlKVManager, "register_buffer_to_engine",
+                        lambda self: seen.append(self.kv_args.kv_data_lens))
+    def stop_before_scratch(_):
+        assert manager.kv_args.kv_data_lens is lengths
+        raise RuntimeError("stop before scratch")
+
+    monkeypatch.setattr(nixl, "register_host_buffers", stop_before_scratch)
+    with pytest.raises(RuntimeError, match="stop before scratch"):
+        manager.register_buffer_to_engine()
+    assert seen == ([[4352, 4352]] if guarded else [lengths])
+    assert manager.kv_args.kv_data_lens is lengths

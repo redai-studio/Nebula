@@ -150,6 +150,70 @@ def test_fire_write_host_branch_uses_dram_src():
     assert handles == ["h_kv_host", "h_st_host"]
 
 
+def test_peer_guard_reads_only_registered_tails_and_reuses_completed_scratch():
+    mgr, req = _RecordingManager(), _handle()
+    sched = _make_scheduler(mgr)
+    mgr.kv_args = types.SimpleNamespace(gpu_id=1, kv_data_lens=[1024, 1024])
+    mgr._pic_guard_scratch = ([types.SimpleNamespace(data_ptr=lambda: 40960)], object())
+    mgr._pic_guard_ready = types.SimpleNamespace(query=lambda: True)
+    mgr._pic_guard_slots = [0]
+    sent, released = [], []
+    agent = mgr.agent
+    agent.make_connection = lambda peer: None
+    agent.get_xfer_descs = lambda rows, kind: rows
+    agent.check_remote_metadata = lambda peer, rows: all(
+        any(base <= p and p + n <= base + 1280 for base in [4096, 8192])
+        for p, n, gpu in rows
+    )
+    agent.initialize_xfer = lambda *args: args
+    agent.transfer = sent.append
+    agent.release_xfer_handle = released.append
+    for guards in ([], [4864, 9216], [5120, 9472]):
+        req.probe_guards = guards
+        scatter_xfer._read_peer_guards(sched, mgr, "peer0", req)
+    assert not sent
+    req.probe_guards = [5120, 9216]
+    scatter_xfer.bootstrap_peer(sched, req, 0)
+    scatter_xfer.bootstrap_peer(sched, req, 0)
+    assert sent == [("READ", [(40960, 256, 1), (41216, 256, 1)],
+                     [(5120, 256, 3), (9216, 256, 3)], "peer0", b"")]
+    agent.check_xfer_state = lambda h: "PROC"
+    assert scatter_xfer._poll_writes(sched) == {}
+    assert not mgr._pic_guard_slots and not released
+    agent.check_xfer_state = lambda h: "DONE"
+    assert scatter_xfer._poll_writes(sched) == {}
+    assert released == sent and mgr._pic_guard_slots == [0]
+    req.agent_meta_b64 = base64.b64encode(b"late").decode()
+    scatter_xfer.bootstrap_peer(sched, req, 0)
+    assert len(sent) == 2 and not mgr._pic_guard_slots
+
+
+@pytest.mark.parametrize("failure", ["ERR", "exception"])
+@pytest.mark.parametrize("replacement", [None, "manager", "peer"])
+def test_probe_failure_forgets_only_matching_registration(failure, replacement):
+    mgr = _RecordingManager()
+    mgr._pic_guard_slots = []
+    sched = _make_scheduler(mgr)
+    peer = object()
+    sched._pic_peer_reads = [(mgr, "handle", 0, "meta", peer)]
+    sched._pic_remote_agent_mgr = object() if replacement == "manager" else mgr
+    current = object() if replacement == "peer" else peer
+    sched._pic_remote_agent_cache = {"meta": current}
+
+    def state(handle):
+        if failure == "exception":
+            raise RuntimeError("peer lost")
+        return failure
+
+    mgr.agent.check_xfer_state = state
+    mgr.agent.release_xfer_handle = lambda handle: None
+    assert scatter_xfer._poll_writes(sched) == {}
+    assert not sched._pic_peer_reads
+    assert bool(getattr(sched, "_pic_peer_read_errors", [])) == (failure == "exception")
+    assert mgr._pic_guard_slots == ([] if failure == "exception" else [0])
+    assert sched._pic_remote_agent_cache == ({"meta": current} if replacement else {})
+
+
 def test_bootstrap_error_retries_on_write_and_send_failure_forgets_peer(monkeypatch):
     mgr, handle = _RecordingManager(), _handle()
     sched = _make_scheduler(mgr)

@@ -147,6 +147,55 @@ def _create_mamba_host_pool(original, mamba_pool, **kwargs):
     return original(mamba_pool, **kwargs)
 
 
+def _allocate_peer_guards(original, pool):
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.runtime_context import get_disagg, get_server_args
+    from nebula.integrations.sglang.serving.messages import MAX_PEER_GUARDS, PEER_GUARD_BYTES
+
+    if type(pool) is not MHATokenToKVPool or pool.kv_cache_layout != "nhd" or pool.page_size != 1:
+        return original(pool)
+    try:
+        enabled = (is_pic_enabled(get_server_args())
+                   and get_disagg().disaggregation_mode == "prefill"
+                   and get_disagg().disaggregation_transfer_backend == "nixl")
+    except (ValueError, AttributeError):
+        enabled = False
+    if not enabled:
+        return original(pool)
+
+    import torch
+    from nebula.integrations.sglang.transfer.nixl import _guarded_buffers
+
+    rows = [pool.head_num * h * pool.store_dtype.itemsize for h in (pool.head_dim, pool.v_head_dim)]
+    if (min(rows) < PEER_GUARD_BYTES or pool.layer_num * sum(rows) > 1024 * 1024
+            or 2 * pool.layer_num > MAX_PEER_GUARDS or torch.device(pool.device).type != "cuda"):
+        return original(pool)
+
+    # Do not cross an extra 2 MiB large-allocation boundary for any layer.
+    block = 2 * 1024 * 1024
+    if any(((pool.size + 1) * n - 1) // block != ((pool.size + 2) * n - 1) // block
+           for n in rows):
+        return original(pool)
+    # Native torch.zeros initializes the private row on the same stream.
+    # Restore size and the exact native tensor shapes before descriptor creation.
+    size = pool.size
+    try:
+        pool.size = size + 1
+        original(pool)
+    except torch.cuda.OutOfMemoryError:
+        pool.k_buffer = pool.v_buffer = None
+    finally:
+        pool.size = size
+    if pool.k_buffer is None:
+        return original(pool)
+    ready = torch.cuda.current_stream(pool.device).record_event()
+    for buffers in (pool.k_buffer, pool.v_buffer):
+        for i, raw in enumerate(buffers):
+            public = buffers[i] = raw[:-1]
+            public._pic_guard_ready = ready
+            _guarded_buffers[public.data_ptr()] = public
+
+
 def _create_kv_class(original, transfer_backend, class_type):
     from sglang.srt.disaggregation.utils import KVClassType, TransferBackend
 
@@ -207,6 +256,11 @@ def register():
         HookType.AFTER,
     )
     if is_cuda():
+        HookRegistry.register(
+            "sglang.srt.mem_cache.memory_pool.MHATokenToKVPool._create_buffers_normal",
+            _allocate_peer_guards,
+            HookType.AROUND,
+        )
         from nebula.integrations.sglang.attention.deepseek import forward_pic_mha_graph
         from nebula.integrations.sglang.execution.token_selection import (
             enable_token_selection,

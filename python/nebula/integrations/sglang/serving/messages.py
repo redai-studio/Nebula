@@ -6,6 +6,10 @@ from typing import List, Optional, Union
 import msgspec
 
 
+MAX_PEER_GUARDS = 128
+PEER_GUARD_BYTES = 256
+
+
 class _PicRequestFields:
     # PIC: populated by TokenizerManager when a PIC algorithm is enabled.
     # List of (start, end) offsets into input_ids, segment boundaries derived
@@ -58,6 +62,8 @@ class PicScatterHandleFields:
     home_tp_rank: Optional[int] = None
     # NIXL registration device ordinal on the destination process.
     dst_gpu_id: int = 0
+    # Private bootstrap only. These read-only ranges lie outside logical KV.
+    probe_guards: List[int] = field(default_factory=list)
 
 
 @dataclass

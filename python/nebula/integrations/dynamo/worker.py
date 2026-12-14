@@ -4,6 +4,7 @@
 """Nebula worker control, residency events, and peer transport integration."""
 
 import asyncio
+import base64
 import dataclasses
 import json
 import logging
@@ -15,6 +16,8 @@ from typing import Any, Dict, Tuple
 from dynamo._core import EventPublisher
 from dynamo.runtime import DistributedRuntime
 from nebula.integrations.sglang.serving.messages import (
+    PEER_GUARD_BYTES,
+    MAX_PEER_GUARDS,
     PicControlBatchOut,
     PicLoadEventOut,
     PicResidencyDeltaOut,
@@ -99,6 +102,7 @@ class PicWorkerMixin:
         self._pic_load_origins_observed: set[int] = set()
 
     def _cleanup_pic_worker(self) -> None:
+        self._pic_start_peers = self._pic_peer_setup = None
         if getattr(self, "_pic_bootstrap_task", None) is not None:
             self._pic_bootstrap_task.cancel()
         if self._pic_origin_gc_task is not None:
@@ -521,12 +525,10 @@ class PicWorkerMixin:
                         tiers[hi] = t
         except Exception as e:
             logger.warning("pic_resident_segments failed: %s", e)
-        # Only a distributed PIC router subscribes to this private bootstrap
-        # endpoint. The read itself never carries peer registrations.
+        # The read itself never carries peer registrations.
         start = getattr(self, "_pic_start_peers", None)
         if start is not None:
-            self._pic_start_peers = None
-            self._pic_bootstrap_task = start()
+            start()
         # json.dumps coerces int keys to strings, matching the Rust hash.to_string() lookup.
         yield {"hashes": sorted(hashes), "tiers": tiers, "hit_progress": hit_progress}
 
@@ -718,28 +720,47 @@ class PicWorkerMixin:
 
         # Never send registrations through public engine state or RPC responses.
         # Both sides challenge an active prefill instance over its private route.
-        async def _bootstrap_peers():
+        def _install_peer_setup():
             from sglang.srt.managers.io_struct import PicScatterHandleReq
 
             args = self.config.dynamo_args
             server = self.config.server_args
             scope = [ns, args.component, server.served_model_name or server.model_path, server.tp_size]
             own = self._own_instance_id
-            peers = await runtime.endpoint(f"{ns}.{args.component}.pic_resident_segments").client()
+            peers = None
+            discovery_lock = asyncio.Lock()
             manager = self.engine.tokenizer_manager
-            manager.auto_create_handle_loop()
-            await manager._async_dispatch_to_scheduler(PicScatterHandleReq(room=-1, seg_index=0))
             challenges, offers, seen = {}, {}, set()
+
+            async def discover():
+                nonlocal peers
+                async with discovery_lock:
+                    if peers is None:
+                        endpoint = runtime.endpoint(f"{ns}.{args.component}.pic_resident_segments")
+                        peers = await endpoint.client()
+                    return peers
+
+            def start():
+                if self._pic_start_peers is not None:
+                    self._pic_start_peers = None
+                    self._pic_bootstrap_task = _spawn_pic_bg(bootstrap())
 
             async def accept(msg):
                 src = msg.get("src")
-                if (type(src) is not int or src == own or msg.get("dst") != own
-                        or src not in peers.instance_ids() or msg.get("scope") != scope):
+                if (type(src) is not int or src == own or type(msg.get("dst")) is not int or msg["dst"] != own
+                        or msg.get("scope") != scope):
                     return False
                 token = msg.get("nonce")
-                if not isinstance(token, str) or len(token) != 32:
+                if not isinstance(token, str) or len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+                    return False
+                if src not in (await discover()).instance_ids():
                     return False
                 if "agents" not in msg:
+                    if "guards" in msg:
+                        return False
+                    # Discovery can miss the router's one-shot read. An active
+                    # peer's challenge starts the same reciprocal handshake.
+                    start()
                     proof = offers.setdefault(src, asyncio.get_running_loop().create_future())
                     if not proof.done():
                         proof.set_result(token)
@@ -748,10 +769,28 @@ class PicWorkerMixin:
                 if (challenges.get(src) != token or not isinstance(agents, list)
                         or len(agents) != server.tp_size or not all(isinstance(a, str) and a for a in agents)):
                     return False
+                try:
+                    for metadata in agents:
+                        base64.b64decode(metadata, validate=True)
+                except ValueError:
+                    return False
+                guards = msg.get("guards")
+                if guards is not None and (
+                    not isinstance(guards, list) or len(guards) != len(agents)
+                    or not all(isinstance(g, list) and len(g) == 2
+                               and type(g[0]) is int and 0 <= g[0] < 2**31
+                               and isinstance(g[1], list) and 0 < len(g[1]) <= MAX_PEER_GUARDS
+                               and all(type(p) is int and 0 < p < 2**64 - PEER_GUARD_BYTES
+                                       and p % PEER_GUARD_BYTES == 0 for p in g[1])
+                               and len(set(g[1])) == len(g[1]) for g in guards)
+                ):
+                    return False
                 challenges.pop(src)
                 for rank, meta in enumerate(agents):
+                    gpu, ptrs = guards[rank] if guards else (0, [])
                     await manager._async_dispatch_to_scheduler(PicScatterHandleReq(
                         room=-1, seg_index=0, home_tp_rank=rank, agent_meta_b64=meta,
+                        dst_gpu_id=gpu, probe_guards=ptrs,
                     ))
                 return True
 
@@ -763,27 +802,44 @@ class PicWorkerMixin:
                     await _consume_ack(stream)
                 try:
                     proof = offers.setdefault(peer, asyncio.get_running_loop().create_future())
-                    challenges[peer] = secrets.token_hex(16)
-                    await call(nonce=challenges[peer])
+                    challenge = challenges[peer] = secrets.token_hex(16)
+                    try:
+                        await call(nonce=challenge)
+                    except RuntimeError:
+                        # Discovery can be asymmetric on the first hello. Retry
+                        # once on reciprocal discovery, within the same timeout.
+                        await proof
+                        if peer not in peers.instance_ids():
+                            return
+                        await call(nonce=challenge)
                     nonce = await proof
                     if peer in peers.instance_ids():
-                        await call(nonce=nonce, agents=[agents[i] for i in range(server.tp_size)])
+                        ranks = [agents[i] for i in range(server.tp_size)]
+                        await call(nonce=nonce, agents=[r["agent_meta_b64"] for r in ranks],
+                                   guards=([[r["dst_gpu_id"], r["guards"]] for r in ranks]
+                                           if all(r.get("guards") for r in ranks) else None))
                 except Exception as exc:
                     logger.info("PIC peer setup deferred to first WRITE (%s)", type(exc).__name__)
 
+            async def bootstrap():
+                await discover()
+                manager.auto_create_handle_loop()
+                await manager._async_dispatch_to_scheduler(PicScatterHandleReq(room=-1, seg_index=0))
+                while True:
+                    active = set(peers.instance_ids()) - {own}
+                    seen.intersection_update(active)
+                    for peer in (challenges.keys() | offers.keys()) - active:
+                        challenges.pop(peer, None)
+                        offers.pop(peer, None)
+                    pending = active - seen
+                    if pending and len(agents) == server.tp_size:
+                        seen.update(pending)
+                        await asyncio.gather(*(asyncio.wait_for(send(peer), _PIC_BRIDGE_ACK_TIMEOUT_S)
+                                               for peer in pending), return_exceptions=True)
+                    await asyncio.sleep(_PIC_ORIGIN_GC_INTERVAL_S)
+
+            self._pic_start_peers = start
             self._pic_peer_setup = accept
-            while True:
-                active = set(peers.instance_ids()) - {own}
-                seen.intersection_update(active)
-                for peer in (challenges.keys() | offers.keys()) - active:
-                    challenges.pop(peer, None)
-                    offers.pop(peer, None)
-                pending = active - seen
-                if pending and len(agents) == server.tp_size:
-                    seen.update(pending)
-                    await asyncio.gather(*(asyncio.wait_for(send(peer), _PIC_BRIDGE_ACK_TIMEOUT_S)
-                                           for peer in pending), return_exceptions=True)
-                await asyncio.sleep(_PIC_ORIGIN_GC_INTERVAL_S)
 
         async def _monitor_pic_origins():
             while True:
@@ -816,7 +872,7 @@ class PicWorkerMixin:
                 if isinstance(item, PicScatterEnvelopeOut):
                     if item.target_instance_id == -1:
                         for agent in item.handles:
-                            agents[agent["home_tp_rank"]] = agent["agent_meta_b64"]
+                            agents[agent["home_tp_rank"]] = agent
                         continue
                     handles_by_target.setdefault(item.target_instance_id, []).extend(
                         item.handles
@@ -888,7 +944,7 @@ class PicWorkerMixin:
             from nebula.integrations.sglang.server_args import is_pic_enabled
 
             if is_pic_enabled(server):
-                self._pic_start_peers = lambda: _spawn_pic_bg(_bootstrap_peers())
+                _install_peer_setup()
 
 
 class PicPrefillMixin:

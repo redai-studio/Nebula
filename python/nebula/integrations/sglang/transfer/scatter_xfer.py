@@ -20,6 +20,7 @@ from nebula.integrations.sglang.serving.control_plane import (
     dispatch_handle_envelope as _dispatch_envelope,
     emit_pic_compute_done_once,
 )
+from nebula.integrations.sglang.serving.messages import PEER_GUARD_BYTES
 from nebula.integrations.sglang.diagnostics.pic_perf import log_pic_perf
 from nebula.integrations.sglang.cache.allocation import _alloc_one_mamba
 from nebula.integrations.sglang.cache.picache import _entry_tier, acquire_segment_lock, release_segment_lock
@@ -1772,13 +1773,52 @@ def _remote_agent(scheduler, mgr, metadata):
     return peer
 
 
+def _read_peer_guards(scheduler, mgr, peer, request):
+    guards = getattr(request, "probe_guards", ())
+    if not guards or not getattr(mgr, "_pic_guard_slots", None):
+        return
+    lengths = mgr.kv_args.kv_data_lens
+    if len(guards) != len(lengths) or not mgr._pic_guard_ready.query():
+        return
+    agent, gpu, width = mgr.agent, request.dst_gpu_id, PEER_GUARD_BYTES
+    # Require each guard at a registration's end. A shifted pointer into
+    # regular KV either lacks the necessary prefix or still has a suffix.
+    if any(p <= n for p, n in zip(guards, lengths)):
+        return
+    spans = [(p - n, n + width, gpu) for p, n in zip(guards, lengths)]
+    if not agent.check_remote_metadata(peer, agent.get_xfer_descs(spans, "VRAM")):
+        return
+    if any(agent.check_remote_metadata(peer, agent.get_xfer_descs([(p, width + 1, gpu)], "VRAM"))
+           for p in guards):
+        return
+
+    slot = mgr._pic_guard_slots[-1]
+    dst = mgr._pic_guard_scratch[0][slot].data_ptr()
+    local = [(dst + i * width, width, int(mgr.kv_args.gpu_id)) for i in range(len(guards))]
+    remote = [(p, width, gpu) for p in guards]
+    handle = agent.initialize_xfer("READ", agent.get_xfer_descs(local, "VRAM"),
+                                   agent.get_xfer_descs(remote, "VRAM"), peer, b"")
+    if not handle:
+        return
+    # Retain the handle and private destination even if posting raises after DMA.
+    scheduler.__dict__.setdefault("_pic_peer_reads", []).append(
+        (mgr, handle, slot, request.agent_meta_b64, peer)
+    )
+    mgr._pic_guard_slots.pop()
+    agent.transfer(handle)
+
+
 def bootstrap_peer(scheduler, request, rank):
     """Internal startup handshake. A missing registration still loads on first WRITE."""
     try:
         mgr = _get_manager(scheduler)
         if not request.agent_meta_b64:
-            metadata, _ = _get_dst_meta(scheduler)
-            _dispatch_envelope(scheduler, -1, [dict(home_tp_rank=rank, agent_meta_b64=metadata)])
+            metadata, dest = _get_dst_meta(scheduler)
+            views = getattr(mgr, "_pic_guard_views", ())
+            guards = ([v.data_ptr() + v.nbytes for v in views]
+                      if views and views[0]._pic_guard_ready.query() else [])
+            _dispatch_envelope(scheduler, -1, [dict(home_tp_rank=rank, agent_meta_b64=metadata,
+                                                    guards=guards, dst_gpu_id=dest["dst_gpu_id"])])
             return
         if (getattr(scheduler, "_pic_remote_agent_mgr", None) is mgr
                 and request.agent_meta_b64 in scheduler._pic_remote_agent_cache):
@@ -1789,6 +1829,7 @@ def bootstrap_peer(scheduler, request, rank):
         except Exception:
             scheduler._pic_remote_agent_cache.pop(request.agent_meta_b64, None)
             raise
+        _read_peer_guards(scheduler, mgr, peer, request)
         logger.info("PIC NIXL peer registered on rank %d", rank)
     except Exception as exc:
         logger.warning("PIC NIXL peer setup deferred to first WRITE (%s)", type(exc).__name__)
@@ -2051,6 +2092,24 @@ def _reap_inflight(scheduler, inflight, item):
 
 def _poll_writes(scheduler):
     """Collect terminal source WRITEs without releasing their pins."""
+    reads = scheduler.__dict__.get("_pic_peer_reads")
+    if reads:
+        for item in tuple(reads):
+            mgr, handle, slot, metadata, peer = item
+            try:
+                state = mgr.agent.check_xfer_state(handle)
+                if state not in ("DONE", "ERR"):
+                    continue
+                mgr.agent.release_xfer_handle(handle)
+                mgr._pic_guard_slots.append(slot)
+            except Exception:
+                # Unknown DMA state: quarantine the slot through teardown.
+                scheduler.__dict__.setdefault("_pic_peer_read_errors", []).append(item)
+                state = "ERR"
+            if (state == "ERR" and getattr(scheduler, "_pic_remote_agent_mgr", None) is mgr
+                    and scheduler._pic_remote_agent_cache.get(metadata) is peer):
+                del scheduler._pic_remote_agent_cache[metadata]
+            reads.remove(item)
     inflight = getattr(scheduler, "_pic_write_inflight", None) or []
     completed = {}
     for item in inflight:

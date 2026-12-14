@@ -1069,8 +1069,12 @@ async def test_pic_scatter_handle_rejects_whole_invalid_envelope():
 
 
 @pytest.mark.asyncio
-async def test_prefill_peer_bootstrap_requires_scoped_one_time_proof(monkeypatch):
+@pytest.mark.parametrize("peer_first,reject_first", [(False, False), (True, False), (False, True)])
+async def test_prefill_peer_bootstrap_requires_scoped_one_time_proof(
+    monkeypatch, peer_first, reject_first
+):
     sent, shards = asyncio.Queue(), []
+    rejected = False
 
     class Manager:
         def register_pic_out_callback(self, cb):
@@ -1084,15 +1088,18 @@ async def test_prefill_peer_bootstrap_requires_scoped_one_time_proof(monkeypatch
 
         async def _async_dispatch_to_scheduler(self, req):
             if req.agent_meta_b64:
-                shards.append((req.home_tp_rank, req.agent_meta_b64))
+                shards.append((req.home_tp_rank, req.agent_meta_b64, req.dst_gpu_id, req.probe_guards))
             else:
                 self.callback(pic_worker.PicScatterEnvelopeOut(-1, [
-                    dict(home_tp_rank=i, agent_meta_b64=f"local{i}") for i in (1, 0)
+                    dict(home_tp_rank=i, agent_meta_b64=f"local{i}", dst_gpu_id=i,
+                         guards=[4096 * (1 + i)]) for i in (1, 0)
                 ]))
+
+    active = [7, 9]
 
     class Peer:
         def instance_ids(self):
-            return [7, 9]
+            return active
 
         async def client(self):
             return self
@@ -1101,7 +1108,12 @@ async def test_prefill_peer_bootstrap_requires_scoped_one_time_proof(monkeypatch
             sent.put_nowait((target, payload))
 
             async def reply():
-                yield {"success": True}
+                nonlocal rejected
+                if reject_first and not rejected:
+                    rejected = True
+                    yield {"success": False}
+                else:
+                    yield {"success": True}
 
             return reply()
 
@@ -1113,26 +1125,54 @@ async def test_prefill_peer_bootstrap_requires_scoped_one_time_proof(monkeypatch
         tp_size=2, pp_size=1, dp_size=1, attn_cp_size=1,
     )
     monkeypatch.setattr(pic_worker, "EventPublisher", lambda *args: object())
+    monkeypatch.setattr(pic_worker, "_PIC_ORIGIN_GC_INTERVAL_S", 0.01)
     handler._register_pic_scatter_routes(SimpleNamespace(endpoint=lambda _: Peer()))
     try:
         assert not hasattr(handler, "_pic_bootstrap_task")
-        snapshot = await anext(handler.pic_resident_segments(None))
-        assert "agents" not in snapshot
+        if peer_first:
+            challenge = dict(op="peer_setup", src=7, dst=9, nonce="a" * 32,
+                             scope=["test", "prefill", "model", 2])
+            for override in (dict(src=8), dict(nonce=""), dict(dst=0), dict(scope=[])):
+                assert not (await anext(handler.pic_scatter_handle({**challenge, **override})))["success"]
+            assert not hasattr(handler, "_pic_bootstrap_task")
+            assert (await anext(handler.pic_scatter_handle(challenge)))["success"]
+        else:
+            snapshot = await anext(handler.pic_resident_segments(None))
+            assert "agents" not in snapshot
         target, hello = await asyncio.wait_for(sent.get(), 2)
         assert target == 7 and "agents" not in hello
-        reply = dict(hello, src=7, dst=9, agents=["remote0", "remote1"])
+        reply = dict(hello, src=7, dst=9, agents=["cmVtb3RlMA==", "cmVtb3RlMQ=="],
+                     guards=[[5, [16384]], [6, [32768]]])
         for override in (
-            dict(src=8), dict(dst=7), dict(nonce="x" * 32),
-            dict(scope=["test", "prefill", "other", 2]), dict(agents=["remote0"]),
+            dict(src=8), dict(dst=7), dict(nonce="a" * 32),
+            dict(scope=["test", "prefill", "other", 2]), dict(agents=["cmVtb3RlMA=="]),
+            dict(agents=["!", "aGVsbG8="]), dict(guards=[[0, [16384]]]), dict(guards=[[0, [0]], [1, [4096]]]),
+            dict(guards=[[0, [8192, 8192]], [1, [4096]]]),
+            dict(guards=[[True, [8192]], [1, [4096]]]),
+            dict(guards=[[0, [4097]], [1, [4096]]]),
         ):
             assert not await handler._pic_peer_setup({**reply, **override})
         assert not shards
-        assert await handler._pic_peer_setup(dict(hello, src=7, dst=9, nonce="x" * 32))
+        if not peer_first:
+            assert await handler._pic_peer_setup(dict(hello, src=7, dst=9, nonce="a" * 32))
+        task = handler._pic_bootstrap_task
+        await anext(handler.pic_resident_segments(None))
+        assert handler._pic_bootstrap_task is task
+        if reject_first:
+            assert await asyncio.wait_for(sent.get(), 2) == (7, hello)
         target, metadata = await asyncio.wait_for(sent.get(), 2)
         assert target == 7 and metadata["agents"] == ["local0", "local1"]
+        assert metadata["guards"] == [[0, [4096]], [1, [8192]]]
         assert await handler._pic_peer_setup(reply)
         assert not await handler._pic_peer_setup(reply)
-        assert shards == [(0, "remote0"), (1, "remote1")]
+        assert shards == [(0, "cmVtb3RlMA==", 5, [16384]), (1, "cmVtb3RlMQ==", 6, [32768])]
+        # A peer discovered after the initial round still registers without guards.
+        active.append(8)
+        target, late = await asyncio.wait_for(sent.get(), 2)
+        assert target == 8 and "agents" not in late
+        assert await handler._pic_peer_setup(dict(late, src=8, dst=9, nonce="b" * 32))
+        assert await handler._pic_peer_setup(dict(late, src=8, dst=9, agents=reply["agents"]))
+        assert shards[-2:] == [(0, "cmVtb3RlMA==", 0, []), (1, "cmVtb3RlMQ==", 0, [])]
     finally:
         handler._cleanup_pic_worker()
 
