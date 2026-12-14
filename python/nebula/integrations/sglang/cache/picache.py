@@ -256,13 +256,15 @@ class PICache(BasePrefixCache):
         if enable_metrics:
             self.init_metrics_collector()
 
-    def _pic_publish_ready(self, entry, ready_event=None) -> bool:
+    def _pic_publish_ready(self, entry, ready_event=None, *, received=False) -> bool:
         progress = self.__dict__.get("_pic_hit_progress")
         if progress is None or self._entries.get(entry.seg_hash) is not entry:
             return False
         if any(en is entry and kind in ("load", "early_load")
                for en, kind, _ in self._pic_pending.values()):
             return False  # Enqueue-rebound device slots still have an H2D writer.
+        if received:
+            return progress.publish(entry, received=True)
         return progress.publish(entry, ready_event=ready_event)
 
     def _pic_pin_snapshot(self):
@@ -1398,7 +1400,10 @@ class PICache(BasePrefixCache):
             self._pic_inc_hit_count(entry)
         # Native DMA uses the pre-forward CPU indices, never the cloned GPU slot list.
         event = None if is_replica else getattr(full_kv_slots, "_pic_scatter_ready", None)
-        self._pic_publish_ready(entry, ready_event=event)
+        # Only the initial replica insertion has just passed the DMA vote.
+        self._pic_publish_ready(entry, ready_event=event, received=(
+            is_replica and self._hicache_controller is None and mamba_state_slot is None
+        ))
         return entry
 
     def inject_received_segment(self, seg_hash, token_ids, full_kv_slots, mamba_state_slot):

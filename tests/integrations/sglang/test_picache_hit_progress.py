@@ -29,7 +29,7 @@ class _Progress:
         self.gate_busy = False
         self.snapshot_calls = 0
 
-    def publish(self, entry, ready_event=None):
+    def publish(self, entry, ready_event=None, *, received=False):
         self.entries[entry.seg_hash] = entry
         self.records[id(entry)] = dict(entry=entry)
         return True

@@ -205,7 +205,7 @@ class HitProgress:
             self._check(self.lib.nb_hit_stats(self.handle, values))
         return dict(zip(names, map(int, values)))
 
-    def publish(self, entry, *, ready_event=None):
+    def publish(self, entry, *, ready_event=None, received=False):
         import numpy as np
         import torch
 
@@ -223,6 +223,9 @@ class HitProgress:
         if previous is not None and self.pin_count(entry):
             return False  # Old physical layout stays alive until its last DMA.
         indices = getattr(slots, '_pic_xfer_indices', None)
+        # For a completed WRITE with host indices the worker reads neither
+        # the GPU slot-list clone nor an asynchronous D2H. Reloads still fence.
+        received = received and indices is not None and entry.is_replica and state is None
         retained = []
         if indices is not None:
             indices = np.ascontiguousarray(indices, dtype=np.int64)
@@ -240,7 +243,7 @@ class HitProgress:
                 ready_event = None  # This new D2H is later than the original forward.
             retained.append(indices)
             index_ptr = indices.data_ptr()
-        if ready_event is None and device:
+        if ready_event is None and device and not received:
             ready_event = torch.cuda.Event()
             ready_event.record(torch.cuda.current_stream())
         tokens = np.ascontiguousarray(entry.token_ids.numpy(), dtype=np.int32)

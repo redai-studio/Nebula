@@ -208,3 +208,21 @@ def test_shutdown_drains_native_dma_before_freeing_registered_host_pools():
         tree_cache=NS(release_host_resources=lambda: events.append('free')))
     ns['release_host_resources'](scheduler)
     assert events == ['drain', 'free']
+
+
+def test_receive_publication_requires_both_notification_and_host_indices(runtime_module, monkeypatch):
+    import torch
+
+    runtime = _bare_runtime(runtime_module)
+    events = []
+    runtime.lib = NS(nb_hit_publish=lambda *args: events.append(args[-1]) or 1)
+    monkeypatch.setattr(torch.cuda, 'Event', lambda: NS(cuda_event=8, record=lambda stream: None))
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: 1)
+    for received, indices in ((False, True), (True, False), (True, True)):
+        slots = torch.tensor([2, 3])
+        if indices:
+            slots._pic_xfer_indices = slots.int().numpy()
+        entry = NS(seg_hash=b'k'*16, full_kv_slots=slots, token_ids=torch.tensor([8, 9]),
+                   is_replica=True, mamba_state_slot=None)
+        assert runtime.publish(entry, received=received)
+    assert events == [8, 8, 0]
