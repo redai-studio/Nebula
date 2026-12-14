@@ -31,6 +31,102 @@ def _manager(manager_class=NebulaNixlKVManager):
     return manager
 
 
+@pytest.mark.parametrize(("mla", "src_mem", "dst_mem", "empty"), [
+    (False, "VRAM", "VRAM", False),
+    (True, "DRAM", "VRAM", False),
+    (False, "VRAM", "DRAM", False),
+    (True, "VRAM", "VRAM", True),
+])
+def test_generic_kv_write_descriptors(mla, src_mem, dst_mem, empty):
+    manager = _manager()
+    # Odd low bits above 2**63 expose accidental conversion through float64.
+    src, dst = 0xFFFF81AB54E01007, 0xFFFF91AB54E0100B
+    manager.kv_args = SimpleNamespace(
+        engine_rank=0, gpu_id=2, prefill_start_layer=0,
+        kv_data_ptrs=[src, src + 4096],
+    )
+    manager.is_mla_backend = mla
+    manager.pp_size = 1
+    manager.prep_handles = {}
+    manager._worker_handles.value = []
+    source_descs, target_descs, handle = object(), object(), object()
+    manager.agent = MagicMock()
+    manager.agent.get_xfer_descs.side_effect = [source_descs, target_descs]
+    manager.agent.initialize_xfer.return_value = handle
+    source_indices = np.array([] if empty else [1, 2, 7], dtype=np.int32)
+    target_indices = np.array([] if empty else [3, 4, 11], dtype=np.int32)
+
+    result = manager._send_kvcache_generic(
+        peer_name="peer", src_data_ptrs=manager.kv_args.kv_data_ptrs,
+        dst_data_ptrs=[dst, dst + 4096], item_lens=[16, 16],
+        prefill_data_indices=source_indices, dst_data_indices=target_indices,
+        dst_gpu_id=4, notif="42|0|kv|r0", src_mem_kind=src_mem,
+        dst_mem_kind=dst_mem,
+    )
+
+    source_device = 0 if src_mem == "DRAM" else 2
+    target_device = 0 if dst_mem == "DRAM" else 4
+    expected_source = [] if empty else [
+        [src + 16, 32, source_device], [src + 112, 16, source_device],
+        [src + 4112, 32, source_device], [src + 4208, 16, source_device],
+    ]
+    expected_target = [] if empty else [
+        [dst + 48, 32, target_device], [dst + 176, 16, target_device],
+        [dst + 4144, 32, target_device], [dst + 4272, 16, target_device],
+    ]
+    source_call, target_call = manager.agent.get_xfer_descs.call_args_list
+    for call, expected, mem_kind in (
+        (source_call, expected_source, src_mem),
+        (target_call, expected_target, dst_mem),
+    ):
+        actual, actual_kind = call.args
+        assert actual_kind == mem_kind and actual.dtype == np.uint64
+        np.testing.assert_array_equal(
+            actual, np.array(expected, dtype=np.uint64).reshape(-1, 3),
+        )
+    assert manager.agent.initialize_xfer.call_args.args == (
+        "WRITE", source_descs, target_descs, "peer", b"42|0|kv|r0",
+    )
+    assert result is handle
+    assert manager.agent.transfer.call_args.args == (handle,)
+    assert manager._worker_handles.value == [handle]
+
+
+def test_generic_kv_write_preserves_prepared_path():
+    manager = _manager()
+    pointers = [0xFFFF81AB54E01007, 0xFFFF81AB54E02007]
+    manager.kv_args = SimpleNamespace(engine_rank=0, gpu_id=2, kv_data_ptrs=pointers)
+    manager.prep_handles = {"": "source-prepared", "peer": "target-prepared"}
+    manager.decode_kv_args_table = {"peer": SimpleNamespace(dst_num_slots=32)}
+    manager._num_slots_src = 16
+    manager._worker_handles.value = []
+    handle = object()
+    manager.agent = MagicMock()
+    manager.agent.make_prepped_xfer.return_value = handle
+
+    result = manager._send_kvcache_generic(
+        peer_name="peer", src_data_ptrs=pointers,
+        dst_data_ptrs=[0xFFFF91AB54E0100B, 0xFFFF91AB54E0200B],
+        item_lens=[16, 32], prefill_data_indices=np.array([1, 2, 7], dtype=np.int32),
+        dst_data_indices=np.array([3, 4, 11], dtype=np.int32),
+        dst_gpu_id=4, notif="42_kv_0",
+    )
+
+    op, source, source_indices, target, target_indices, notif = (
+        manager.agent.make_prepped_xfer.call_args.args
+    )
+    assert (op, source, target, notif) == (
+        "WRITE", "source-prepared", "target-prepared", b"42_kv_0",
+    )
+    np.testing.assert_array_equal(source_indices, [1, 2, 7, 17, 18, 23])
+    np.testing.assert_array_equal(target_indices, [3, 4, 11, 35, 36, 43])
+    manager.agent.get_xfer_descs.assert_not_called()
+    manager.agent.initialize_xfer.assert_not_called()
+    assert result is handle
+    assert manager.agent.transfer.call_args.args == (handle,)
+    assert manager._worker_handles.value == [handle]
+
+
 def test_post_registers_handle_before_failed_submission():
     manager = _manager()
     handle = object()
