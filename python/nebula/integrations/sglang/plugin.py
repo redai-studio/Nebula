@@ -292,6 +292,7 @@ def register():
             forward_token_selection_layer,
             forward_token_selection_logits,
             forward_token_selection_graph,
+            sample_prefill_rows,
         )
 
         for model, layer in (
@@ -316,6 +317,11 @@ def register():
         HookRegistry.register(
             "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
             _prefill_lm_head,
+            HookType.AROUND,
+        )
+        HookRegistry.register(
+            "sglang.srt.model_executor.model_runner.ModelRunner.sample",
+            sample_prefill_rows,
             HookType.AROUND,
         )
         HookRegistry.register(

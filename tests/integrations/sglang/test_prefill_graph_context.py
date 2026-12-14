@@ -181,3 +181,74 @@ def test_qwen_checkpoint_graph_handoff_precedes_ffn(monkeypatch):
     result = selection.forward_token_selection_layer(original, layer, None, hidden, batch)
     assert result is hidden
     assert calls == ["score-and-write-kv", "attention-finish", "pic_selection", "ffn-prepare"]
+
+
+def test_internal_scatter_head_rows():
+    import torch
+    from sglang.srt.layers.sampler import Sampler
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from nebula.integrations.sglang.execution.token_selection import (
+        forward_token_selection_graph, forward_token_selection_logits, sample_prefill_rows,
+    )
+
+    args = SimpleNamespace(disaggregation_mode="prefill", tp_size=1, pp_size=1,
+                           enable_lora=False, speculative_algorithm=None)
+    model = SimpleNamespace(server_args=args, sampler=Sampler.__new__(Sampler), sampling_observer=None)
+    runner = SimpleNamespace(model_runner=model, _is_full_backend=False)
+    source = SimpleNamespace(
+        pic_retire_only=True, pic_scatter_single_seg=True, pic_combine=None,
+        beam_group=None, grammar=None, inflight_middle_chunks=0, pending_bootstrap=False,
+        extend_end=2, origin_input_ids=[2, 3], return_sampling_mask=False,
+        return_hidden_states=False, return_routed_experts=False,
+        return_indexer_topk=False, return_pooled_hidden_states=False,
+    )
+    user = SimpleNamespace(beam_group=None, grammar=None, pic_scatter_single_seg=True)
+    sampling = SimpleNamespace(
+        is_all_greedy=True, grammars=None, has_custom_logit_processor=False,
+        has_watermark_candidates=False, logit_bias=None, acc_additive_penalties=None,
+        acc_scaling_penalties=None, penalizer_orchestrator=None,
+        sampling_mask_batch_indices=None, sampling_support_logprobs_capture_indices=None,
+    )
+    lengths = [2, 3, 2, 1]
+    live = SimpleNamespace(
+        pic_reqs=[source, user, source, user], batch_size=4, sampling_info=sampling,
+        global_num_tokens_cpu=None, ngram_embedding_info=None, capture_hidden_mode=0,
+        forward_mode=ForwardMode.EXTEND, extend_seq_lens_cpu=lengths, return_logprob=False,
+        is_prefill_only=False,
+    )
+    static = SimpleNamespace(extend_seq_lens_cpu=lengths, extend_seq_lens=torch.tensor(lengths),
+                             next_token_logits_buffer=torch.empty(4, 8))
+    head = SimpleNamespace(weight=torch.eye(8, dtype=torch.bfloat16))
+    processor = SimpleNamespace(use_fp32_lm_head=False, rl_on_policy_target=None)
+    seen = []
+
+    def project(_, ids, hidden, lm_head, metadata):
+        seen.append(metadata.next_token_logits_buffer.shape[0])
+        return hidden[metadata.extend_seq_lens.cumsum(0) - 1]
+
+    def replay(*args):
+        return forward_token_selection_logits(project, processor, None, head.weight, head, static)
+
+    def run():
+        output = forward_token_selection_graph(replay, runner, live, static, 8, 8, None)
+        assert not hasattr(static, "_pic_head_rows")
+        assert static.extend_seq_lens.tolist() == lengths
+        if live.is_prefill_only:
+            assert output.next_token_logits is None
+            return
+        ids = sample_prefill_rows(lambda _, logits, batch: logits.argmax(-1), model, output, live)
+        assert not hasattr(live, "_pic_sample_rows")
+        return ids.tolist()
+
+    assert run() == [0, 4, 0, 7]
+    live.pic_reqs = [user, source, user, source]
+    assert run() == [1, 0, 6, 0]
+    sampling.is_all_greedy = False
+    assert run() == [1, 4, 6, 7]
+    sampling.is_all_greedy = True
+    sampling.logit_bias = object()
+    assert run() == [1, 4, 6, 7]
+    sampling.logit_bias = None
+    live.pic_reqs = [source] * 4
+    assert run() is None and live.is_prefill_only
+    assert seen == [2, 2, 4, 4]

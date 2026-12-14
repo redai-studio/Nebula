@@ -1,7 +1,9 @@
 """Score independent hits and compact rows at native decoder boundaries."""
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 
@@ -96,7 +98,84 @@ def forward_token_selection_layer(original, layer, positions, hidden_states, for
     return hidden_states
 
 
+def _prefill_output_rows(model, batch):
+    """Only a terminal, internal scatter can discard its sampled token."""
+    reqs = getattr(batch, "pic_reqs", None)
+    if not reqs or not any(getattr(r, "pic_retire_only", False) for r in reqs):
+        return None
+    from sglang.srt.layers.sampler import Sampler
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    args = model.server_args
+    info = batch.sampling_info
+    if not (
+        args.disaggregation_mode == "prefill" and args.tp_size == args.pp_size == 1
+        and not args.enable_lora and not args.speculative_algorithm
+        and batch.forward_mode == ForwardMode.EXTEND and batch.batch_size == len(reqs)
+        and batch.extend_seq_lens_cpu is not None and len(batch.extend_seq_lens_cpu) == len(reqs)
+        and batch.global_num_tokens_cpu is None and batch.ngram_embedding_info is None
+        and not batch.capture_hidden_mode and not batch.return_logprob and not batch.is_prefill_only
+        and type(model.sampler) is Sampler and model.sampling_observer is None
+        and info is not None and info.is_all_greedy and info.grammars is None
+        and not info.has_custom_logit_processor and not info.has_watermark_candidates
+        and info.logit_bias is None and info.acc_additive_penalties is None
+        and info.acc_scaling_penalties is None and not (
+            info.penalizer_orchestrator and info.penalizer_orchestrator.is_required
+        )
+        and info.sampling_mask_batch_indices is None and info.sampling_support_logprobs_capture_indices is None
+    ):
+        return None
+    rows = []
+    for i, req in enumerate(reqs):
+        if req.beam_group is not None or req.grammar is not None:
+            return None
+        if (getattr(req, "pic_retire_only", False) and req.pic_scatter_single_seg
+                and req.pic_combine is None and not req.inflight_middle_chunks
+                and not req.pending_bootstrap and req.extend_end == len(req.origin_input_ids)
+                and not req.return_sampling_mask and not req.return_hidden_states
+                and not req.return_routed_experts and not req.return_indexer_topk
+                and not req.return_pooled_hidden_states):
+            continue
+        rows.append(i)
+    return rows if len(rows) < len(reqs) else None
+
+
+def sample_prefill_rows(original, runner, logits_output, forward_batch):
+    """Greedy sampling reads only logits. Restore native placeholder IDs for scatter."""
+    rows = forward_batch.__dict__.pop("_pic_sample_rows", None)
+    ids = original(runner, logits_output, forward_batch)
+    if rows is None:
+        return ids
+    return ids.new_zeros((forward_batch.batch_size,)).index_copy_(0, rows, ids)
+
+
 def forward_token_selection_logits(original, processor, input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs):
+    trim = getattr(logits_metadata, "_pic_head_rows", None)
+    if trim is not None:
+        live, rows = trim
+        if not rows:
+            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+            live.is_prefill_only = True
+            return LogitsProcessorOutput(next_token_logits=None)
+        # Only the eager head needs a compact view. Its cumulative ends must
+        # still point into the original, unmodified transformer output.
+        from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+
+        if (hidden_states.dtype != torch.bfloat16 or hasattr(lm_head, "set_lora")
+                or processor.use_fp32_lm_head or processor.rl_on_policy_target is not None
+                or getattr(getattr(lm_head, "weight", None), "dtype", None) != hidden_states.dtype
+                or should_apply_lm_head_quant_method(lm_head, getattr(lm_head, "quant_method", None))):
+            return original(processor, input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs)
+        ends = list(accumulate(logits_metadata.extend_seq_lens_cpu))
+        lengths = [ends[i] - (ends[rows[j - 1]] if j else 0) for j, i in enumerate(rows)]
+        indices, sizes = torch.tensor([rows, lengths], device="cpu").to(hidden_states.device, non_blocking=True)
+        logits_metadata = copy(logits_metadata)
+        logits_metadata.extend_seq_lens = sizes
+        logits_metadata.extend_seq_lens_cpu = lengths
+        if logits_metadata.next_token_logits_buffer is not None:
+            logits_metadata.next_token_logits_buffer = logits_metadata.next_token_logits_buffer[:len(rows)]
+        live._pic_sample_rows = indices
     if getattr(logits_metadata, "pic_token_selection", None) is not None:
         input_ids = logits_metadata.input_ids
     return original(processor, input_ids, hidden_states, lm_head, logits_metadata, *args, **kwargs)
@@ -256,6 +335,14 @@ def forward_token_selection_graph(original, runner, batch, static_batch, static_
     addresses carry the handoff; capture-pool lifetime still governs memory.
     """
     if getattr(batch, "pic_token_selection", None) is None:
+        if not runner._is_full_backend:
+            rows = _prefill_output_rows(runner.model_runner, batch)
+            if rows is not None:
+                static_batch._pic_head_rows = batch, rows
+                try:
+                    return original(runner, batch, static_batch, static_tokens, raw_tokens, shape_key, **kwargs)
+                finally:
+                    del static_batch._pic_head_rows
         return original(runner, batch, static_batch, static_tokens, raw_tokens, shape_key, **kwargs)
 
     backend = runner.backend

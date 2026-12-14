@@ -93,7 +93,11 @@ def test_cache_plugin_registration():
         _prefill_lm_head,
         HookType.AROUND,
     )
-    assert registration.call_count == 23
+    from nebula.integrations.sglang.execution.token_selection import sample_prefill_rows
+    registration.assert_any_call(
+        "sglang.srt.model_executor.model_runner.ModelRunner.sample", sample_prefill_rows, HookType.AROUND
+    )
+    assert registration.call_count == 24
     registration.assert_any_call(
         "sglang.srt.utils.hf_transformers.config.get_config",
         adapt_ring_config,
