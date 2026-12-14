@@ -192,6 +192,18 @@ def segment_cache_key(
     if packed is not None:
         return segment_hash(packed[span[0]:span[1]], context=context)
     ids = req.origin_input_ids
+    if (getattr(req, "pic_scatter_single_seg", False) and len(indices) == 1
+            and type(ids) in (array, ScopedTokens) and ids.typecode == "q"
+            and span[0] == 0 and span[1] == len(ids)):
+        # Queue checks, admission and retirement revisit the same scatter.
+        # Compare owned bytes: even an in-place token edit invalidates the key.
+        raw = ids.tobytes()
+        cached = getattr(req, "_pic_scatter_digest", None)
+        if cached is not None and cached[0] == context and cached[1] == raw:
+            return cached[2]
+        key = segment_hash(ids, context=context)
+        req._pic_scatter_digest = (context, raw, key)
+        return key
     if type(ids) is ScopedTokens:
         return segment_hash(array.__getitem__(ids, slice(span[0], span[1])), context=context)
     return segment_hash(ids[span[0]:span[1]], context=context)

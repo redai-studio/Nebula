@@ -162,3 +162,26 @@ def test_packed_segment_digests_match_individual_conversion():
     assert segment_cache_key(req, spans[0], role_index=index) == segment_cache_key(req, spans[0])
     with pytest.raises(OverflowError):
         segment_cache_key(req, spans[1], role_index=index)
+
+
+def test_single_scatter_digest_tracks_content_and_recipe(monkeypatch):
+    from array import array
+    from unittest.mock import Mock
+
+    from nebula.integrations.sglang.cache import prefix_keys
+
+    req = SimpleNamespace(origin_input_ids=array("q", [1, 2]), pic_segments=[(0, 2)],
+                          pic_segment_cacheable=[True], pic_scatter_single_seg=True)
+    digest = Mock(wraps=prefix_keys.segment_hash)
+    monkeypatch.setattr(prefix_keys, "segment_hash", digest)
+    key = prefix_keys.segment_cache_key
+    initial = key(req, (0, 2))
+    assert key(req, (0, 2)) == initial and digest.call_count == 1
+    req.origin_input_ids[1] = 3
+    edited = key(req, (0, 2))
+    assert edited != initial
+    with_dummy = key(req, (0, 2), dummy_ids=(7,))
+    assert with_dummy != edited
+    req.pic_segment_roles = ["system"]
+    assert key(req, (0, 2), dummy_ids=(7,)) == edited
+    assert digest.call_count == 4
