@@ -169,6 +169,18 @@ class FlashAttentionPICMixin:
                     pub_sources.append(forward_batch.out_cache_loc[work.real_row_start:work.row_end].long())
                     pub_deltas.append(torch.full((len(work.real_positions),), dummy, dtype=torch.int64, device=device))
                     pub_slots.append(public)
+                # A standalone scatter publishes its public rows and retires
+                # without radix adoption or decode. Only links read private KV.
+                req = reqs[work.request]
+                if (getattr(req, "pic_scatter_single_seg", False)
+                        and isinstance(settings, EPICSetting) and not getattr(self, "use_mla", True)
+                        and public is not None and not dummy and not settings.has_recompute_budget
+                        and work.local and not req.pic_hit_segments
+                        and getattr(self.req_to_token_pool, "mamba_allocator", None) is None
+                        and self._model_runner.server_args.disaggregation_mode == "prefill"
+                        and work.span == (0, len(req.origin_input_ids))
+                        and (work.request, work.span) not in recompute):
+                    continue
                 if work.request not in scoring:
                     source = write_slots[dummy:]
                     delta = work.span[0] if public is not None else work.span[0]-dummy
@@ -303,13 +315,20 @@ class FlashAttentionPICMixin:
             compact[key] = torch.nn.functional.pad(slots, (0, (-slots.numel()) % _PIC_SCRATCH_PAGE_SIZE)) if paged else slots
             cursor += compact[key].numel()
         empty = forward_batch.out_cache_loc[:0].long()
-        metadata.pic_local_kv_slots = torch.cat([compact[key] for key in local_contexts]) if local_contexts else None
+        # For independent rows without links, the plan already is the ordered
+        # concatenation of every local write, including the fallback KV view.
+        local_only = bool(local_contexts) and not global_contexts and not paged
+        if local_only:
+            metadata.pic_local_kv_slots = plan.out_cache_loc.long()
+        elif local_contexts:
+            metadata.pic_local_kv_slots = torch.cat([compact[key] for key in local_contexts])
         metadata.pic_kv_gather_slots = torch.cat([compact[key] for key in global_contexts]) if global_contexts else empty
         q_lengths = [end-start for start, end, _, _ in groups]
         k_lengths = [length for _, _, _, length in groups]
         assert sum(q_lengths) == plan.input_ids.numel(), 'segment attention must cover every physical row'
         metadata.pic_cu_seqlens_q = torch.tensor([0, *q_lengths], dtype=torch.int32, device='cpu').to(device, non_blocking=True).cumsum(0, dtype=torch.int32)
-        metadata.pic_cu_seqlens_k = torch.tensor([0, *k_lengths], dtype=torch.int32, device='cpu').to(device, non_blocking=True).cumsum(0, dtype=torch.int32)
+        metadata.pic_cu_seqlens_k = metadata.pic_cu_seqlens_q if local_only else torch.tensor(
+            [0, *k_lengths], dtype=torch.int32, device="cpu").to(device, non_blocking=True).cumsum(0, dtype=torch.int32)
         if settings.correction_kind == "head":
             metadata.pic_redknot_cu_seqlens = (
                 torch.tensor([0, *q_lengths], dtype=torch.int32, device="cpu").cumsum(0, dtype=torch.int32).tolist(),
@@ -328,7 +347,8 @@ class FlashAttentionPICMixin:
             rows = torch.repeat_interleave(lengths, output_size=expanded)
             cols = torch.arange(expanded, device=device) - metadata.pic_cu_seqlens_k.index_select(0, rows)
             table = torch.zeros((len(groups), width), dtype=torch.int32, device=device)
-            slots = torch.cat([contexts[key][:length] for _, _, key, length in groups])
+            slots = metadata.pic_local_kv_slots if local_only else torch.cat(
+                [contexts[key][:length] for _, _, key, length in groups])
             table.view(-1).index_copy_(0, rows * width + cols, slots.int())
             metadata.pic_gqa_page_table = table
         elif direct_paged:

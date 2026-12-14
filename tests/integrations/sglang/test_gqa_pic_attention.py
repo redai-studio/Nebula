@@ -270,6 +270,32 @@ def test_only_actual_cold_private_copies_block_indexed_restore(public, recompute
     assert backend.pic_forward_metadata.pic_hit_may_alias is may_alias
 
 
+@pytest.mark.parametrize("mode", ["scatter", "regular", "link", "unified"])
+def test_epic_scatter_skips_only_unused_private_kv(mode):
+    from nebula.algorithms.epic import EPICSetting
+
+    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    backend.use_mla = False
+    backend._model_runner = SimpleNamespace(server_args=SimpleNamespace(
+        disaggregation_mode="null" if mode == "unified" else "prefill"))
+    private, public = torch.arange(3), torch.arange(10, 13)
+    rows = [("compile", (0, 3), "chunk", 0, (0, 1, 2))]
+    out = public
+    if mode == "link":
+        rows.append(link((0, 3), (0,)))
+        out = torch.cat([out, private[:1]])
+    init_metadata(backend, private, rows, out_cache_loc=out, origin_input_ids=[1, 2, 3],
+                  settings=EPICSetting(recompute_tokens=int(mode == "link")),
+                  pic_scatter_single_seg=mode != "regular",
+                  pic_miss_segment_slots={(0, 3): (private, public, None)})
+    meta = backend.pic_forward_metadata
+    assert meta.pic_local_kv_slots.tolist() == public.tolist()
+    if mode == "scatter":
+        assert meta.pic_hit_priv is meta.pic_hit_pub is None
+    else:
+        assert meta.pic_hit_priv.tolist() == private[int(mode == "link"):].tolist()
+
+
 @pytest.mark.parametrize('mode', ['eligible', 'dummy', 'content', 'budget', 'public_normalization', 'alias', 'mamba'])
 def test_cold_local_paged_requires_unchanged_public_context(mode):
     backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
@@ -1069,3 +1095,50 @@ def test_indexed_fp8_matches_native_with_strided_rows_and_zero_scale():
         expected, reference_scales = _native_fp8_qkv(q, keys, values, slots)
         for a, b in zip((*actual, *scales), (*expected, *reference_scales)):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.parametrize("save_kv", [True, False])
+def test_epic_scatter_mixed_uses_live_public_pages(save_kv):
+    from nebula.algorithms.epic import EPICSetting
+
+    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    backend.use_mla, backend.has_swa = False, False
+    backend.page_size, backend.fa_impl_ver, backend.kv_cache_dtype = 1, 3, torch.bfloat16
+    backend._model_runner = SimpleNamespace(server_args=SimpleNamespace(disaggregation_mode="prefill"))
+    private = torch.arange(6)
+    public = torch.arange(8, 14)
+    rows = [("compile", (0, 3), "chunk", 0, (0, 1, 2))] * 2
+    batch = init_metadata(backend, private, rows, out_cache_loc=public, settings=EPICSetting(recompute_tokens=0),
+        origin_input_ids=[1, 2, 3], pic_miss_segment_slots={(0, 3): (private[:3], public[:3], None)})
+    batch.pic_segment_forward.works[1].request = 1
+    batch.pic_segment_forward.extend_lengths = [3, 3]
+    batch.batch_size = 2
+    batch.seq_lens = batch.seq_lens_cpu = torch.tensor([3, 3])
+    batch.pic_reqs.append(SimpleNamespace(**vars(batch.pic_reqs[0])))
+    batch.pic_reqs[1].pic_miss_segment_slots = {(0, 3): (private[3:], public[3:], None)}
+    layer = SimpleNamespace(layer_id=0, tp_q_head_num=1, head_dim=4, v_head_dim=4, scaling=.5,
+                            logit_cap=0., sliding_window_size=-1, rotary_emb=None, k_scale=None, v_scale=None)
+    kbuf, vbuf = (torch.empty(16, 1, 4, dtype=torch.bfloat16) for _ in range(2))
+    def write(layer, slots, keys, values, *args):
+        kbuf[slots], vbuf[slots] = keys, values
+    backend.token_to_kv_pool = SimpleNamespace(get_kv_buffer=lambda _: (kbuf, vbuf), set_kv_buffer=write)
+    def read(k_cache, v_cache, page_table, **kwargs):
+        idx = page_table.flatten().long()
+        return k_cache[idx, 0] + v_cache[idx, 0]
+    backend.flash_attn_with_kvcache = read
+    k = torch.arange(24, dtype=kbuf.dtype).view(6, 1, 4)
+    v = k + 40
+    for scatter in (0, 1):
+        for i, req in enumerate(batch.pic_reqs):
+            req.pic_scatter_single_seg = i == scatter
+        kbuf.fill_(-1)
+        vbuf.fill_(-1)
+        backend.init_forward_metadata_out_graph(batch)
+        if not save_kv:
+            write(layer, public, k, v)  # Fused RoPE already stored these rows.
+        output = backend.forward_extend(k, k, v, layer, batch, save_kv).view_as(k)
+        assert torch.equal(output, k + v)
+        for buf, expected in ((kbuf, k), (vbuf, v)):
+            assert torch.equal(buf[public], expected)
+            assert (buf[private.chunk(2)[scatter]] == -1).all()
+            assert torch.equal(buf[private.chunk(2)[1-scatter]], expected.chunk(2)[1-scatter])
