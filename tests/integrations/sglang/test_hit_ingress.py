@@ -74,6 +74,27 @@ class HitIngressTest(unittest.IsolatedAsyncioTestCase):
             pic_scatter_meta=dict(scatter_room=9, seg_index=1, combine_instance_id=8),
             pic_load_meta=None)
 
+    async def test_single_peer_ipc_skips_fanout_and_preserves_cancellation(self):
+        manager = SimpleNamespace(server_args=SimpleNamespace(pic_scatter_timeout_s=30), rid_to_state={})
+        client = self.module.PicHitIngress(manager, [await self.rank(0, 7)], key_fn=lambda *_: b'k' * 16)
+        try:
+            with patch.object(asyncio, 'gather', side_effect=AssertionError('unexpected fan-out')):
+                self.assertTrue(await client.send_handle(SimpleNamespace(room=9, seg_index=1)))
+                self.assertTrue(await client.try_submit(self.request()))
+                with patch.object(client.connections[0], 'call', side_effect=[ConnectionError(), b'']) as call:
+                    self.assertFalse(await client.try_submit(self.request()))
+                    self.assertEqual([args[0][0] for args in call.await_args_list], [2, 6])
+                async def pending(*args):
+                    await asyncio.Future()
+                with patch.object(client.connections[0], 'call', pending):
+                    task = asyncio.create_task(client.try_submit(self.request()))
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+        finally:
+            await client.close()
+
     async def test_partial_tp_hit_rolls_back_before_original_path(self):
         paths = [await self.rank(0, 7), await self.rank(1, 0)]
         manager = SimpleNamespace(server_args=SimpleNamespace(pic_scatter_timeout_s=30), rid_to_state={})

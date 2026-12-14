@@ -201,6 +201,20 @@ class _RankConnection:
         self.writer = None
 
 
+async def _peer_calls(*calls, return_exceptions=False):
+    """Keep rank fan-out concurrent without scheduling a task for one peer."""
+    if not calls:
+        return []
+    if len(calls) > 1:
+        return await asyncio.gather(*calls, return_exceptions=return_exceptions)
+    try:
+        return [await calls[0]]
+    except Exception as error:  # Caller cancellation must still propagate.
+        if not return_exceptions:
+            raise
+        return [error]
+
+
 class PicHitIngress:
     def __init__(self, manager, paths, *, key_fn=None):
         self.manager = manager
@@ -222,7 +236,7 @@ class PicHitIngress:
         self.closing = False
 
     async def _ready(self):
-        await asyncio.gather(*(connection.connect() for connection in self.connections))
+        await _peer_calls(*(connection.connect() for connection in self.connections))
         for rank, room, segment in list(self.pending_declines):
             await self.connections[rank].call(6, struct.pack('<QI', room, segment))
             self.pending_declines.discard((rank, room, segment))
@@ -251,8 +265,8 @@ class PicHitIngress:
         for identity in identities:
             self.pending_handles[identity] = body
         self.handle_ranks.update(ranks)
-        replies = await asyncio.gather(*(self.connections[item].call(5, body) for item in ranks),
-                                       return_exceptions=True)
+        replies = await _peer_calls(*(self.connections[item].call(5, body) for item in ranks),
+                                    return_exceptions=True)
         failed = set()
         for identity, reply in zip(identities, replies):
             if isinstance(reply, BaseException):
@@ -288,15 +302,15 @@ class PicHitIngress:
             tokens = request.input_ids
             payload = key + struct.pack('<QIQI', meta['scatter_room'], meta['seg_index'], deadline, len(tokens))
             payload += struct.pack(f'<{len(tokens)}I', *tokens) + _string(request.rid) + bytes([bool(meta.get('is_local'))])
-            replies = await asyncio.gather(*(connection.call(2, payload) for connection in self.connections), return_exceptions=True)
+            replies = await _peer_calls(*(connection.call(2, payload) for connection in self.connections), return_exceptions=True)
         except (OSError, ConnectionError):
             await self._decline(meta)
             return False
         leases = [(rank, struct.unpack('<Q', reply)[0]) for rank, reply in enumerate(replies)
                   if isinstance(reply, bytes) and len(reply) == 8]
         if len(leases) != len(self.connections) or any(lease == 0 for _, lease in leases):
-            await asyncio.gather(*(self.connections[rank].call(4, struct.pack('<Q', lease))
-                                   for rank, lease in leases if lease), return_exceptions=True)
+            await _peer_calls(*(self.connections[rank].call(4, struct.pack('<Q', lease))
+                                for rank, lease in leases if lease), return_exceptions=True)
             await self._decline(meta)
             return False
         work = dict(request=request, leases=set(leases), done=set(), terminal=set(), emitted=False)
@@ -308,8 +322,8 @@ class PicHitIngress:
             state.dispatched = True
         # From the first COMMIT onward the native service owns this request.
         # A failed response must never resubmit an ambiguously accepted DMA.
-        results = await asyncio.gather(*(self.connections[rank].call(3, struct.pack('<Q', lease))
-                                        for rank, lease in leases), return_exceptions=True)
+        results = await _peer_calls(*(self.connections[rank].call(3, struct.pack('<Q', lease))
+                                     for rank, lease in leases), return_exceptions=True)
         for (rank, _), result in zip(leases, results):
             if result != b'\x01':
                 self._lost(rank)
@@ -450,7 +464,7 @@ class PicHitIngress:
                 self.pending_declines.discard(identity)
             except (OSError, ConnectionError):
                 self._lost(rank)
-        await asyncio.gather(*(send(identity) for identity in identities))
+        await _peer_calls(*(send(identity) for identity in identities))
 
     async def _forward_handle(self, values, rank):
         from sglang.srt.managers.io_struct import PicScatterHandleReq
