@@ -44,6 +44,10 @@ def test_worker_restore_two_layers_and_allocation_readiness(monkeypatch, with_hi
     runner = NS(token_to_kv_pool_allocator=allocator, req_to_token_pool=NS(mamba_allocator=None),
         model=NS(model=NS(layers=[NS(self_attn=layer) for layer in layers])))
     source = torch.arange(2, 14, device='cuda')
+    from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import PrefillCudaGraphRunner
+
+    graph = object.__new__(PrefillCudaGraphRunner)
+    runner.prefill_cuda_graph_runner = graph
     owned = {(2, 14): torch.arange(20, 32, device='cuda')}
     req = NS(pic_owned_hit_slots=owned, pic_hit_segments=[(2, 14, b'doc')],
         pic_segment_entries={b'doc': NS(full_kv_slots=source)}, pic_miss_segments=[],
@@ -105,6 +109,7 @@ def test_worker_restore_two_layers_and_allocation_readiness(monkeypatch, with_hi
             equal_bytes(k, want_k); equal_bytes(v, want_v)
         assert req._pic_restored_prefix[0] is req.pic_owned_hit_slots
         assert req._pic_restored_prefix[1] == 10
+        assert hasattr(graph, "_pic_mha_layout") is (not with_hicache)
         # A repeated deferred invocation for the same allocation performs no writes or send.
         schedule_stream.wait_stream(torch.cuda.current_stream())
         with patch('sglang.srt.runtime_context.get_parallel', return_value=parallel):

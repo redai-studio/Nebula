@@ -133,11 +133,26 @@ def _restore_early_prefix(model_runner, batch, settings):
                     and pool.kv_cache_layout == "nhd" and not pool.is_quantized_kv_cache)):
         return
     decoder = getattr(getattr(model_runner.model, "model", None), "layers", ())
-    layers = [getattr(layer, "self_attn", None) for layer in decoder]
-    if (len(layers) != pool.layer_num or any(layer is None or not hasattr(layer, "rotary_emb")
-            or getattr(getattr(layer, "attn_mqa" if mla else "attn", None), "layer_id", None) != pool.start_layer + i
-            for i, layer in enumerate(layers))):
-        return
+    # A captured model fixes its layer order. Reuse only the layout of a
+    # shared rotary module and the same device pointer tables, never KV rows.
+    graph = None
+    if not mla and pool.layer_transfer_counter is None:
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import PrefillCudaGraphRunner
+
+        runner = getattr(model_runner, "prefill_cuda_graph_runner", None)
+        if isinstance(runner, PrefillCudaGraphRunner):
+            graph = runner
+    layout = getattr(graph, "_pic_mha_layout", None)
+    uniform = (layout is not None and layout[0] is decoder
+               and layout[1]() is pool.k_data_ptrs and layout[2]() is pool.v_data_ptrs)
+    if uniform:
+        layers = layout[3]
+    else:
+        layers = [getattr(layer, "self_attn", None) for layer in decoder]
+        if (len(layers) != pool.layer_num or any(layer is None or not hasattr(layer, "rotary_emb")
+                or getattr(getattr(layer, "attn_mqa" if mla else "attn", None), "layer_id", None) != pool.start_layer + i
+                for i, layer in enumerate(layers))):
+            return
     if mla:
         from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
         from sglang.srt.layers.rotary_embedding.rope_variant import DeepseekScalingRotaryEmbedding
@@ -206,19 +221,23 @@ def _restore_early_prefix(model_runner, batch, settings):
                 if not restored:
                     continue  # The ordinary segment path still owns restoration and final transfer.
             # Native pointer tables are valid only for the same unquantized views.
-            elif (pool.store_dtype == pool.dtype
+            elif uniform or (pool.store_dtype == pool.dtype
                     and hasattr(pool, "k_data_ptrs") and hasattr(pool, "v_data_ptrs")
                     and pool.k_data_ptrs.numel() == pool.v_data_ptrs.numel() == len(layers)
                     and all(layer.rotary_emb.cos_sin_cache is first.rotary_emb.cos_sin_cache
                             and layer.rotary_emb.is_neox_style == first.rotary_emb.is_neox_style
                             for layer in layers)):
-                buffers = [pool.get_kv_buffer(layer.attn.layer_id) for layer in layers]
+                buffers = [pool.get_kv_buffer(layer.attn.layer_id) for layer in (layers[:1] if uniform else layers)]
                 k, v = buffers[0]
-                if all(ki.shape == k.shape and vi.shape == v.shape
+                if uniform or all(ki.shape == k.shape and vi.shape == v.shape
                        and ki.stride() == k.stride() and vi.stride() == v.stride()
                        and ki.dtype == k.dtype and vi.dtype == v.dtype
                        and ki.device == k.device and vi.device == v.device
                        for ki, vi in buffers):
+                    if graph is not None and not uniform and all(
+                            layer.rotary_emb is first.rotary_emb for layer in layers):
+                        from weakref import ref
+                        graph._pic_mha_layout = (decoder, ref(pool.k_data_ptrs), ref(pool.v_data_ptrs), layers)
                     cos, sin = _pic_cos_sin(first.rotary_emb, delta, False, rotary_cache)
                     restored = copy_rope_kv(k, v, source, target, cos, sin,
                         first.rotary_emb.is_neox_style,
