@@ -299,6 +299,9 @@ class NebulaRadixCache(UnifiedRadixCache):
 
     def _device_eviction_passes(self, params: EvictParams) -> tuple[EvictParams, ...]:
         if self._backed_evict_first and not params.host_backed_only:
+            empty = getattr(getattr(self, "_uni_cache", None), "_empty_backup_pass", None)
+            if empty is not None and empty(params):
+                return (params,)
             return (replace(params, host_backed_only=True), params)
         return (params,)
 

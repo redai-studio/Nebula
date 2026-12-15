@@ -43,6 +43,9 @@ def build_cache(ctx):
     uni = UniCache(radix=NebulaRadixCache(params), pic=pic, tp_worker=ctx.tp_worker)
     if ctx.enable_hierarchical_cache:
         uni.init_hicache(ctx.server_args, params)
+    elif not ctx.is_hybrid_ssm:
+        # Only the factory knows this tree was built without any host tier.
+        uni._device_only_full = True
     logger.info("PIC enabled (uni): algorithm=%s", algorithm.name)
     return uni
 

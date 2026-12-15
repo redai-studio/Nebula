@@ -2158,6 +2158,60 @@ def test_incremental_order_across_prealloc_and_admission(policy, monkeypatch):
     assert pic._pic_device_order is None
 
 
+@pytest.mark.parametrize("policy,p", [
+    ("global_lru", 0.5), ("dynamic-cache", 0.0), ("dynamic-cache", 0.5), ("dynamic-cache", 1.0),
+])
+def test_device_only_elides_empty_backup_passes_not_hit_touches(policy, p):
+    from .test_picache_hit_progress import _cache, _entry
+    from .test_radix_adapter import FULL, NebulaRadixCache, cache_and_leaves
+    from nebula.integrations.sglang.cache.picache import acquire_segment_lock
+
+    def run(device_only):
+        uni = UniCache.__new__(UniCache)
+        uni.radix, nodes, freed = cache_and_leaves(NebulaRadixCache)
+        nodes[1].component_data[FULL].host_value = None
+        uni.radix._uni_cache = uni
+        uni._backed_evict_first = uni.radix._backed_evict_first = True
+        uni._evict_policy, uni._dynamic_cache_p, uni._evict_chunk = policy, p, 1
+        uni._device_only_full = device_only
+        uni.pic = _cache()
+        entry = _entry(uni.pic, b"locked")
+        acquire_segment_lock(uni.pic, entry)
+        drains = []
+        drain = uni.pic._pic_drain_hit_touches
+
+        def observe():
+            drains.append(True)
+            if len(drains) == 2:
+                uni.pic._pic_hit_progress.touches.append((entry, 9))
+            drain()
+
+        uni.pic._pic_drain_hit_touches = observe
+        budget = EvictParams(num_tokens=1)
+        assert len(uni.radix._device_eviction_passes(budget)) == (1 if device_only else 2)
+        result = uni.evict(budget)
+        assert entry.last_access_time == 9 and entry.hit_count == 2
+        assert result.num_tokens_evicted == 1
+        return len(drains), uni.pic._pic_hit_progress.snapshot_calls, [v.tolist() for v in freed]
+
+    assert run(True) == run(False)
+
+
+def test_empty_backup_shortcut_requires_full_only_and_no_controllers():
+    uni = _make_unicache_over_shared_pool()
+    uni.radix.cache_controller = uni.pic._hicache_controller = None
+    budget = EvictParams(num_tokens=1)
+    assert not uni._empty_backup_pass(budget)
+    uni._device_only_full = True
+    assert uni._empty_backup_pass(budget)
+    for field in ("host_backed_only", "device_backed_only", "swa_num_tokens", "mamba_num"):
+        assert not uni._empty_backup_pass(EvictParams(num_tokens=1, **{field: 1}))
+    uni.pic._hicache_controller = object()
+    assert not uni._empty_backup_pass(budget)
+    uni.pic._hicache_controller, uni.radix.cache_controller = None, object()
+    assert not uni._empty_backup_pass(budget)
+
+
 def test_device_only_reclaim_drains_before_skipping_the_host_scan():
     from .test_picache_hit_progress import _cache, _entry
 

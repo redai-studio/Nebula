@@ -869,10 +869,22 @@ class UniCache(BasePrefixCache):
             pic[2] += int(slot is not None)
         return [pc, pic]
 
+    def _empty_backup_pass(self, params):
+        return (
+            self.__dict__.get("_device_only_full", False)
+            and self.radix.cache_controller is None and self.pic._hicache_controller is None
+            and not params.host_backed_only and not params.device_backed_only
+            and params.num_tokens > 0 and params.swa_num_tokens == 0 and params.mamba_num == 0
+        )
+
     def evict(self, params: EvictParams) -> EvictResult:
         self._pic_drain_hit_touches()
         # DEVICE tier: arbitrate with the device evict/peek primitives.
-        if getattr(self, "_backed_evict_first", False) and not params.host_backed_only:
+        backed_first = getattr(self, "_backed_evict_first", False) and not params.host_backed_only
+        if backed_first and self._empty_backup_pass(params):
+            # Even the empty pass drains PIC touches once before the next census.
+            self._pic_drain_hit_touches()
+        elif backed_first:
             # Exhaust backups across BOTH indices before the ordinary policy.
             return self._evict_ordered(
                 params,
