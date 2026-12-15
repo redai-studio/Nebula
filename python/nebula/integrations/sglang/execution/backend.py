@@ -191,14 +191,24 @@ def _restore_early_prefix(model_runner, batch, settings):
                 offsets.append(start)
                 lengths.append(hi - lo)
         if targets:
-            target, source = torch.cat(targets).long(), torch.cat(sources).long()
-            if len(offsets) > 1:
+            target = targets[0] if len(targets) == 1 else torch.cat(targets)
+            source = sources[0] if len(sources) == 1 else torch.cat(sources)
+            if mla:
+                source, target = source.long(), target.long()
+            if uniform and min(offsets) >= 0 and sum(lengths) == target.numel():
+                # Expand known, nonnegative offsets before the H2D. One copy
+                # replaces a device scan and a per-row rotation-sign mask.
+                import numpy as np
+                host = torch.empty(target.numel(), dtype=torch.int64, device="cpu", pin_memory=True)
+                host.numpy()[:] = np.repeat(np.asarray(offsets, dtype=np.int64), lengths)
+                delta = host.to(target.device, non_blocking=True)
+            elif len(offsets) > 1:
                 # Supplying the expanded size avoids a device-to-host length read.
                 spans = torch.tensor([offsets, lengths], device="cpu", dtype=torch.int64,
                                      pin_memory=True).to(target.device, non_blocking=True)
                 delta = torch.repeat_interleave(spans[0], spans[1], output_size=target.numel())
             else:
-                delta = torch.full_like(target, offsets[0])
+                delta = torch.full_like(target, offsets[0], dtype=torch.int64)
             rotary_cache = {}
             restored = False
             first = layers[0]
@@ -238,11 +248,15 @@ def _restore_early_prefix(model_runner, batch, settings):
                             layer.rotary_emb is first.rotary_emb for layer in layers):
                         from weakref import ref
                         graph._pic_mha_layout = (decoder, ref(pool.k_data_ptrs), ref(pool.v_data_ptrs), layers)
-                    cos, sin = _pic_cos_sin(first.rotary_emb, delta, False, rotary_cache)
+                    if uniform and min(offsets) >= 0:
+                        cos, sin = first.rotary_emb.cos_sin_cache.index_select(0, delta).chunk(2, dim=-1)
+                    else:
+                        cos, sin = _pic_cos_sin(first.rotary_emb, delta, False, rotary_cache)
                     restored = copy_rope_kv(k, v, source, target, cos, sin,
                         first.rotary_emb.is_neox_style,
                         layer_ptrs=(pool.k_data_ptrs, pool.v_data_ptrs))
             if not restored:
+                source, target = source.long(), target.long()
                 for layer in layers:
                     k, v = pool.get_kv_buffer(layer.attn.layer_id)  # Keep the native per-layer load fence.
                     cos, sin = _pic_cos_sin(layer.rotary_emb, delta, False, rotary_cache)

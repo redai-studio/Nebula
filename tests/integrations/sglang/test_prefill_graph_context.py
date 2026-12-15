@@ -252,3 +252,61 @@ def test_internal_scatter_head_rows():
     live.pic_reqs = [source] * 4
     assert run() is None and live.is_prefill_only
     assert seen == [2, 2, 4, 4]
+
+
+def test_breakable_short_attention_replays_live_rows(monkeypatch):
+    import torch
+
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA graph replay")
+    import sglang.srt.layers.radix_attention as attention
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        BreakableCUDAGraph, BreakableCUDAGraphCapture, enable_breakable_cuda_graph,
+    )
+
+    layer = attention.RadixAttention(2, 4, 0.5, 2, 0)
+    batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_extend=lambda: True), mha_return_lse=False,
+        global_num_token_non_padded_cpu=12, positions=None, out_cache_loc=None,
+    )
+    ctx = SimpleNamespace(forward_batch=batch, attention_layers=[layer],
+                          mha_companion_layers=None, num_tokens=12, raw_num_tokens=12)
+    monkeypatch.setattr(attention, "get_tc_piecewise_forward_context", lambda: ctx)
+    q = torch.randn(12, 8, device="cuda")
+    slots = torch.zeros(24, 8, device="cuda")
+    seen = []
+
+    def write(query, key, value, current_layer, live, save):
+        assert current_layer is layer and live is ctx.forward_batch
+        seen.append(query.size(0))
+        out = query + live.positions[:, None]
+        slots.index_copy_(0, live.out_cache_loc, out)
+        return out
+
+    monkeypatch.setattr(attention, "get_attn_backend", lambda: SimpleNamespace(forward=write))
+    batch.positions = torch.arange(12, device="cuda")
+    batch.out_cache_loc = batch.positions
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.no_grad(), torch.cuda.stream(side), enable_breakable_cuda_graph():
+        layer(q, q, q, batch)
+        graph = BreakableCUDAGraph()
+        with BreakableCUDAGraphCapture(graph, stream=side):
+            output = layer(q, q, q, batch)
+            check = output.clone()
+        seen.clear()
+        for count in (9, 12, 10):
+            slots.zero_()
+            batch.global_num_token_non_padded_cpu = ctx.raw_num_tokens = count
+            batch.positions = torch.arange(count, device="cuda") + count
+            batch.out_cache_loc = torch.arange(count, device="cuda") * 2 + 1
+            q.normal_()
+            graph.replay()
+            expected = q[:count] + batch.positions[:, None]
+            torch.testing.assert_close(check[:count], expected)
+            assert not check[count:].count_nonzero()
+            torch.testing.assert_close(slots[1:count * 2:2], expected)
+            assert not slots[::2].count_nonzero()
+            assert not slots[count * 2:].count_nonzero()
+        assert seen == [9, 12, 10]
+    side.synchronize()

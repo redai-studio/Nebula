@@ -150,6 +150,41 @@ def _dense_score_forward(batch, forward_batch, logical_lengths, dummy_ids):
                                        non_blocking=True), pos, out, lengths, works)
 
 
+def _standalone_scatter(batch, forward, lengths):
+    # Each request is one isolated cold span. The scheduler already packed
+    # the real tokens and their local positions. Only the publish slots differ.
+    if (not batch.reqs or not getattr(batch.reqs[0], "pic_scatter_single_seg", False)
+            or forward.extend_seq_lens_cpu != lengths or not forward.extend_prefix_lens_cpu
+            or any(forward.extend_prefix_lens_cpu) or forward.positions is None
+            or forward.input_ids.numel() != sum(lengths) or forward.positions.shape != forward.input_ids.shape
+            or getattr(forward, "mrope_positions", None) is not None):
+        return
+    from nebula.integrations.sglang.serving.segments import resolve_segment_roles, seg_is_cacheable
+
+    works, destinations = [], []
+    at = 0
+    for i, (req, n) in enumerate(zip(batch.reqs, lengths, strict=True)):
+        span = (0, n)
+        if (not getattr(req, "pic_scatter_single_seg", False) or not n
+                or req.pic_segments != [span] or req.pic_miss_segments != [span]
+                or req.pic_hit_segments or req.pic_hit_seam_positions
+                or getattr(req, "_pic_home_fused_spans", None) or not seg_is_cacheable(req, 0)
+                or req.pic_miss_token_positions is None or req.pic_miss_token_positions.numel() != n):
+            return
+        _, public, _ = req.pic_miss_segment_slots[span]
+        if public is None or public.numel() != n:
+            return
+        destinations.append(public)
+        works.append(SegmentWork(i, span, resolve_segment_roles(req)[0], True,
+                                 "compile", at, at, at + n, tuple(range(n))))
+        at += n
+    for req, work in zip(batch.reqs, works):
+        req._pic_independent_compile_spans = {work.span}
+    slots = destinations[0] if len(destinations) == 1 else torch.cat(destinations)
+    return SegmentForward(forward.input_ids, forward.positions, slots.to(forward.out_cache_loc.dtype),
+                          lengths, works)
+
+
 def build_segment_forward(batch, forward_batch, *, score_hits=False):
     """Compile misses locally; optionally score a dense link view before selection."""
     device = forward_batch.input_ids.device
@@ -157,6 +192,11 @@ def build_segment_forward(batch, forward_batch, *, score_hits=False):
     dummy_ids = cache.dummy_token_ids
     tokens, positions, locations, works, lengths = [], [], [], [], []
     logical_lengths = forward_batch.seq_lens_cpu.tolist()
+    if (not score_hits and not dummy_ids and getattr(getattr(cache, "algorithm", None), "name", None) == "epic"
+            and not cache.algorithm.settings.has_recompute_budget):
+        packed = _standalone_scatter(batch, forward_batch, logical_lengths)
+        if packed is not None:
+            return packed
     if score_hits:
         plan = _dense_score_forward(batch, forward_batch, logical_lengths, dummy_ids)
         if plan is not None:
@@ -242,10 +282,14 @@ def segment_batch_view(model_runner, original, plan):
 
 def bind_segment_forward(batch, plan, translator):
     """Install a physical row layout, retaining request-level metadata."""
+    unchanged = batch.input_ids is plan.input_ids and batch.positions is plan.positions
     batch.pic_segment_forward = plan
     batch.input_ids = plan.input_ids
     batch.positions = plan.positions
     batch.out_cache_loc = plan.out_cache_loc
+    if unchanged and not batch.return_logprob:
+        translator.bind_own_plan(batch)
+        return
     batch.extend_seq_lens = torch.tensor(plan.extend_lengths, dtype=torch.int32, device='cpu').to(plan.input_ids.device, non_blocking=True)
     batch.extend_seq_lens_cpu = plan.extend_lengths
     batch.extend_prefix_lens = torch.zeros_like(batch.extend_prefix_lens)

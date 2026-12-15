@@ -42,6 +42,44 @@ def request_and_batch():
     return req, batch, original
 
 
+@pytest.mark.parametrize("lengths", [[9], [9, 5]])
+def test_cold_scatter_reuses_scheduler_rows_and_publishes_public_slots(lengths):
+    from copy import copy
+
+    req, batch, fwd = request_and_batch()
+    batch.tree_cache.algorithm = EPICAlgorithm(EPICSetting(dummy_tokens=0, recompute_tokens=0))
+    batch.tree_cache.dummy_token_ids = ()
+    batch.reqs = []
+    for i, n in enumerate(lengths):
+        row = copy(req)
+        row.get_fill_ids = lambda n=n: list(range(1, n + 1))
+        row.pic_scatter_single_seg = True
+        row.pic_segments = row.pic_miss_segments = [(0, n)]
+        row.pic_segment_roles = ["chunk"]
+        row.pic_segment_cacheable = [True]
+        row.pic_miss_token_positions = torch.arange(n)
+        public = torch.arange(n) * 3 + 80 * (i + 1)
+        row.pic_miss_segment_slots = {(0, n): (torch.arange(n), public, None)}
+        row.pic_segment_workspace = {}
+        batch.reqs.append(row)
+    fwd.positions = torch.cat([row.pic_miss_token_positions for row in batch.reqs])
+    fwd.input_ids = fwd.positions + 1
+    fwd.out_cache_loc = torch.arange(sum(lengths))
+    fwd.seq_lens_cpu = torch.tensor(lengths)
+    fwd.extend_seq_lens_cpu = lengths
+    fwd.extend_prefix_lens_cpu = [0] * len(lengths)
+    plan = build_segment_forward(batch, fwd)
+    assert plan.input_ids is fwd.input_ids and plan.positions is fwd.positions
+    for row, n in zip(batch.reqs, lengths):
+        assert row._pic_independent_compile_spans == {(0, n)}
+    batch.reqs[-1].pic_scatter_single_seg = False
+    generic = build_segment_forward(batch, fwd)
+    assert generic.input_ids is not fwd.input_ids
+    assert generic.works == plan.works
+    for key in ("positions", "out_cache_loc", "input_ids"):
+        assert torch.equal(getattr(plan, key), getattr(generic, key))
+
+
 def real_rows(plan):
     by_position = {
         position: work.real_row_start + offset
