@@ -139,7 +139,19 @@ class ScopedTokens(array):
         return result
 
 
-def segment_role_index(req, *, original=False, roles=None):
+def _digest_ids(ids):
+    # A single pass only. Never retain this int32 snapshot on a mutable request.
+    if (type(ids) in (array, ScopedTokens) and ids and ids.typecode == "q"
+            and ids.itemsize == 8 and array("i").itemsize == 4):
+        values = np.frombuffer(ids, dtype=np.int64)
+        # Fall back to per-span conversion for out-of-range tokens. They may
+        # belong to global spans which never contribute to a PIC digest.
+        if values.min() >= -(1 << 31) and values.max() < (1 << 31):
+            return memoryview(values.astype(np.int32)).toreadonly()
+    return None
+
+
+def segment_role_index(req, *, original=False, roles=None, pack_ids=False):
     """Index one lookup pass. A radix rebase changes the segment layout."""
     segments = getattr(req, "pic_prebase_segments", None) if original else None
     if original:
@@ -149,7 +161,10 @@ def segment_role_index(req, *, original=False, roles=None):
     indices = {}
     for i, span in enumerate(segments if segments is not None else req.pic_segments):
         indices.setdefault(tuple(span), i)  # Preserve list.index on repeated spans.
-    return indices, roles
+    packed = None
+    if pack_ids and len(indices) > 1:
+        packed = _digest_ids(getattr(req, "origin_input_ids", None))
+    return indices, roles, packed
 
 
 def segment_cache_key(
@@ -157,7 +172,7 @@ def segment_cache_key(
     recurrent_transition=None, original=False, role_index=None,
 ) -> bytes:
     """Compilation recipe is part of identity; placement is deliberately absent."""
-    indices, roles = role_index or segment_role_index(req, original=original)
+    indices, roles, packed = role_index or segment_role_index(req, original=original)
     try:
         index = indices[tuple(span)]
     except KeyError:
@@ -174,6 +189,8 @@ def segment_cache_key(
         context += b"transition-state\0"
     # The PIC digest reads IDs and the recipe above. Scoped slices would
     # rescan every radix scope for each segment, only to discard the scopes.
+    if packed is not None:
+        return segment_hash(packed[span[0]:span[1]], context=context)
     ids = req.origin_input_ids
     if type(ids) is ScopedTokens:
         return segment_hash(array.__getitem__(ids, slice(span[0], span[1])), context=context)
@@ -188,6 +205,7 @@ def scope_request_tokens(req, algorithm, *, dummy_ids=(), contextual_only=False)
         return
     scopes = []
     if not contextual_only:
+        hash_ids = (_digest_ids(origin) if len(req.pic_segments) > 1 else None) or origin
         recipe = repr((algorithm.name, algorithm.settings)).encode()
         # Older selector checkpoints could publish independently compiled KV.
         namespace = (b'Nebula-prefix-v2\0' if getattr(algorithm, "requires_global_scoring_prefix", False)
@@ -201,7 +219,7 @@ def scope_request_tokens(req, algorithm, *, dummy_ids=(), contextual_only=False)
             dummy = segment_dummy_ids(dummy_ids, roles[i], local=True)
             context = (namespace + recipe + roles[i].encode()
                        + bytes([i == len(req.pic_segments)-1]) + array('q',dummy).tobytes())
-            scopes.append((start,end,segment_hash(origin[start:end],context=context)))
+            scopes.append((start,end,segment_hash(hash_ids[start:end],context=context)))
     req.origin_input_ids = ScopedTokens(origin, scopes)
     req.full_untruncated_fill_ids = ScopedTokens(getattr(req,'full_untruncated_fill_ids',origin), scopes)
 

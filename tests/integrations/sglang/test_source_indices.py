@@ -347,3 +347,15 @@ def test_prealloc_groups_only_the_unsorted_free_prefix(monkeypatch, fail):
         assert [i["token_ids"] for i in scheduler._pic_scatter_pending.values()] == [
             [0], [1, 2], [3, 4], [5, 6, 7, 8]
         ]
+
+
+def test_packed_destination_owns_only_its_segment():
+    packed = np.arange(128, dtype=np.int32)
+    slots = torch.arange(40, 80)
+    handle = sx._build_dst_handle(7, 1, b"key", 8, {}, "meta", slots, None, packed[40:80])
+    packed[:] = 0
+    ids = handle["dst_kv_indices"]
+    assert type(ids) is list and all(type(i) is int for i in ids)
+    assert slots._pic_xfer_indices.dtype == np.int32
+    assert slots._pic_xfer_indices.flags.owndata
+    assert slots._pic_xfer_indices.tolist() == ids == slots.tolist()

@@ -143,7 +143,12 @@ def _build_dst_handle(
     mamba_slot,
     dst_kv_indices,
 ):
-    kv_slots._pic_xfer_indices = np.asarray(dst_kv_indices, dtype=np.int32)
+    if isinstance(dst_kv_indices, np.ndarray):
+        # The cache owns just this segment, not a view of all pending destinations.
+        kv_slots._pic_xfer_indices = dst_kv_indices.copy()
+        dst_kv_indices = dst_kv_indices.tolist()
+    else:
+        kv_slots._pic_xfer_indices = np.asarray(dst_kv_indices, dtype=np.int32)
     return {
         "room": room,
         "seg_index": seg_index,
@@ -311,7 +316,7 @@ def prealloc_and_push_handles(scheduler, req):
         raise ValueError("Only local PIC segments may be scattered or independently reused")
     if hasattr(req, "_pic_combine_hold_hashes"):
         return
-    role_index = segment_role_index(req, original=True)
+    role_index = segment_role_index(req, original=True, pack_ids=True)
     original_combine = list(pic_combine)
 
     terminal_errors = scheduler.__dict__.get("_pic_scatter_terminal_errors", {})
@@ -542,16 +547,21 @@ def prealloc_and_push_handles(scheduler, req):
             elif all(
                 isinstance(item[5], torch.Tensor) for item in pending_dsts
             ) and len({item[5].device for item in pending_dsts}) == 1:
-                flat_indices = (
-                    torch.cat([item[5] for item in pending_dsts]).cpu().tolist()
-                )
+                packed = torch.cat([item[5] for item in pending_dsts]).cpu()
+                # Form the local int32 index once, before building the wire lists.
+                flat_indices = None
+                # Below 64 IDs the two range reductions cost more than the conversions.
+                if packed.ndim == 1 and packed.numel() >= 64 and packed.dtype in (torch.int32, torch.int64):
+                    indices = packed.numpy()
+                    if indices.min(initial=0) >= 0 and indices.max(initial=0) < 2**31:
+                        flat_indices = indices.astype(np.int32, copy=False)
+                if flat_indices is None:
+                    flat_indices = [int(x) for x in packed.tolist()]
                 index_lists = []
                 offset = 0
                 for item in pending_dsts:
                     length = item[5].numel()
-                    index_lists.append(
-                        [int(x) for x in flat_indices[offset:offset + length]]
-                    )
+                    index_lists.append(flat_indices[offset:offset + length])
                     offset += length
             else:
                 index_lists = [

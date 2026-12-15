@@ -93,6 +93,8 @@ def segment_hash(token_ids: TokenIdsLike, *, context: bytes = b"") -> bytes:
     """
     if isinstance(token_ids, torch.Tensor):
         arr = token_ids.detach().to(torch.int32).cpu().contiguous().numpy().tobytes()
+    elif isinstance(token_ids, memoryview) and token_ids.format == "i" and token_ids.ndim == 1:
+        arr = token_ids.tobytes()
     else:
         import array
 

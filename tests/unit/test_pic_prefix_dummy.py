@@ -130,3 +130,35 @@ def test_segment_key_ignores_radix_scopes_but_reads_current_ids():
     assert segment_cache_key(req, spans[1], dummy_ids=(8,)) != key
     req.origin_input_ids[3] = 9
     assert segment_cache_key(req, spans[1], dummy_ids=(7,)) != key
+
+
+def test_packed_segment_digests_match_individual_conversion():
+    from array import array
+    from nebula.integrations.sglang.cache.prefix_keys import (
+        scope_request_tokens, segment_cache_key, segment_role_index,
+    )
+
+    spans = [(0, 2), (2, 4)]
+
+    def request(ids):
+        req = SimpleNamespace(origin_input_ids=ids, pic_segments=spans,
+                              pic_segment_cacheable=[True, True], pic_segment_roles=["chunk"] * 2)
+        scope_request_tokens(req, SimpleNamespace(name="epic", settings=()), dummy_ids=(7,))
+        return req
+
+    values = [-(1 << 31), 5, 6, (1 << 31) - 1]
+    req = request(array("q", values))
+    assert req.origin_input_ids.scopes == request(values).origin_input_ids.scopes
+    for token in (6, 9):
+        req.origin_input_ids[2] = token
+        index = segment_role_index(req, original=True, pack_ids=True)
+        for span in spans:
+            for dummy in ((), (7,)):
+                assert segment_cache_key(req, span, role_index=index, dummy_ids=dummy) == (
+                    segment_cache_key(req, span, dummy_ids=dummy)
+                )
+    req.origin_input_ids[3] += 1
+    index = segment_role_index(req, original=True, pack_ids=True)
+    assert segment_cache_key(req, spans[0], role_index=index) == segment_cache_key(req, spans[0])
+    with pytest.raises(OverflowError):
+        segment_cache_key(req, spans[1], role_index=index)
