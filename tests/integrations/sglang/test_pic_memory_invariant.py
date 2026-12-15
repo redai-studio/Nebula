@@ -317,3 +317,11 @@ def test_large_cached_owners_stay_tensors_at_idle_and_busy(monkeypatch, active):
         checker.req_to_token_pool.req_to_token[1, 0] = 1026
         leak, msg = checker._check_pic_memory()
         assert leak and "unbacked_borrow=[1026]" in msg
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_device_slot_cover_preserves_ownership_errors():
+    check = NebulaInvariantCheckerMixin._check_pic_slots
+    for owner in ([3, 4], [2, 3], [3, 3], [0, 4], [4, 5], [-2, 4], [3], [3, 4, 4]):
+        args = [torch.tensor(x, dtype=torch.int64) for x in ([1, 2], owner, [], [])]
+        assert check("full", 4, *(v.cuda() for v in args)) == check("full", 4, *args)

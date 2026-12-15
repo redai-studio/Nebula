@@ -15,6 +15,16 @@ class NebulaInvariantCheckerMixin:
             values.reshape(-1).to(device=device, dtype=torch.int64)
             for values in (free_values, cache_values, private_values, borrowed_values)
         )
+        if (device.type == "cuda" and not borrowed.numel() and not private.numel()
+                and free.numel() + cached.numel() == size):
+            # With exactly size owners, covering every legal slot proves
+            # uniqueness and range. Keep the full diagnostics on failure.
+            seen = torch.zeros(size + 2, device=device, dtype=torch.bool)
+            seen.index_fill_(0, free.clamp(0, size + 1), True)
+            seen.index_fill_(0, cached.clamp(0, size + 1), True)
+            if seen[1:-1].all().item():
+                return False, f"PIC {name}: free={free.numel()}, owned={cached.numel()}, total={size}"
+
         values = torch.cat((free, cached, private))
         # Invalid IDs land in reserved buckets; duplicates retain their multiplicity.
         # The range is known; bincount still synchronizes CUDA extrema to size its output.
@@ -63,11 +73,13 @@ class NebulaInvariantCheckerMixin:
         device = allocator.free_pages.device
         empty = allocator.free_pages.new_empty((0,))
         full_cache = [cache.all_values_flatten()]
-        mamba_cache = [cache.all_mamba_values_flatten()]
+        mamba_allocator = getattr(pool, "mamba_allocator", None)
+        mamba_cache = [cache.all_mamba_values_flatten()] if mamba_allocator is not None else []
         if radix is not None:
             full_cache.append(radix.all_values_flatten())
             # Unified radix retains float snapshots even when an unused int8 pool exists.
-            mamba_cache.append(radix.all_mamba_values_flatten())
+            if mamba_allocator is not None:
+                mamba_cache.append(radix.all_mamba_values_flatten())
         full_private, full_borrowed = [], []
         mamba_private, mamba_borrowed = [], []
 
@@ -148,7 +160,6 @@ class NebulaInvariantCheckerMixin:
             torch.cat(full_private) if full_private else empty,
             torch.cat(full_borrowed) if full_borrowed else empty,
         )
-        mamba_allocator = getattr(pool, "mamba_allocator", None)
         if mamba_allocator is not None:
             mamba_device = mamba_allocator.free_slots.device
             mamba_leak, mamba_msg = self._check_pic_slots(
