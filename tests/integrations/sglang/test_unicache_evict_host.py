@@ -373,7 +373,11 @@ def test_temporary_match_receipt_does_not_release_final_request_pins():
     uni.pic, uni.radix = pic, radix
     from nebula.integrations.sglang.serving.request import init_request_state
 
-    entry = types.SimpleNamespace(seg_hash=b"segment", lock_ref=0)
+    entry = types.SimpleNamespace(
+        seg_hash=b"segment", lock_ref=0, full_kv_slots=torch.arange(3), mamba_state_slot=None
+    )
+    pic._entries = {entry.seg_hash: entry}
+    pic._locked_full_tokens = pic._locked_mamba_slots = 0
     req = types.SimpleNamespace(last_node=7)
     init_request_state(req)
     req.pic_segment_entries = {entry.seg_hash: entry}
@@ -383,7 +387,9 @@ def test_temporary_match_receipt_does_not_release_final_request_pins():
     assert entry.lock_ref == len(held) == 2
     uni.unlock(temporary)
     assert entry.lock_ref == len(held) == 1
+    assert pic._locked_full_tokens == 3
     uni.unlock(final)
+    assert pic._locked_full_tokens == 0
     assert entry.lock_ref == len(held) == 0
     uni.unlock(temporary)
     assert entry.lock_ref == len(held) == 0
