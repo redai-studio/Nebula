@@ -61,7 +61,7 @@ class NebulaSchedulerMixin:
             return
         host_enabled = self.tree_cache.pic._hicache_controller is not None
         for req in batch.reqs:
-            if not host_enabled and not (state and getattr(req, "is_pic_combine", False)):
+            if not host_enabled and not getattr(req, "is_pic_combine", False):
                 continue
             if (getattr(req, "pic_scatter_single_seg", False) or req.pending_bootstrap
                     or req.is_retracted or req.retracted_stain or req.finished() or req.to_finish is not None

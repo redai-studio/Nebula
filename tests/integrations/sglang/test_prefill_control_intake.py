@@ -65,7 +65,7 @@ def test_control_intake_runs_before_native_forward_once(monkeypatch):
 @pytest.mark.parametrize("case", [
     "ordinary", "combine", "mamba", "scatter", "partial", "retracted",
     "dynamic_kv", "dynamic_state", "extra_state", "sparse", "checksum",
-    "no_host_ordinary", "no_host_mamba_combine",
+    "no_host_ordinary", "no_host_combine", "no_host_mamba_combine",
 ])
 def test_final_pd_indices_only_snapshot_stable_rows(monkeypatch, case):
     import torch
@@ -78,7 +78,7 @@ def test_final_pd_indices_only_snapshot_stable_rows(monkeypatch, case):
 
     monkeypatch.setattr(scheduler, "get_parallel", lambda: NS(pp_size=1, attn_cp_size=1, dcp_size=1, tp_size=2))
     monkeypatch.setattr("sglang.srt.utils.common.async_d2h", torch.clone)
-    req = NS(kv=NS(req_pool_idx=1), is_pic_combine=case in ("combine", "no_host_mamba_combine"),
+    req = NS(kv=NS(req_pool_idx=1), is_pic_combine=case in ("combine", "no_host_combine", "no_host_mamba_combine"),
              pic_scatter_single_seg=case == "scatter", pending_bootstrap=False,
              is_retracted=False, retracted_stain=case == "retracted", finished=lambda: False,
              to_finish=None, discard_output_reason=None, inflight_middle_chunks=0,
@@ -102,7 +102,7 @@ def test_final_pd_indices_only_snapshot_stable_rows(monkeypatch, case):
                is_dllm=lambda: False, model_config=NS(is_encoder_decoder=False),
                hisparse_coordinator=object() if case == "sparse" else None)
     scheduler.NebulaSchedulerMixin._pic_prepare_pd_transfer_indices(owner, batch)
-    if case not in ("ordinary", "combine", "mamba", "no_host_mamba_combine"):
+    if case not in ("ordinary", "combine", "mamba", "no_host_combine", "no_host_mamba_combine"):
         assert not hasattr(req, "_pic_pd_transfer_indices")
         return
     kv, state = req._pic_pd_transfer_indices
